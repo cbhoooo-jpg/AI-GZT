@@ -163,16 +163,16 @@ def load_config() -> Dict:
         # 工具输出截断/落盘/跨轮老化配置（P0-1/P0-5），用户config.json缺失时自动补全
         "tool_output": {
             "truncate_enabled": True,        # 总开关
-            "head_chars": 24000,             # 头部保留字符数
-            "tail_chars": 8000,              # 尾部保留字符数
-            "trigger_chars": 60000,          # 超过此字符数才触发截断
+            "head_chars": 54000,             # 头部保留字符数
+            "tail_chars": 20000,              # 尾部保留字符数
+            "trigger_chars": 100000,          # 超过此字符数才触发截断
             "save_to_disk": True,            # 完整结果是否落盘
             "output_dir_name": "tool_outputs", # 落盘目录名（打包时exe同级）
             "max_saved_files": 50,          # 落盘文件最多保留个数
             "exec_cmd_timeout": 60,          # exec_cmd超时秒数
             "aging_enabled": True,           # 跨轮老化总开关
             "aging_keep_rounds": 4,          # 保护代数:最近N代工具结果完整保留
-            "aging_trigger_chars": 120000,    # messages总字符超此值才触发老化
+            "aging_trigger_chars": 250000,    # messages总字符超此值才触发老化
             "aging_max_per_round": 3         # 单轮最多归档条数
         }
     }
@@ -355,6 +355,40 @@ def _is_masked_or_empty(key: Any) -> bool:
 
 # ==================== 9 槽位模型配置模块结束 ====================
 
+def apply_repository_path_change(new_path: str) -> None:
+    """PERF-003:统一「仓库路径变更」广播入口（一处变更 → 广播所有依赖模块）
+
+    修复背景:原实现只有 `global REPOSITORY_PATH` 声明、全函数无赋值，
+    且 project_manual_manager / auto_sync_monitor 各自在模块加载时读一次配置，
+    导致"前端改配置仍须重启" + "隔离模块读新、其他读旧"的基准分叉。
+
+    广播对象（全部 try/except 独立保护，任一失败不影响其他与主流程）:
+      · api_server 自身内存态 REPOSITORY_PATH
+      · project_manual_manager（手册刷新/明细扫描基准路径）
+      · auto_sync_monitor（扫盘/relpath 计算基准路径）
+      · isolation_manager 隔离上下文重注入（前缀匹配基准，内部 load_config + set_isolation_context，幂等可重入）
+    """
+    global REPOSITORY_PATH
+    REPOSITORY_PATH = os.path.normpath(new_path).replace("\\", "/")
+    _norm = REPOSITORY_PATH
+    # ① 手册模块
+    try:
+        import project_manual_manager as _pmm
+        _pmm.update_repository_path(_norm)
+    except Exception as _e:
+        print(f"⚠️ PERF-003 广播 project_manual_manager 失败:{_e}")
+    # ② 自动同步模块
+    try:
+        import auto_sync_monitor as _asm
+        _asm.update_repository_path(_norm)
+    except Exception as _e:
+        print(f"⚠️ PERF-003 广播 auto_sync_monitor 失败:{_e}")
+    # ③ 隔离上下文重注入（每次 load_config 读最新，set_isolation_context 幂等覆盖）
+    try:
+        isolation_manager.refresh_injection()
+    except Exception as _e:
+        print(f"⚠️ PERF-003 广播 isolation_manager 失败:{_e}")
+
 # 初始化仓库路径:从配置读取，自动创建不存在的目录
 def init_repository_path():
     global REPOSITORY_PATH
@@ -380,6 +414,11 @@ def init_repository_path():
             REPOSITORY_PATH = os.path.normpath(_fallback_repo).replace("\\", "/")
             os.makedirs(REPOSITORY_PATH, exist_ok=True)
             print(f"✅ 已创建回退仓库目录:{REPOSITORY_PATH}")
+    # PERF-003:启动也走统一广播入口，口径一致（手册/自动同步/隔离上下文一次性对齐新基准）
+    try:
+        apply_repository_path_change(REPOSITORY_PATH)
+    except Exception as _e:
+        print(f"⚠️ PERF-003 启动期统一广播失败（不影响启动）:{_e}")
 
 # 初始化仓库路径
 init_repository_path()
@@ -1660,6 +1699,9 @@ async def chat(req: ChatRequest):
         abs_file_list = []
         for rel_path in file_list:
             abs_path = os.path.normpath(os.path.join(project_root, rel_path)).replace("\\", "/")
+            # 二次兜底过滤:隔离清单变更后，即使 file_list 尚未重建，也不向 AI 上下文注入被隔离文件
+            if file_filter_config.is_isolated_path(abs_path):
+                continue
             abs_file_list.append(abs_path)
         # 拼接上下文内容
         project_context_prompt = "\n========== 当前开发项目上下文 ==========\n"
@@ -2726,12 +2768,14 @@ async def chat(req: ChatRequest):
                                 asyncio.create_task(asyncio.to_thread(rag_manager.add_file, write_path))
                                 # 如果路径在当前项目目录下，自动更新项目清单和手册
                                 if CURRENT_PROJECT["project_root"] and write_path.startswith(os.path.normpath(CURRENT_PROJECT["project_root"]).replace("\\", "/")):
-                                    async def sync_manual():
-                                        try:
-                                            project_manual_manager.update_manual_detail_table(CURRENT_PROJECT["manual_path"])
-                                        except:
-                                            pass
-                                    asyncio.create_task(sync_manual())
+                                    # 【PERF-002·方案B】统一入口:登记到 auto_sync_monitor 串行调度器
+                                    #  · 直接同步调用改统一入口 → 与 watchdog 走同一串行调度器（双跑消除）
+                                    #  · 调度器在独立工作线程执行 → 不再阻塞事件循环
+                                    try:
+                                        import auto_sync_monitor
+                                        auto_sync_monitor.request_manual_update(CURRENT_PROJECT["manual_path"])
+                                    except Exception:
+                                        pass
                                     # 自动将新文件加入清单并更新缓存
                                     rel_file_name = os.path.relpath(write_path, CURRENT_PROJECT["project_root"]).replace("\\", "/")
                                     if rel_file_name not in CURRENT_PROJECT["file_list"]:
@@ -2793,12 +2837,12 @@ async def chat(req: ChatRequest):
                                 asyncio.create_task(asyncio.to_thread(rag_manager.add_file, create_path))
                                 # 如果路径在当前项目目录下，自动更新项目清单和手册
                                 if CURRENT_PROJECT["project_root"] and create_path.startswith(os.path.normpath(CURRENT_PROJECT["project_root"]).replace("\\", "/")):
-                                    async def sync_manual():
-                                        try:
-                                            project_manual_manager.update_manual_detail_table(CURRENT_PROJECT["manual_path"])
-                                        except:
-                                            pass
-                                    asyncio.create_task(sync_manual())
+                                    # 【PERF-002·方案B】统一入口:登记到 auto_sync_monitor 串行调度器
+                                    try:
+                                        import auto_sync_monitor
+                                        auto_sync_monitor.request_manual_update(CURRENT_PROJECT["manual_path"])
+                                    except Exception:
+                                        pass
                                     # 自动更新当前项目文件清单缓存
                                     update_current_project_file_list()
                                 # 触发文件变动广播
@@ -2844,12 +2888,12 @@ async def chat(req: ChatRequest):
                                     rel_file_name = os.path.relpath(delete_path, CURRENT_PROJECT["project_root"]).replace("\\", "/")
                                     if rel_file_name in CURRENT_PROJECT["file_list"]:
                                         CURRENT_PROJECT["file_list"].remove(rel_file_name)
-                                    async def sync_manual():
-                                        try:
-                                            project_manual_manager.update_manual_detail_table(CURRENT_PROJECT["manual_path"])
-                                        except:
-                                            pass
-                                    asyncio.create_task(sync_manual())
+                                    # 【PERF-002·方案B】统一入口:登记到 auto_sync_monitor 串行调度器
+                                    try:
+                                        import auto_sync_monitor
+                                        auto_sync_monitor.request_manual_update(CURRENT_PROJECT["manual_path"])
+                                    except Exception:
+                                        pass
                                     # 自动更新当前项目文件清单缓存
                                     update_current_project_file_list()
                                 # 触发文件变动广播
@@ -2910,12 +2954,12 @@ async def chat(req: ChatRequest):
                                         CURRENT_PROJECT["file_list"].remove(rel_old_path)
                                     if rel_new_path not in CURRENT_PROJECT["file_list"]:
                                         CURRENT_PROJECT["file_list"].append(rel_new_path)
-                                    async def sync_manual():
-                                        try:
-                                            project_manual_manager.update_manual_detail_table(CURRENT_PROJECT["manual_path"])
-                                        except:
-                                            pass
-                                    asyncio.create_task(sync_manual())
+                                    # 【PERF-002·方案B】统一入口:登记到 auto_sync_monitor 串行调度器
+                                    try:
+                                        import auto_sync_monitor
+                                        auto_sync_monitor.request_manual_update(CURRENT_PROJECT["manual_path"])
+                                    except Exception:
+                                        pass
                                     # 自动更新当前项目文件清单缓存
                                     update_current_project_file_list()
                                 # 触发文件变动广播
@@ -3331,12 +3375,12 @@ async def chat_stream(session_id: str, fast: bool = False):
                     #   · 总时长上限 12 秒:超出按比例整体压缩，单条下限保底 2ms（长任务回放不至于久等）。
                     # 【方案A·回放提速】节奏常量按 fast 参数分支（默认保持原口径不变）:
                     #   · 默认（fast=False）:18ms/5ms 打字机节奏 + 12s 总时长上限（实时任务进行中的流式观感不受影响）；
-                    #   · fast=True:正文与元事件统一 0ms + 0.5s 总上限 → 回放瞬间铺完；
+                    #   · fast=True:正文 2ms/条 + 元事件 0ms + 1.5s 总上限 → 毫秒级铺完但不 0ms 全量灌入（SEC-HOST-002 收敛卡顿）；
                     #     配合下方循环体的"每 50 条 sleep(0) 让出事件循环"，避免一次性大量 yield 堵住 asyncio 主循环。
                     if fast:
-                        _IV_TEXT = 0.0
+                        _IV_TEXT = 0.002
                         _IV_META = 0.0
-                        _TOTAL_CAP = 0.5
+                        _TOTAL_CAP = 1.5
                         _IV_FLOOR = 0.0
                     else:
                         _IV_TEXT = 0.018
@@ -4121,23 +4165,41 @@ class IsolationPathReq(BaseModel):
     path: str = ""
 
 
-def _trigger_manual_resync():
+def _trigger_manual_resync(trigger_path: str = ""):
     """隔离清单变更后立即触发一次当前项目手册同步
 
     作用:让手册第二/三章中"已被隔离路径"的原有条目在本次变更后立刻消失，
     而不是等到下一次文件事件才消失（无内容变化时内部短路，不会产生冗余写盘）。
+    参数 trigger_path:被隔离/解除隔离的相对路径，用于反推目标项目根定位手册；
+    为空时回退到当前选中项目，保证既有无参调用点行为不变。
     """
     try:
-        project_root = (CURRENT_PROJECT or {}).get("project_root") or ""
-        if not project_root or not os.path.isdir(project_root):
-            return
-        # 按命名约定在项目根目录查找项目手册（*项目手册.md）
         manual_file = ""
-        for name in os.listdir(project_root):
-            if name.endswith("项目手册.md"):
-                manual_file = name
-                break
+        project_root = ""
+        # 优先:从被隔离路径反推项目根定位手册（与 /api/file/write 同款反推逻辑，不依赖 CURRENT_PROJECT）
+        if trigger_path:
+            candidate = os.path.normpath(os.path.join(REPOSITORY_PATH, trigger_path))
+            current_dir = candidate if os.path.isdir(candidate) else os.path.dirname(candidate)
+            repo_root = os.path.normpath(REPOSITORY_PATH)
+            while current_dir.startswith(repo_root):
+                manual_files = [f for f in os.listdir(current_dir) if f.endswith("项目手册.md")]
+                if manual_files:
+                    project_root = current_dir
+                    manual_file = manual_files[0]
+                    break
+                parent_dir = os.path.dirname(current_dir)
+                if parent_dir == current_dir:
+                    break
+                current_dir = parent_dir
+        # 回退:按当前选中项目定位手册（兼容无参调用）
         if not manual_file:
+            project_root = (CURRENT_PROJECT or {}).get("project_root") or ""
+            if project_root and os.path.isdir(project_root):
+                for name in os.listdir(project_root):
+                    if name.endswith("项目手册.md"):
+                        manual_file = name
+                        break
+        if not project_root or not manual_file:
             return
         # 懒加载手册管理器，避免模块级循环依赖
         from project_manual_manager import ProjectManualManager
@@ -4146,6 +4208,8 @@ def _trigger_manual_resync():
         ).replace("\\", "/")
         ProjectManualManager().update_manual_detail_table(manual_rel)
         add_operation_log("文件操作", "✅ 隔离清单变更后已同步项目手册")
+        # 主动广播文件变动，让前端及时重载当前预览（与文件写入端点口径一致）
+        broadcast_file_change()
     except Exception as e:
         print(f"⚠️ 隔离清单变更后同步手册失败:{str(e)}")
 
@@ -4174,7 +4238,9 @@ async def add_isolation(req: IsolationPathReq):
         raise HTTPException(status_code=400, detail="不允许隔离仓库根目录")
     data = isolation_manager.add_path(rel_path)
     add_operation_log("文件操作", f"✅ 已加入项目信息隔离:{rel_path}")
-    _trigger_manual_resync()
+    _trigger_manual_resync(rel_path)
+    # 顺序铁律:先刷手册（上一行）→ 再重建 file_list，确保 AI 上下文实时不含被隔离文件
+    update_current_project_file_list()
     return {"code": 200, "data": data, "msg": "已加入项目信息隔离"}
 
 
@@ -4186,7 +4252,9 @@ async def remove_isolation(req: IsolationPathReq):
         raise HTTPException(status_code=400, detail="路径不能为空")
     data = isolation_manager.remove_path(rel_path)
     add_operation_log("文件操作", f"✅ 已解除项目信息隔离:{rel_path}")
-    _trigger_manual_resync()
+    _trigger_manual_resync(rel_path)
+    # 顺序铁律:先刷手册（上一行）→ 再重建 file_list，确保 AI 上下文实时不含被隔离文件
+    update_current_project_file_list()
     return {"code": 200, "data": data, "msg": "已解除项目信息隔离"}
 
 @app.get("/api/file/read")
@@ -4914,6 +4982,9 @@ async def set_repository_path(req: RepositoryPathSetRequest):
         config = load_config()
         config["repository_path"] = new_path
         save_config(config)
+        # PERF-003:统一广播仓库路径变更（修复原实现"只声明 global 却未赋值"缺陷）
+        # 广播对象:api_server 自身 + project_manual_manager + auto_sync_monitor + isolation_manager 上下文重注入
+        apply_repository_path_change(new_path)
         # 重新初始化白名单（新仓库路径自动加入白名单）
         init_whitelist_paths()
         # 重新构建RAG索引（异步执行）

@@ -39,7 +39,7 @@
           <!-- 【显示优化】加 ref 供 scrollToBottom() 拿到滚动容器 DOM，实现新内容自动滚到底部 -->
           <div class="box-div-6e3mh" ref="msgListRef">
             <!-- 阶段5-1（V1 主线口径）:该次级会话真实消息流（@派发 / @回报） -->
-            <template v-for="(m, i) in visibleMessages" :key="i">
+            <template v-for="(m, i) in visibleMessages" :key="m.uid || i">
               <!-- 主控派发（主控→次级）:主控机器人图标在右侧；气泡可折叠。
                    结构对齐主对话页:折叠态挂「内容容器 div」，按钮容器与内容容器同级
                    （按钮永远在气泡外侧下方，折叠时不位移、不钻进气泡） -->
@@ -185,12 +185,21 @@ interface SecMsg {
   role?: string
   content: string
   collapsed?: boolean
+  /** 【:key 稳定化·SEC-HOST-001-R4】消息稳定唯一 ID:供 v-for :key 稳定化使用，
+   *  防止中间增删消息时 Vue 按数组下标 i 复用 DOM 导致"内容/头像错位"。落盘镜像时一并保留。 */
+  uid?: string
   /** 【显示优化】用户是否手动开合过该气泡:一旦为 true，updateFoldStates() 的自动折叠规则永久跳过它，
    *  保证「用户手动展开的优先级 > 自动折叠」，避免用户正在查看时被自动折叠。
    *  mergeSecMessages 增量补齐时以"页面对象"为基准复用原引用，本标记天然继承、无需额外迁移（仅前端内存字段，不落盘）*/
   userTouched?: boolean
 }
 const messages = ref<SecMsg[]>([])
+/** 【:key 稳定化·SEC-HOST-001-R4】生成消息唯一 ID（时间戳36进制 + 随机后缀）:
+ *  供 v-for :key="m.uid || i" 稳定化使用，使中间增删消息时 Vue 按 uid 精确复用 DOM，
+ *  不再按下标 i 复用 → 根治"内容/头像错位"；落盘镜像时一并保留（与 1.vue 同款）。 */
+function genMsgUid(): string {
+  return Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8)
+}
 /** 【显示优化】消息流滚动容器 DOM 引用（模板 .box-div-6e3mh）——用于自动滚动到底部 */
 const msgListRef = ref<HTMLElement | null>(null)
 /** 【显示优化】智能折叠:记录上一条消息条数，仅在「新增气泡」时同步折叠态，避免每帧重排 */
@@ -217,10 +226,21 @@ function scrollToBottom(force = false) {
  *  三者互不同步、互不覆盖；本页可独立开关，刷新 / 重启工作台均保持自己的状态。 */
 const thinkEnabled = ref<boolean>(true)
 
-/** 实际渲染的消息列表:思考模式关闭时只过滤 think（AI 正文属于对话内容，必须保留，与主对话页口径一致） */
-const visibleMessages = computed<SecMsg[]>(() =>
-  thinkEnabled.value ? messages.value : messages.value.filter((m) => m.type !== 'think'),
-)
+/** 实际渲染的消息列表:思考模式关闭时只过滤 think（AI 正文属于对话内容，必须保留，与主对话页口径一致）。
+ *  【SEC-PERSIST-001·思考瘦身兜底】渲染层最多只展示最新 2 条 think（双保险:即使数组有残留也不渲染，防卡顿）。 */
+const visibleMessages = computed<SecMsg[]>(() => {
+  const total = messages.value.length
+  const thinkIdx: number[] = []
+  for (let i = 0; i < total; i++) {
+    if (messages.value[i] && messages.value[i].type === 'think') thinkIdx.push(i)
+  }
+  const drop = new Set(thinkIdx.slice(0, Math.max(0, thinkIdx.length - 2)))
+  return messages.value.filter((m, i) => {
+    if (drop.has(i)) return false
+    if (!thinkEnabled.value && m.type === 'think') return false
+    return true
+  })
+})
 
 /** 【阶段5-2】读取后端持久化的思考开关状态（复用 GET /api/config/get，不新建接口）:
  *  兼容两种返回形态（{code,data:{config:{...}}} 与 {code,data:{...}}）；
@@ -349,6 +369,10 @@ let streamedThisTurn = false
  *  （否则用户会看到回放/流式出来的正文被旧落盘内容覆盖 → 内容闪退、冻住不动）。 */
 let replaying = false
 
+/** 【SEC-PERSIST-002·回放期挂起合并】回放期间 mergeSecMessages 收到的 fresh（历史轮镜像）先挂起，
+ *  待 sec_replay_end 回放结束后再补合并一次，避免镜像中的历史轮被整段丢弃（"只剩一轮"根因之一）。 */
+let pendingMergeArr: SecMsg[] | null = null
+
 /** 【方案B·根因修复】本地已持有完整本轮快照的标记:
  *  由 loadSecMessages 在「localStorage 读到非空」或「后端事件粒度镜像读到非空」时置 true。
  *  切回本页时该标记为 true，意味着页面上已有完整本轮内容 —— 此时 SSE 建连回放只需保证
@@ -392,9 +416,27 @@ function appendThink(text: string) {
   if (roundThinkMsg && messages.value.includes(roundThinkMsg)) {
     roundThinkMsg.content = String(roundThinkMsg.content || '') + text
   } else {
-    messages.value.push({ type: 'think', content: text, collapsed: false })
+    messages.value.push({ type: 'think', content: text, collapsed: false, uid: genMsgUid() })
     roundThinkMsg = messages.value[messages.value.length - 1]
   }
+  // 【SEC-PERSIST-001·思考瘦身】新思考归并后裁剪:数组只保留最新 2 条 think（更早的从数组移除，缓解 DOM 开销）
+  pruneThinkMessages()
+}
+
+/** 【SEC-PERSIST-001·思考瘦身】数组只保留最新 2 条 think 气泡:
+ *  从尾部往前数第 3 条及更早的 think → 从数组移除；roundThinkMsg 指针若指向被移除对象则置空。
+ *  调用时机:① appendThink 新思考归并后；② loadSecMessages 合并后（防历史全量 think 复活）。 */
+function pruneThinkMessages() {
+  const KEEP = 2
+  const idxs: number[] = []
+  for (let i = messages.value.length - 1; i >= 0; i--) {
+    if (messages.value[i] && messages.value[i].type === 'think') idxs.push(i)
+  }
+  if (idxs.length <= KEEP) return
+  const removeSet = new Set(idxs.slice(KEEP))
+  const kept = messages.value.filter((_, i) => !removeSet.has(i))
+  if (roundThinkMsg && !kept.includes(roundThinkMsg)) roundThinkMsg = null
+  messages.value.splice(0, messages.value.length, ...kept)
 }
 
 /** AI 正文流式追加:兼容"增量 delta"与"累积 full"两种后端口径，落地口径与主对话页 appendAiOutput 100% 一致。
@@ -414,7 +456,7 @@ function appendAiOutput(text: string) {
     if (text.length >= cur.length && text.startsWith(cur)) last.content = text
     else last.content = cur + text
   } else {
-    messages.value.push({ type: 'ai', content: text })
+    messages.value.push({ type: 'ai', content: text, uid: genMsgUid() })
     roundAiMsg = messages.value[messages.value.length - 1]
   }
 }
@@ -433,6 +475,9 @@ function flushDomUpdates() {
   rafId = 0
   if (pendingThink) { appendThink(pendingThink); pendingThink = '' }
   if (pendingStream) { appendAiOutput(pendingStream); pendingStream = '' }
+  // 【SEC-HOST-002·去 deep 配套】续写已有气泡只改 content（不换引用、不变长度）→ 浅层 watch 不触发，
+  // 故在此"流式落点唯一出口"显式补一次持久化调度，保证流式过程也实时落盘（与旧 deep:true 行为等价、零功能损失）。
+  schedulePersist()
 }
 
 /** 调度一次帧刷新:rAF 一帧内只跑一次（无 rAF 环境退化为 setTimeout 16ms） */
@@ -495,6 +540,9 @@ let secPersistTimer: any = null
  */
 function persistSecMessages() {
   if (secPersistTimer) { clearTimeout(secPersistTimer); secPersistTimer = null }
+  // 【SEC-PERSIST-001·滚动窗口】落盘前先裁到最近 4 轮（先裁后写，保证镜像与内存一致；
+  //   trimRoundsToLimit 原地裁剪 messages.value，不改引用）
+  trimRoundsToLimit(messages.value, 4)
   const data = messages.value
   try { localStorage.setItem(secCacheKey(), JSON.stringify(data)) } catch {}
   try {
@@ -636,6 +684,23 @@ function lastRoundStartIndex(list: SecMsg[]): number {
   return lastDispatch
 }
 
+/** 【SEC-PERSIST-001·滚动窗口】按 dispatch 边界裁轮:保留最近 maxRounds 轮（含当前轮），
+ *  超出时从数组头部裁掉最早轮的全部事件（dispatch / think / ai / tool / report）。
+ *  轮边界 = dispatch 事件；1 轮 = 一条 dispatch 到下一轮 dispatch 之前的所有事件。
+ *  用途:persistSecMessages 落盘前 / loadSecMessages 合并后统一调用，保证镜像与内存一致；
+ *  原地裁剪（splice）保持 list 引用不变，避免破坏其他指针。 */
+function trimRoundsToLimit(list: SecMsg[], maxRounds = 4): SecMsg[] {
+  const starts: number[] = []
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] && list[i].type === 'dispatch') starts.push(i)
+  }
+  if (starts.length <= maxRounds) return list
+  // 超出:裁到「倒数第 maxRounds 条 dispatch」的位置（该轮及之后全部保留，更早整轮丢弃）
+  const cut = starts[starts.length - maxRounds]
+  if (cut > 0) list.splice(0, cut)
+  return list
+}
+
 /** 方案A/B-1:把后端次级会话历史消息（{role,header,content,msg_type}）转为页面消息模型
  *  msg_type（后端回读新增字段）:think=思考过程 / tool=工具执行 / 空=派发或回报；
  *  有 msg_type 时优先按类型分气泡（与实时 SSE 表现一致），兼容旧记录（无该字段 → 走 role 分支）。 */
@@ -712,7 +777,9 @@ async function loadSecMessages() {
       const _md = _mj && Array.isArray(_mj.data) ? _mj.data : []
       if (_md.length) {
         // 只保留合法 SecMsg（type/content 均为 string），再做一次指纹去重（防镜像被污染）
+        // 【:key 稳定化·SEC-HOST-001-R4】对旧版镜像（无 uid）补 stable uid，保证 v-for :key 稳定
         _arr = dedupeSecMessages(_md.filter((m: any) => m && typeof m.type === 'string' && typeof m.content === 'string'))
+          .map((m: any) => m.uid ? m : { ...m, uid: genMsgUid() })
         // 【方案B·根因修复】后端事件粒度镜像已有非空数据 → 标记"本地已完整"
         //   （镜像就是本页 messages 数组的原样落盘，与实时/回放 100% 同口径）
         localSnapshotReady = true
@@ -728,7 +795,8 @@ async function loadSecMessages() {
       // 此处兼容双层（data.data）与单层（data）两种结构
       const _inner = j && j.data && j.data.data ? j.data.data : (j && j.data ? j.data : null)
       const _oj = _inner && Array.isArray(_inner.messages) ? _inner.messages : []
-      _arr = _oj.map(convertSecHistoryMsg)
+      // 【:key 稳定化·SEC-HOST-001-R4】历史回退路径同样补 stable uid
+      _arr = _oj.map((m: any) => ({ ...convertSecHistoryMsg(m), uid: genMsgUid() }))
     }
     if (_arr.length) {
       // 【方案A-2·根因修复】回读命中非空 → 先对"本地缓存回灌产生的重复副本"做一次归一化去重，
@@ -737,6 +805,12 @@ async function loadSecMessages() {
       mergeSecMessages(_arr)
     }
   } catch {}
+  // 【SEC-PERSIST-001·滚动窗口】合并完成后统一治理:先裁到最近 4 轮，再瘦身思考（防历史遗留全量 think 复活）
+  trimRoundsToLimit(messages.value, 4)
+  pruneThinkMessages()
+  // 【SCROLL-001·启动回读滚底】回读/合并完成后强制滚底（兜住"有缓存/早退"分支，含 merged.length 相等时的场景；
+  //   scrollToBottom 内部已 nextTick，DOM 更新后立即滚底）
+  scrollToBottom(true)
 }
 
 /** 合并式回读（重写）:保留用户折叠状态 + 保证新内容立刻可见。
@@ -767,12 +841,11 @@ function mergeSecMessages(fresh: SecMsg[]) {
   //    → 用户看到内容闪退、必须切页才蹦出来（这正是缺陷2 的机制）。
   //    故回放期只做一件事:把 fresh 中 messages 尚未包含的「新条目」按序补到末尾，不覆盖、不重建。
   if (replaying) {
-    // 【方案B-1·根因修复】回放期直接丢弃本次回读结果（fresh 整段忽略）:
-    //   回放期间「回放事件流」是本轮唯一真源；后端落盘历史（fresh）此刻仍是
-    //   「轮粒度 + 工具结果已净化」的旧口径，与页面上正由回放铺出的
-    //   「事件粒度 + 含工具块原文」气泡口径不一致 —— 按「完全相等」补尾部必然判不出重复，
-    //   于是每次切页回来都追加一份派发/思考/正文 → 多次切页即多次累积重复。
-    //   口径:回放期一律不合并 fresh；历史轮的补齐交给 onopen（首屏）与切回页面时的合并回读。
+    // 【SEC-PERSIST-002·回放期挂起】不再整段丢弃 fresh（历史轮镜像）:
+    //   回放期间「回放事件流」是本轮唯一真源，不能立即合并（口径失配会累积重复）；
+    //   但也不能整段丢弃（否则打开页面时镜像里的历史轮被永久丢掉 → 只剩一轮）。
+    //   改为:先挂起到 pendingMergeArr，待 sec_replay_end 回放结束后补合并一次。
+    pendingMergeArr = fresh
     return
   }
   // ① 首屏:整段铺
@@ -823,10 +896,15 @@ function mergeSecMessages(fresh: SecMsg[]) {
   // 【显示优化】回读补齐完成 → 强制滚到底部（切回页面 / 切项目重载后立刻看到最新内容）
   scrollToBottom(true)
 }
-/** 防抖落盘:400ms 合并，避免流式每帧全量写盘阻塞主线程 */
-watch(messages, () => {
+/** 【SEC-HOST-002·去 deep 治卡顿】防抖落盘（独立函数，供 watch 与 flushDomUpdates 共用）:
+ *  原用 `deep: true` 深度遍历 messages 全字段（流式高频增改时 O(n×帧) 开销）；
+ *  改为"浅层长度订阅 + 流式落点显式调用"等价口径 —— 落盘/折叠/滚底职责不变、观感等同，唯消除深度遍历开销。*/
+function schedulePersist() {
   if (secPersistTimer) clearTimeout(secPersistTimer)
   secPersistTimer = setTimeout(() => { persistSecMessages() }, 400)
+}
+watch(() => messages.value.length, () => {
+  schedulePersist()
   // 【显示优化】任意"新增气泡"都同步折叠态 + 自动滚底（think / ai / report 的流式新增同样触发）:
   //  原实现只在 SSE「dispatch 到达」时折叠，think / ai / report 增量新增气泡不触发 → 历史气泡不折叠；
   //  现 updateFoldStates() 已跳过 userTouched 气泡，"用户点击被重置"的顾虑从根上消除，故放开触发条件。
@@ -836,7 +914,7 @@ watch(messages, () => {
     // AI 流式新增 → 智能跟随（用户正在上翻时不打断）；派发/回读等强制滚底由各自分支另行调用
     scrollToBottom(false)
   }
-}, { deep: true })
+})
 
 /** 阶段5-1:SSE 单连接句柄（次级独立通道 /api/chat/stream/sec_{SEC_SLOT}，与主控 default 物理隔离） */
 let es: EventSource | null = null
@@ -980,11 +1058,10 @@ function connectSSE() {
         //   现改为:先取末尾最后一条 dispatch 内容做"本轮指印"，再用归一化指纹从列表头找到【最早】等价的
         //   dispatch，从那里开始整段裁掉 —— 无论累积了多少份重复副本，都被一次性清干净。
         //   边界:messages 中无 dispatch（首屏为空 / 仅历史无 dispatch）→ 返回 -1 → 不裁，回放直接在末尾追加，同样不重复。
-        const _list = messages.value
-        const _roundStart = lastRoundStartIndex(_list)
-        if (_roundStart >= 0) {
-          messages.value = _list.slice(0, _roundStart)
-        }
+        // 【SEC-PERSIST-001·修正】不再强制裁剪历史轮:
+        //   原逻辑用 lastRoundStartIndex 反查"等价 dispatch"，本轮 dispatch 尚未推入时
+        //   会误裁到历史轮起点 → 累积多轮被一次性清空（"只剩 1 轮"根因之一）。
+        //   现改为:依赖 mergeSecMessages 归一化指纹去重 + 4 轮滚动窗口（trimRoundsToLimit）统一治理。
         return
       }
       if (msg.type === 'sec_replay_end') {
@@ -994,6 +1071,12 @@ function connectSSE() {
         //   口径失配 → 必然再追加一份 → 这是"切页一次多一份"最确定的注入点。
         //   口径:本轮以回放为唯一真源；历史轮补齐交给 onopen（首屏）与切回时机的合并回读。
         replaying = false
+        // 【SEC-PERSIST-002·补合并】回放期被挂起的历史轮镜像，此刻补合并一次（replaying 已置 false）。
+        if (pendingMergeArr) {
+          const _pend = pendingMergeArr
+          pendingMergeArr = null
+          mergeSecMessages(_pend)
+        }
         flushDomUpdates()
         return
       }
@@ -1018,13 +1101,13 @@ function connectSSE() {
           return null
         }
         if (_sq && !_hasSame('dispatch', _sq)) {
-          messages.value.push({ type: 'dispatch', content: _sq, collapsed: false })
+          messages.value.push({ type: 'dispatch', content: _sq, collapsed: false, uid: genMsgUid() })
         }
         if (_sr && !_hasSame('think', _sr)) {
-          messages.value.push({ type: 'think', content: _sr, collapsed: false })
+          messages.value.push({ type: 'think', content: _sr, collapsed: false, uid: genMsgUid() })
         }
         if (_so && !_hasSame('ai', _so)) {
-          messages.value.push({ type: 'ai', content: _so, collapsed: false })
+          messages.value.push({ type: 'ai', content: _so, collapsed: false, uid: genMsgUid() })
         }
         // 无论是否新铺，本轮指针都要指向最后一条 think/ai（后续流式增量才能正确追加）
         if (_sr) roundThinkMsg = _findLast('think')
@@ -1043,7 +1126,7 @@ function connectSSE() {
         roundAiMsg = null
         // 新一轮开始 → 清零"本轮已流式"标记（收尾 report 去重的权威口径）
         streamedThisTurn = false
-        messages.value.push({ type: 'dispatch', content: msg.content ?? msg.text ?? '' })
+        messages.value.push({ type: 'dispatch', content: msg.content ?? msg.text ?? '', uid: genMsgUid() })
         taskActive.value = true
         // 新一轮开始 → 折叠历史、展开最新一条。
         // 【显示优化】updateFoldStates() 内部已跳过 userTouched 气泡，用户手动开合不会再被重置。
@@ -1080,7 +1163,7 @@ function connectSSE() {
         }
         const _isDupAi = !!(streamedThisTurn || _anyAiSame)
         if (_reportText && !_isDupAi) {
-          messages.value.push({ type: 'report', content: _reportText })
+          messages.value.push({ type: 'report', content: _reportText, uid: genMsgUid() })
         }
         // 结束信号兜底（Step 3）:次级已走独立通道，主控的 memory_saved 不再进本页，
         // 故在本轮最终回报到达时熄灭能量条，避免能量条常亮。
@@ -1130,14 +1213,15 @@ function connectSSE() {
   }
 }
 
-onMounted(() => {
-  connectSSE()
+onMounted(async () => {
   // 顶部显示当前项目名，并跟随主窗/悬浮窗的项目切换（读 localStorage['current_selected_project']）
   syncProjectFromStorage()
   // 顶部显示本页次级角色名（"开发 · 模型名"）
   loadSecRoleLabel()
-  // 方案A:恢复上次的次级对话消息（localStorage 优先，为空则从后端回读）
-  loadSecMessages()
+  // 【SEC-PERSIST-002·顺序化】先 await 恢复历史消息（铺满镜像历史轮 + 置 localSnapshotReady=true），
+  //   再建 SSE 连接 —— 消除"建连回放（只铺当前轮）与读镜像抢跑"导致的 skipReplay 失效、历史轮被清空。
+  await loadSecMessages()
+  connectSSE()
   // 【阶段5-2·T4】恢复思考模式开关的持久化状态（不 await:异步读取，不阻塞 SSE 与后续事件监听注册）
   loadThinkMode()
   // 页面重新可见时补一次合并式回读（替代原定时轮询；非周期性，不影响折叠状态与流式观感）

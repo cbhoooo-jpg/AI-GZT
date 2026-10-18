@@ -555,8 +555,13 @@ async function loadIsolation() {
 function isCurrentIsolated(): boolean {
   const cur = ctxData.value
   if (!cur) return false
-  const p = cur.path
-  return isolationPaths.value.some((ip) => p === ip || p.startsWith(ip + '/'))
+  // 比对前统一转小写:与后端 file_filter_config.is_isolated_path 口径对齐
+  // 注意:仅转换"比对用的临时字符串"，ctxData / isolationPaths 原值保持不变（数据层零侵入）
+  const p = cur.path.toLowerCase()
+  return isolationPaths.value.some((ip) => {
+    const k = String(ip).toLowerCase()
+    return p === k || p.startsWith(k + '/')
+  })
 }
 
 /** ===== 右键菜单 ===== */
@@ -646,6 +651,8 @@ async function doIsolate() {
     await post('/api/isolation/add', { path: node.path })
     await loadIsolation()
     refreshTree()
+    // 隔离变更后重载当前预览，避免展示已失效的旧内容（保持实时一致）
+    if (currentPath.value) await readFile(currentPath.value)
   } catch (e) {
     console.error('加入隔离失败', e)
   }
@@ -660,6 +667,8 @@ async function doUnisolate() {
     await post('/api/isolation/remove', { path: node.path })
     await loadIsolation()
     refreshTree()
+    // 解除隔离后重载当前预览，保持与后端隔离清单实时一致
+    if (currentPath.value) await readFile(currentPath.value)
   } catch (e) {
     console.error('解除隔离失败', e)
   }

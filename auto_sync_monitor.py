@@ -52,6 +52,15 @@ def get_repository_path() -> str:
 # 全局仓库路径（启动时动态获取，避免硬编码）
 REPOSITORY_PATH = get_repository_path()
 
+def update_repository_path(new_path: str) -> None:
+    """PERF-003:热更新本模块内存态仓库路径（由 api_server.apply_repository_path_change 统一广播调用）
+
+    与 project_manual_manager.update_repository_path 同名同构；
+    更新后，模块内 relpath 计算/扫盘起始路径统一使用新基准，避免基准分叉。
+    """
+    global REPOSITORY_PATH
+    REPOSITORY_PATH = os.path.normpath(new_path).replace("\\", "/")
+
 # 日志配置:同时输出到控制台和持久化文件
 os.makedirs("logs", exist_ok=True)
 logging.basicConfig(

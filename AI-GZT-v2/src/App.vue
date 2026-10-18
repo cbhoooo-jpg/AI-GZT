@@ -2,6 +2,8 @@
   <div class="lc-scale" :style="scaleStyle">
     <div class="lc-frame" :class="{ 'lc-frame-float': isFloatMode }">
       <router-view />
+      <!-- SEC-HOST-001 阶段3:全局常驻次级宿主（独立于路由，任何页面都常驻） -->
+      <SecHost />
     </div>
   </div>
 </template>
@@ -17,6 +19,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { CSSProperties } from 'vue'
 import { useRoute } from 'vue-router'
+// SEC-HOST-001 阶段3:全局常驻次级宿主（与主对话/悬浮窗同构，App 挂载后全局常驻）
+import SecHost from './components/SecHost.vue'
 
 /** 兜底基准宽（px）:内容探测失败（0 / NaN / 异常）时回退该值，保证任何环境下都有可用基准（C9 单一数据源） */
 const FALLBACK_BASE_WIDTH = 1280

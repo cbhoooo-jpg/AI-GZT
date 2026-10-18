@@ -78,6 +78,19 @@ if !errorlevel! neq 0 (
 echo ✅ 依赖安装/校验完成
 echo.
 
+:: [3.5/5] 构建前端资源（P0-4:避免修改前端后打包带入旧 dist，构建失败即中止打包）
+echo [步骤3.5] 正在构建前端资源（AI-GZT-v2/dist）...
+pushd "%~dp0AI-GZT-v2"
+call npm run build
+if !errorlevel! neq 0 (
+    echo ❌ 前端构建失败，已中止打包，请检查 AI-GZT-v2 构建日志后重试。
+    popd
+    goto error_exit
+)
+popd
+echo ✅ 前端资源构建完成
+echo.
+
 :: [4/5] 使用虚拟环境Python执行全外置依赖版打包（build_nodeps.py 自动完成PyInstaller绿色包+外置版Inno安装包编译）
 echo [4/5] 开始执行打包（外置依赖模式:PyInstaller编译+不内置第三方库，约3-10分钟）...
 echo.

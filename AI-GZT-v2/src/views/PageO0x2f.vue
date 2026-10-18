@@ -52,6 +52,8 @@
             <div class="box-div-4w6en">
               <!-- 【显示优化】加 ref 供 scrollToBottom() 拿到滚动容器 DOM，实现新内容自动滚到底部 -->
               <div class="box-div-wvyv4" ref="msgListRef">
+                <!-- 【RENDER-002】"加载更早"入口:默认只渲染最近 20 条，点击后一次性全展开（纯文字，无图标） -->
+                <button v-if="hasEarlierHidden" class="box-button-loadmore" type="button" @click="handleExpandAll">加载更早</button>
                 <!-- 阶段5-1（V1 主线口径）:消息流 v-for，任务卡作为 type='task' 条目融流；思考关闭时 think 气泡不渲染 -->
                 <template v-for="(m, i) in visibleMessages" :key="i">
                   <div v-if="m.type === 'user'" class="box-div-d1c5j">
@@ -207,8 +209,43 @@ const chatInput = ref<string>('')
  *  各自刷新 / 重启工作台均保持自己的状态（彻底消除旧实现共用一个字段导致的状态互相覆盖）。 */
 const thinkMode = ref<boolean>(true)
 
-/** 实际渲染的消息列表:思考模式关闭时过滤掉所有 think 类型（原数据不丢，重新开启即还原） */
-const visibleMessages = computed(() => (thinkMode.value ? messages.value : messages.value.filter((m) => m.type !== 'think')))
+/** 【RENDER-002】渲染窗口配置:默认只渲染最近 20 条，更早内容点击"加载更早"后全量展开 */
+const RENDER_WINDOW = 20
+/** 【RENDER-002】思考内容裁剪:仅保留最近 2 条 think 参与渲染（数据层 messages 零侵入，原数据不丢） */
+const THINK_KEEP = 2
+/** 【RENDER-002】"加载更早"展开状态:默认 false（只显示最近 RENDER_WINDOW 条）；切项目 / 重载历史时复位 */
+const expandAll = ref<boolean>(false)
+/** 【RENDER-002】消息过滤层（计算层，数据层 messages 只读不删）:
+ *  · thinkMode 关闭 → 过滤掉所有 think（保持原语义）；
+ *  · thinkMode 开启 → think 类消息仅保留最近 THINK_KEEP 条（其余不参与渲染，数据仍在 messages 中）。 */
+const filteredMessages = computed<ChatMsg[]>(() => {
+  const all = messages.value
+  if (!thinkMode.value) return all.filter((m) => m.type !== 'think')
+  // think 只保留最近 THINK_KEEP 条:从后往前数，超过 THINK_KEEP 的 think 全部剔除
+  let thinkSeen = 0
+  const keep = new Set<ChatMsg>()
+  for (let i = all.length - 1; i >= 0; i--) {
+    const m = all[i]
+    if (m.type === 'think') {
+      thinkSeen++
+      if (thinkSeen > THINK_KEEP) continue
+    }
+    keep.add(m)
+  }
+  return all.filter((m) => keep.has(m))
+})
+/** 【RENDER-002】实际渲染的消息列表:默认只显示最近 RENDER_WINDOW 条；expandAll=true 时全量。
+ *  原数据 messages 不丢，展开后与优化前展示一致（数据层零侵入）。 */
+const visibleMessages = computed<ChatMsg[]>(() => {
+  const list = filteredMessages.value
+  if (expandAll.value || list.length <= RENDER_WINDOW) return list
+  return list.slice(list.length - RENDER_WINDOW)
+})
+/** 【RENDER-002】是否还有更早内容被窗口隐藏（决定"加载更早"入口显隐） */
+const hasEarlierHidden = computed<boolean>(() => {
+  if (expandAll.value) return false
+  return filteredMessages.value.length > RENDER_WINDOW
+})
 
 /** 【阶段5-2】读取后端持久化的思考开关状态（复用 GET /api/config/get，不新建接口）:
  *  兼容两种返回形态（{code,data:{config:{...}}} 与 {code,data:{...}}）；
@@ -618,19 +655,48 @@ async function switchProject() {
 let persistTimer: any = null
 /** 【显示优化】消息流滚动容器 DOM 引用（模板 .box-div-wvyv4）——用于自动滚动到底部 */
 const msgListRef = ref<HTMLElement | null>(null)
+/** 【PERF-001·方案B】滚动 rAF 合并状态:
+ *  流式期间 scrollToBottom 会被 watch / appendThink / appendAiOutput 多处叠发触发，
+ *  原先每次 nextTick 后同步读 scrollHeight（强制 reflow）→ 同帧多次 reflow 阻塞主线程。
+ *  现改为 rAF 合并:同一帧内多次调用只跑一次 reflow，最终以"最后一次的 force 值"为准。 */
+let pendingScrollForce = false
+let scrollRafId = 0
 /** 【显示优化】自动滚动到底部:
  *  · force = false（默认）:仅当用户"已在底部附近"时才跟随滚动——用户正在向上翻阅历史时不打断阅读；
  *  · force = true:无条件滚到底部，用于"首屏历史加载完 / 用户主动发送消息 / 跨窗补插消息"等确定要看的时刻。*/
 function scrollToBottom(force = false) {
   nextTick(() => {
-    const el = msgListRef.value
-    if (!el) return
-    if (!force) {
-      // 距底部 80px 以内视为"正在跟读"，此时才自动跟随；已上翻则不动
-      const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80
-      if (!nearBottom) return
-    }
-    el.scrollTop = el.scrollHeight
+    // 【PERF-001·方案B】同帧多次调用合并为一次 rAF（force 取"或"语义:任一调用要求强制滚底即强制）
+    pendingScrollForce = pendingScrollForce || force
+    if (scrollRafId) return
+    scrollRafId = requestAnimationFrame(() => {
+      scrollRafId = 0
+      const _force = pendingScrollForce
+      pendingScrollForce = false
+      const el = msgListRef.value
+      if (!el) return
+      if (!_force) {
+        // 距底部 80px 以内视为"正在跟读"，此时才自动跟随；已上翻则不动
+        const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+        if (!nearBottom) return
+      }
+      el.scrollTop = el.scrollHeight
+    })
+  })
+}
+/** 【RENDER-002】展开全部历史消息（"加载更早"按钮点击）:
+ *  通过"展开前 scrollHeight 差"补偿 scrollTop，避免视图跳动。
+ *  数据层 messages 未变，仅把渲染窗口从 RENDER_WINDOW 放开为全量。 */
+function handleExpandAll() {
+  const el = msgListRef.value
+  const prevHeight = el ? el.scrollHeight : 0
+  expandAll.value = true
+  nextTick(() => {
+    const target = msgListRef.value
+    if (!target) return
+    // 展开后高度增长量 = 新增内容高度；把 scrollTop 向后推同样的距离 → 原可见内容位置不变
+    const delta = target.scrollHeight - prevHeight
+    if (delta > 0) target.scrollTop += delta
   })
 }
 /** 智能折叠:记录上一条消息条数，仅在「新气泡出现」时同步折叠态，避免每帧重排 */
@@ -655,6 +721,8 @@ function persistMessagesToBackend() {
 }
 /** 载入当前项目的消息缓存（切项目 / 挂载时调用）:localStorage 优先，为空则从后端回读（治本:端口变化/换浏览器 origin 隔离） */
 async function loadProjectMessages() {
+  // 【RENDER-002】切项目 / 重载历史时复位"加载更早"窗口（回到默认只显示最近 20 条）
+  expandAll.value = false
   // 【配套】加载前先锁定本次归属项目名:此后落盘（persistMessages）一律以它为准，
   //  与即将替换进 messages.value 的内容严格同源，杜绝"写进别的项目 key"。
   loadedProjectName = currentProjectName()
@@ -698,9 +766,10 @@ function updateFoldStates() {
     m.collapsed = i !== list.length - 1
   })
 }
-/** 防抖落盘:流式输出每帧都改 messages 触发本 watch，改为 400ms 合并一次，
- *  避免"每帧一次全量 JSON.stringify + 同步写盘"阻塞主线程导致的点击延迟 */
-watch(messages, () => {
+/** 【PERF-001·方案B】防抖落盘（400ms 合并）:
+ *  浅 watch 后"流式只改最末一条 content、不改数组长度"不再触发 watch，
+ *  故抽为独立函数，由 appendThink / appendAiOutput 末尾显式调用兜底落盘。 */
+function schedulePersist() {
   if (persistTimer) clearTimeout(persistTimer)
   persistTimer = setTimeout(() => {
     // 与 persistMessages 同源:防抖落盘也用 loadedProjectName，防切项目瞬间写错 key
@@ -708,6 +777,14 @@ watch(messages, () => {
     persistMessagesToBackend()
     persistTimer = null
   }, 400)
+}
+/** 【PERF-001·方案B·治本】由 deep watch 改浅 watch（仅监听数组长度）:
+ *  原 `watch(messages, ..., { deep: true })` 每帧递归遍历整棵 messages（长对话 O(n) 主线程损耗，卡顿主源）；
+ *  流式增量只改"最末一条气泡 content"、不改数组长度 → 浅 watch 天然不触发 → 无 O(n) 递归；
+ *  落盘/滚底/折叠仍由"显式 schedulePersist + 长度变化回调"完整覆盖，功能零回退。
+ *  （新增气泡 push 时长度变化 → 回调照常触发，语义与改前一致） */
+watch(() => messages.value.length, () => {
+  schedulePersist()
   // 【显示优化】任意"新增气泡"都同步折叠态 + 自动滚底（think / ai / 次级消息的流式新增同样触发）:
   //  原 A2 修复刻意收窄到"仅用户消息"是为规避"用户手动展开被自动折叠重置"；
   //  现 updateFoldStates() 已跳过 userTouched 气泡，该顾虑从根上消除，故放开触发条件。
@@ -718,7 +795,7 @@ watch(messages, () => {
     // 用户主动发消息 → 强制滚底；AI 流式新增 → 智能跟随（用户正在上翻时不打断）
     scrollToBottom(lastType === 'user')
   }
-}, { deep: true })
+})
 
 /** ===== Q3甲:能量条状态机（SSE task_active → 蓝色流光；memory_saved / error → 熄灭） ===== */
 let es: EventSource | null = null
@@ -768,6 +845,8 @@ function appendThink(text: string) {
     messages.value.push({ type: 'think', content: text })
     roundThinkMsg = messages.value[messages.value.length - 1]
   }
+  // 【PERF-001·方案B】浅 watch 兜底:内容增量不改变数组长度、不触发 watch → 显式触发防抖落盘
+  schedulePersist()
 }
 
 /** AI 正式回复流式直显（对齐原版 ai_output_stream 口径）:
@@ -787,6 +866,8 @@ function appendAiOutput(text: string) {
     messages.value.push({ type: 'ai', content: text })
     roundAiMsg = messages.value[messages.value.length - 1]
   }
+  // 【PERF-001·方案B】浅 watch 兜底:内容增量不改变数组长度、不触发 watch → 显式触发防抖落盘
+  schedulePersist()
 }
 
 /** 方案A:切页/重连后从后端拉取本轮输出快照，按 query 找回对应问答对，实时补齐断线期间丢弃的流式增量。
@@ -841,6 +922,9 @@ async function syncLastOutput() {
     if (snap.done === true && taskActive.value) taskActive.value = false
     // 补齐后立即落盘一次，保证切页往返不回放
     persistMessages()
+    // 【SCROLL-001·补齐后滚底】syncLastOutput 异步补插 think/ai 消息后会"顶掉"loadProjectMessages 末尾的滚底，
+    //   故此处 DOM 更新后强制滚底一次（主对话页 + 悬浮窗同组件，一处双端生效）
+    nextTick(() => scrollToBottom(true))
   } catch (e) {
     console.error('[sync] 补齐本轮输出失败（已忽略）:', e)
   }
@@ -1088,6 +1172,11 @@ onMounted(async () => {
   // 跨窗口项目同步:监听其他窗口切换项目（本窗口不触发，天然无死循环）
   window.addEventListener('storage', onStorageChange)
   await loadProjects()
+  // 【SCROLL-002·打开/切回多帧兜底滚底】onMounted 内 loadProjectMessages / syncLastOutput 均异步、
+  //  且 SSE 回放 + 历史帧补插会持续追加富内容（代码块/工具块）撑高容器；单次滚底会被"顶掉"。
+  //  这里在 nextTick + 短延时（300ms）各强制兜底一次，覆盖异步补插 + SSE 回放两个窗口。
+  nextTick(() => scrollToBottom(true))
+  setTimeout(() => scrollToBottom(true), 300)
 })
 
 onUnmounted(() => {
@@ -1157,6 +1246,26 @@ onUnmounted(() => {
      theme.js 加载成功时其写入 :root 的内联 style 优先级更高，自动跟随主题色，两层互不干扰。 */
   color: var(--primary, #165DFF);
   background-color: #f2f3f5;
+}
+
+/* 【RENDER-002】"加载更早"入口按钮:纯文字、居中、无图标；风格对齐 .box-button-msgact
+   hover 走全局主色令牌 var(--primary, #165DFF)，与主题统一切换蛛丝合缝 */
+.box-button-loadmore {
+  align-self: center;
+  border: 1px solid var(--primary-light, #E8F0FF);
+  background: transparent;
+  color: #86909c;
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 4px 12px;
+  margin-bottom: 4px;
+  border-radius: 12px;
+  cursor: pointer;
+  transition: color .15s ease, border-color .15s ease;
+}
+.box-button-loadmore:hover {
+  color: var(--primary, #165DFF);
+  border-color: var(--primary, #165DFF);
 }
 
 /* 折叠态:限制高度（4.8em ≈ 3 行，对齐旧版 chat_ui.html 的 .content.fold）+ 隐藏溢出，点击「▸」恢复 */

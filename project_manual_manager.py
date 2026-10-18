@@ -45,7 +45,16 @@ def get_repository_path() -> str:
 # 全局仓库路径（动态获取，支持配置热更新）
 REPOSITORY_PATH = get_repository_path()
 
-# 全局解析失败缓存：key=文件路径，value=(失败次数, 下次可重试时间戳)
+def update_repository_path(new_path: str) -> None:
+    """PERF-003:热更新本模块内存态仓库路径（由 api_server.apply_repository_path_change 统一广播调用）
+
+    避免"改配置需重启"——模块级 REPOSITORY_PATH 只在加载时读一次，
+    若不通过本函数原地更新，手册刷新/明细扫描仍会用旧基准路径。
+    """
+    global REPOSITORY_PATH
+    REPOSITORY_PATH = os.path.normpath(new_path).replace("\\", "/")
+
+# 全局解析失败缓存:key=文件路径，value=(失败次数, 下次可重试时间戳)
 PARSE_FAIL_CACHE = {}
 # ===== 第二阶段:多格式代码元数据提取统一配置（策略模式，新增格式只需注册提取器） =====
 # 单文件类/函数条目上限，防止异常文件/第三方库灌爆手册第三章
@@ -771,15 +780,19 @@ class ProjectManualManager:
                     if len(cells) >= 1 and cells[0]:
                         existing_rows[cells[0]] = cells
             
-            # 生成新的表格内容：保留所有手动新增的待生成条目，仅更新已存在文件的信息
+            # 生成新的表格内容:保留所有手动新增的待生成条目，仅更新已存在文件的信息
             new_table_rows = []
             processed_files = set()
+            # 【PERF-002·方案B·双次解析消除】meta 缓存:第二章循环已算的元数据复用给第三章，
+            # 避免每文件重复走 extract_code_metadata（全量 AST 解析，是大目录的主要耗时源）
+            meta_cache = {}
             
             # 先处理项目中真实存在的文件
             for file_path in all_files:
                 processed_files.add(file_path)
                 # 提取元数据
                 meta = self.extract_code_metadata(os.path.relpath(os.path.join(project_root, file_path), REPOSITORY_PATH))
+                meta_cache[file_path] = meta  # 【PERF-002·方案B】缓存供第三章复用
                 
                 if file_path in existing_rows:
                     # 已有行:文件名列保留手册值，其余列从文件强制覆盖
@@ -805,11 +818,15 @@ class ProjectManualManager:
             new_table = "| 文件名称 | 所属项目 | 功能描述 |\n| --- | --- | --- |\n"+ "\n".join(new_table_rows)
             new_content = self.detail_table_pattern.sub(f"## 二、全项目文件明细清单\n{new_table.rstrip()}", content)
             
-            # 新增：自动生成第三章节文件功能明细
+            # 新增:自动生成第三章节文件功能明细
             file_detail_content = "## 三、项目所有文件功能明细（文件开发完成后自动更新）\n"
             for file_path in all_files:
-                meta = self.extract_code_metadata(os.path.relpath(os.path.join(project_root, file_path), REPOSITORY_PATH))
-                file_detail_content += f"\n### 📄 文件名：{file_path}\n"
+                # 【PERF-002·方案B·双次解析消除】复用第二章已算元数据，不再重复 AST 解析；
+                # 兜底:缓存缺失时（如后续新增中间过滤）仍按原路径重算，保证行为零回退。
+                meta = meta_cache.get(file_path)
+                if meta is None:
+                    meta = self.extract_code_metadata(os.path.relpath(os.path.join(project_root, file_path), REPOSITORY_PATH))
+                file_detail_content += f"\n### 📄 文件名:{file_path}\n"
                 file_detail_content += f"- 所属模块：{meta['module'] if meta['module'] else '根模块'}\n"
                 file_detail_content += f"- 功能描述：{meta['description']}\n"
                 # 处理类和函数列表

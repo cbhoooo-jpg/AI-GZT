@@ -845,6 +845,19 @@ def push_secondary_event(session_id: str, etype: str, content: str,
             _chan = session_id or "default"
     try:
         pusher(_chan, payload)
+        # 【SEC-HOST-001-R3·派单广播信号】派单时同步推一份信号到 sec_dispatch_signal 频道:
+        #   SecHost.vue(全局常驻宿主)常驻订阅该频道 → 收到 {slot, project} 后按需建连
+        #   sec_{slot}_{project}，避免宿主硬订 8 条通道撞浏览器 6 连接上限（按需订阅闭环）。
+        #   注:api_server.py 的 SSE 端点 /api/chat/stream/{session_id} 为通配，无需改后端 API。
+        if str(etype or "") == "dispatch":
+            try:
+                pusher("sec_dispatch_signal", {
+                    "type": "dispatch_signal",
+                    "slot": slot,
+                    "project": str(project or "").strip() or "default",
+                })
+            except Exception:
+                pass
     except Exception as e:
         print(f"[Orchestrator] 次级业务推送失败: {e}")
 
@@ -1201,19 +1214,26 @@ def _build_secondary_history(slot: Optional[int] = None, project_name: str = "")
       仅用于前端展示，不进入下一轮模型上下文 —— 否则模型会重复看到自己的思考与工具调用原文，
       导致上下文膨胀与自我复读；真正需要跨任务保留的只有 dispatch（user）与 report（assistant）。
     - 轮数口径:1 轮 = 1 条（user+assistant 合并落盘），回读时拆成 2 条，
-      实际进入上下文条数上限 = 该槽位 max_chat_rounds（缺省 10）× 2；
+      实际进入上下文条数上限 = 4 轮（【SEC-PERSIST-001·滚动窗口对齐】与前端次级页 4 轮滚动窗口严格一致；
+      max_chat_rounds 配置大于 4 时同样钳到 4）× 2；
     - 时间戳口径:与主控逐条时间戳一致，前缀 [YYYY-MM-DD HH:MM]；
       ts 由 SessionWriter.append 自动补（秒级 float），兼容毫秒（>1e11 自动 /1000），缺失用当前时间兜底；
     - 三档压缩（L1/L2）已按口径弃用，不再生成「[历史摘要]」条目。
     """
-    rounds = 10
+    # 【SEC-PERSIST-001·滚动窗口对齐】默认 4 轮、上限钳到 4:
+    #   与前端次级页 4 轮滚动窗口严格一致，避免"镜像为空时回退真源"返回超过 4 轮的旧历史，
+    #   造成前端数组被真源回灌撑大（max_chat_rounds 配置 > 4 时同样以 4 为准）。
+    SEC_MAX_ROUNDS = 4
+    rounds = SEC_MAX_ROUNDS
     if slot is not None:
         try:
             from model_registry import get_slot_config as _get_cfg_hist
             _hcfg = _get_cfg_hist(int(slot)) or {}
-            rounds = int(_hcfg.get("max_chat_rounds", 0) or 0) or 10
+            _cfg_rounds = int(_hcfg.get("max_chat_rounds", 0) or 0)
+            if _cfg_rounds > 0:
+                rounds = min(_cfg_rounds, SEC_MAX_ROUNDS)
         except Exception:
-            rounds = 10
+            rounds = SEC_MAX_ROUNDS
     raw = _load_secondary_history(int(slot or 0), str(project_name or ""))
     if not raw:
         return []
