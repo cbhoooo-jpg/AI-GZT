@@ -12,6 +12,7 @@ import mimetypes
 import json
 import socket
 import threading
+import asyncio
 import time
 import random
 import base64
@@ -22,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, RedirectResponse, JSONResponse, HTMLResponse
 from sse_starlette import EventSourceResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 import uvicorn
 import re
 import platform
@@ -76,14 +77,56 @@ else:
 MODELS_CONFIG_PATH = os.path.join(os.path.dirname(CONFIG_PATH), "models_config.json")
 
 
-def _atomic_write_json(path: str, data, indent: int = 4):
-    """原子写入JSON文件:先写同目录临时文件再os.replace替换，避免写入过程中崩溃/断电导致原文件被截断为空"""
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=indent)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp_path, path)
+# CONFIG-WRITE-FAIL-001 B+: 按规范化路径分锁，串行化同一路径的并发 os.replace，
+# 不同路径各自独立锁、互不阻塞（会话历史 debounce / 日志 compact 等 PERF-FIX-002 成果不受影响）。
+# 约束:① 锁 key 用 normcase(abspath) 规范化，防相对/绝对混用导致锁失效；
+#       ② 只缓存最终目标路径，不缓存 tmp 路径（防 dict 无限增长）；
+#       ③ 本函数必须是叶子锁——持锁期间只做文件 IO，不调用任何会拿锁的函数。
+#       ④ 锁顺序单向:外层锁（_CHAT_HISTORY_WRITE_LOCK 等）→ 本锁，禁止反向。
+_ATOMIC_WRITE_LOCKS: Dict[str, threading.Lock] = {}
+_ATOMIC_WRITE_LOCKS_GUARD = threading.Lock()
+
+
+def _get_atomic_write_lock(path: str) -> threading.Lock:
+    """获取指定目标路径的专属写锁（不存在则创建），调用方须在持锁期间只做文件 IO。"""
+    _key = os.path.normcase(os.path.abspath(path))
+    with _ATOMIC_WRITE_LOCKS_GUARD:
+        _lk = _ATOMIC_WRITE_LOCKS.get(_key)
+        if _lk is None:
+            _lk = threading.Lock()
+            _ATOMIC_WRITE_LOCKS[_key] = _lk
+        return _lk
+
+
+def _atomic_write_json(path: str, data, indent: int = 4, do_fsync: bool = True):
+    """原子写入JSON文件:先写同目录临时文件再os.replace替换，避免写入过程中崩溃/断电导致原文件被截断为空
+
+    PERF-FIX-002 P1-1:新增 do_fsync 开关，默认 True 保持原有掉电一致性（config/models 等关键文件零回归）；
+    会话历史等非关键数据可传 False，跳过 50~300ms 的磁盘同步，单次写盘降到 <5ms。
+
+    CONFIG-WRITE-FAIL-001 B+:整段写入按目标路径加锁，同一路径并发写串行、不同路径并行；
+    锁 key 用 normcase(abspath) 规范化，相对/绝对路径混用也不会拿错锁。
+    """
+    # CONFIG-WRITE-FAIL-001 B+: 先取该路径专属锁，保证同一目标的 open→replace 全程串行，
+    # 消除 Windows 下 os.replace 对同一目标路径并发替换的 WinError 5（拒绝访问）。
+    _lk = _get_atomic_write_lock(path)
+    with _lk:
+        # CONFIG-WRITE-FAIL-001 B: tmp 名加 pid+uuid 唯一后缀，消除并发撞车；
+        # finally 清理，异常退出不留孤儿 tmp。
+        tmp_path = f"{path}.{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=indent)
+                f.flush()
+                if do_fsync:
+                    os.fsync(f.fileno())
+            os.replace(tmp_path, path)
+        finally:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 DEFAULT_PORT = 8000
@@ -180,6 +223,11 @@ def load_config() -> Dict:
         try:
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
                 user_config = json.load(f)
+            # CONFIG-WRITE-FAIL-001 A: 记录补全前的原始快照，用于脏检查
+            try:
+                _raw_before = json.dumps(user_config, ensure_ascii=False, sort_keys=True)
+            except Exception:
+                _raw_before = ""
             # 清理历史遗留的废弃配置项（本地模型相关，已全面切换云端）
             # 补充:单模型时代的模型字段已迁入 models_config.json 9 槽位，此处主动清理防止老 config.json 回写复活
             for deprecated_key in [
@@ -200,7 +248,14 @@ def load_config() -> Dict:
             if not user_config.get("repository_path"):
                 user_config["repository_path"] = default_config["repository_path"]
             # 自动保存补全后的配置（原子写入，避免崩溃/断电把配置文件截断为空）
-            _atomic_write_json(CONFIG_PATH, user_config)
+            # CONFIG-WRITE-FAIL-001 A: 脏检查——只有真正补全了缺失字段才回写，
+            # 避免"每次读配置都写一遍盘"（切页高频触发 → 固定 tmp 名撞车）。
+            try:
+                _raw_after = json.dumps(user_config, ensure_ascii=False, sort_keys=True)
+            except Exception:
+                _raw_after = ""
+            if _raw_before != _raw_after:
+                _atomic_write_json(CONFIG_PATH, user_config)
             return user_config
         except Exception as e:
             print(f"⚠️ 配置文件加载失败，使用默认配置:{str(e)}")
@@ -569,6 +624,31 @@ app = FastAPI(
     docs_url="/docs",
     redoc_url=None
 )
+
+# ===== PERF-FIX-002 P0-A-1:会话历史请求体前置拦截 =====
+# 必须在 JSON 解析之前拒绝超大 payload。原因:FastAPI 对 async 路由的请求体解析 + Pydantic 逐条校验
+# 均在事件循环线程同步执行，2MB+ 的包解析要 300~800ms，期间所有 async 接口排队 → 15s 超时。
+# Pydantic 校验发生在解析之后，救不了；唯一有效拦截点是读 Content-Length 请求头。
+MAX_HISTORY_PAYLOAD_BYTES = 2 * 1024 * 1024  # 2MB
+
+
+@app.middleware("http")
+async def _limit_history_payload(request: Request, call_next):
+    """仅拦截会话历史保存接口的超大请求体，其它接口零影响（直接放行不做任何额外开销）。"""
+    if request.url.path == "/api/chat/history/save":
+        _cl = request.headers.get("content-length")
+        try:
+            if _cl and int(_cl) > MAX_HISTORY_PAYLOAD_BYTES:
+                return JSONResponse(
+                    status_code=413,
+                    content={"code": 413, "msg": f"payload too large (>{MAX_HISTORY_PAYLOAD_BYTES} bytes)"}
+                )
+        except (TypeError, ValueError):
+            # Content-Length 非法时交后续逻辑处理，此处不阻断
+            pass
+    return await call_next(request)
+
+
 # 挂载Web页面路由
 # 确保static目录存在，避免打包后目录缺失导致启动崩溃
 static_dir = os.path.join(BASE_DIR, "static")
@@ -1160,8 +1240,10 @@ def _persist_operation_logs():
         with _LOG_PERSIST_LOCK:
             # 先做C层原子快照，避免Timer线程序列化期间主线程insert/pop导致"list changed size during iteration"
             snapshot = list(OPERATION_LOGS)
+            # PERF-FIX-002 P2-1:改用紧凑序列化，去掉 indent=2 的多余空白/换行。
+            # 500 条日志体积下降 30~50%，等量数据序列化耗时同比减少，降低 GIL 占用。
             with open(OPERATION_LOGS_FILE, "w", encoding="utf-8") as f:
-                json.dump(snapshot, f, ensure_ascii=False, indent=2)
+                json.dump(snapshot, f, ensure_ascii=False, separators=(",", ":"))
     except Exception:
         pass
 
@@ -1462,6 +1544,34 @@ _NON_FATAL_RESULT_MARKERS = (
     "请向用户说明",    # 编辑/读取失败引导语（锚点错误等已内含"重试一次后停止"指令）
 )
 
+# CTX-ORDER-001:部分 OpenAI 兼容 API 只接受开头一条 system；置 False 时自动降级为「tail 拼接至末尾 user 消息」
+SUPPORT_MULTI_SYSTEM = True
+
+
+def _compose_chat_messages(head, conv, tail, support_multi_system=True):
+    """CTX-ORDER-001 消息组装（唯一入口）:head(项目+记忆) → 历史 → 当前消息 → tail(身份+工具+规则)
+
+    参数:
+        head: 头部 system 文本（项目上下文 + 记忆召回），空则省略
+        conv: 会话累积区 list[dict]，含历史与工具结果，原样展开
+        tail: 尾部 system 文本（身份 + 工具 + 规则），紧邻生成位置
+        support_multi_system: 目标 API 是否支持多条 system；False 时降级为末尾 user 承载
+    """
+    msgs = []
+    if head and head.strip():
+        msgs.append({"role": "system", "content": head})
+    msgs.extend(conv)
+    if tail and tail.strip():
+        if support_multi_system:
+            msgs.append({"role": "system", "content": tail})
+        else:
+            # 降级:必须替换引用而非原地改 content——msgs 与 conv 是浅拷贝共享同一 dict，
+            # 原地 += 会污染会话累积区，导致每轮重复追加 tail 撑爆上下文
+            if msgs and msgs[-1].get("role") == "user" and isinstance(msgs[-1].get("content"), str):
+                msgs[-1] = {"role": "user", "content": msgs[-1]["content"] + "\n\n" + tail}
+            else:
+                msgs.append({"role": "user", "content": tail})
+    return msgs
 def age_tool_messages(messages: list, current_round: int = 0) -> int:
     """跨轮老化（P0-5）:最近aging_keep_rounds代工具结果完整保留；更早的消息仅在messages
     总字符超阈值时，把最老的最多aging_max_per_round条原地替换为'一行结论+落盘指针'。
@@ -1722,56 +1832,44 @@ async def chat(req: ChatRequest):
         project_context_prompt += "==================================\n"
 
     # 4. 拼接记忆到prompt
-    # 【模块0:模型人设 —— 按模型ID读 models_config.json（主对话自动分配 model_slot=1）】
+    # 【sys_tail:模型人设 —— 按模型ID读 models_config.json（主对话自动分配 model_slot=1）】
     # 说明:3 个固定提示已统一由下方「固定召回内容」段按槽位注入（唯一数据源），此处不再重复拼接，杜绝双份注入
-    system_prompt = ""
+    # CTX-ORDER-001:本段为末尾 system，紧邻生成位置，承载「身份 + 工具 + 规则」
+    sys_tail = ""
     if _persona_prompt:
-        system_prompt += f"========== 模型人设（{_persona_name or _slot_cfg.get('display_name', '')}）==========\n{_persona_prompt}\n==================================\n"
+        sys_tail += f"========== 模型人设（{_persona_name or _slot_cfg.get('display_name', '')}）==========\n{_persona_prompt}\n==================================\n"
     if req.system_prompt:
-        system_prompt += req.system_prompt
+        sys_tail += req.system_prompt
     # 【模块1:固定召回（工具+预留插槽）】不占用上下文配额，100%生效
     if fixed_prompt.strip():
-        system_prompt += "\n========== 固定召回内容 ==========\n"
-        system_prompt += fixed_prompt + "\n"
-        system_prompt += "==================================\n"
+        sys_tail += "\n========== 固定召回内容 ==========\n"
+        sys_tail += fixed_prompt + "\n"
+        sys_tail += "==================================\n"
     # 【模块1.2:可派发角色清单 + 派发协议】纯复用 orchestrator.build_role_pool，排除主控自身槽位
     # 作用:让主控模型"看得见"次级角色，能自主 @人设名 派发；异常静默兜底，池空不注入，绝不改原 system_prompt 行为
     try:
         _dispatchable = [r for r in _orch.build_role_pool() if int(r.get("slot", 0) or 0) != _slot_no]
         if _dispatchable:
-            system_prompt += "\n========== 可派发角色清单 ==========\n"
-            system_prompt += _orch.pool_brief(_dispatchable) + "\n"
-            system_prompt += "【派发协议】如需把任务派给某角色，请在回复正文中以 @人设名 标记（如 @开发），系统会自动派发。\n"
-            system_prompt += "==================================\n"
+            sys_tail += "\n========== 可派发角色清单 ==========\n"
+            sys_tail += _orch.pool_brief(_dispatchable) + "\n"
+            sys_tail += "【派发协议】如需把任务派给某角色，请在回复正文中以 @人设名 标记（如 @开发），系统会自动派发。\n"
+            sys_tail += "==================================\n"
     except Exception as _rp_err:
         print(f"⚠️ 可派发角色清单注入失败（不影响主对话）: {_rp_err}")
 
-    # 【模块1.5:当前开发项目上下文】不占用上下文配额，100%生效，选中项目时自动注入
+    # 【sys_head:项目上下文 + 记忆召回】（CTX-ORDER-001 顺序:项目文件信息 → 记忆召回）
+    sys_head = ""
     if project_context_prompt.strip():
-        system_prompt += project_context_prompt
-    # 【模块2:向量召回的长程相关记忆】跨会话知识召回
+        sys_head += project_context_prompt
     if memory_prompt.strip():
-        system_prompt += memory_prompt + "\n"
-    # 【模块3：最近N轮会话上下文】解决指代类提问，轮数随配置动态调整
-    if ENABLE_SHORT_CONTEXT:
-        actual_rounds = len(current_session) // 2
-        system_prompt += f"\n========== 最近{actual_rounds}轮对话 ==========\n"
-        if current_session:
-            # 转换current_session格式：user/assistant配对显示
-            session_text = []
-            for i in range(0, len(current_session), 2):
-                if i < len(current_session) and current_session[i]["role"] == "user":
-                    user_q = current_session[i]["content"]
-                    ai_a = current_session[i+1]["content"] if i+1 < len(current_session) else ""
-                    session_text.append(f"用户问：{user_q}\nAI回答：{ai_a}")
-            system_prompt += "\n".join(session_text) + "\n"
-        else:
-            system_prompt += "✅ 首次会话，暂无历史对话\n"
-        system_prompt += "==================================\n"
+        sys_head += memory_prompt + "\n"
+    # 【历史对话】不再拼成字符串塞进 system（原「最近N轮对话」段已删除），
+    # 改为下方 conv_msgs 构造的真实 user/assistant 消息对，保证历史在前、身份规则在后紧邻生成
 
     # 4. 先打印调试上下文，再调用模型推理
-    # 调试用：打印最终传给模型的完整prompt，不需要可以注释
-    print("\n========== 传给AI的完整上下文 ==========\n", system_prompt, "\n=======================================\n")
+    # 调试用:打印最终传给模型的两段 system（head/tail），不需要可以注释
+    print("\n========== 传给AI的完整上下文(sys_head) ==========\n", sys_head, "\n=======================================\n")
+    print("\n========== 传给AI的完整上下文(sys_tail) ==========\n", sys_tail, "\n=======================================\n")
     # 附件智能分流处理：自动判断直传/工具调用
     content_list = [{"type": "text", "text": req.query}]
     use_direct_mode = False # 标记是否使用直传模式
@@ -1810,11 +1908,15 @@ async def chat(req: ChatRequest):
             _hint_block = "\n".join([f"（用户上传了图片【{_n}】）" for _n in _image_hints])
             content_list[0]['text'] = f"{_hint_block}\n\n{content_list[0]['text']}"
     
-    # 初始化消息列表，兼容直传/普通模式
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": content_list if use_direct_mode else content_list[0]['text']}
-    ]
+    # CTX-ORDER-001:会话累积区（历史正序 + 当前用户消息），工具结果跨轮追加于此，永不清空
+    # messages 每轮由 _compose_chat_messages 临时组装，保证末尾 system（身份+工具+规则）恒紧邻生成
+    conv_msgs = []
+    if ENABLE_SHORT_CONTEXT and current_session:
+        for _m in current_session:
+            if isinstance(_m, dict) and _m.get("role") in ("user", "assistant") and _m.get("content"):
+                conv_msgs.append({"role": _m["role"], "content": _m["content"]})
+    conv_msgs.append({"role": "user", "content": content_list if use_direct_mode else content_list[0]['text']})
+
     # 从槽位配置读取每轮回复最大次数（承接页面「回复上限」语义 max_reply_rounds），缺失时回退 20
     config = load_config()
     max_tool_calls = int(_slot_cfg.get("max_reply_rounds", 20) or 20) if _slot_cfg else int(config.get("max_reply_rounds", 20) or 20)
@@ -1825,6 +1927,8 @@ async def chat(req: ChatRequest):
     current_round = 1  # 记录当前交互轮次
     structured_content = ""  # 存储结构化的交互内容，用于记忆写入
     while current_calls < max_tool_calls:
+        # CTX-ORDER-001:每轮调用模型前重新组装 messages（末尾 system 恒紧邻生成）
+        messages = _compose_chat_messages(sys_head, conv_msgs, sys_tail, SUPPORT_MULTI_SYSTEM)
         # 连续50次错误自动停止，避免死循环
         if consecutive_errors >= 50:
             response += "\n⚠️ 已连续50次执行错误，自动停止当前任务，请检查指令是否正确。"
@@ -3107,8 +3211,8 @@ async def chat(req: ChatRequest):
                 
                 # ✅ 全量追加所有工具执行结果到结构化记忆
                 structured_content += f"工具执行结果:{final_result}\n"
-                messages.append({"role": "assistant", "content": current_response})
-                messages.append({"role": "user", "content": final_result})
+                conv_msgs.append({"role": "assistant", "content": current_response})
+                conv_msgs.append({"role": "user", "content": final_result})
                 # P0-6: 媒体像素补插——read_media 登记的图片/视频帧只能落在 user 角色多模态消息内（工具角色消息不接受 image_url 块）
                 # 位置固定在 age_tool_messages 之前，否则刚插入的像素消息可能被老化归档；无登记则零开销跳过
                 try:
@@ -3143,13 +3247,14 @@ async def chat(req: ChatRequest):
                         if _dropped_cnt:
                             _media_lines.append(f"⚠️ 受总量上限 {_media_cfg.get('media_total_max_mb')}MB 限制，已裁剪 {_dropped_cnt} 项未传入")
                         _media_blocks[0]["text"] = "\n".join(_media_lines)
-                        messages.append({"role": "user", "content": _media_blocks})
+                        conv_msgs.append({"role": "user", "content": _media_blocks})
                         add_operation_log("文件操作", f"✅ 已补插多模态消息:{len(_kept_media)} 项媒体像素传入模型")
                 except Exception as _media_e:
                     # 补插失败不阻断主流程（工具文字结果里已说明读取情况），仅记录日志便于排查
                     add_operation_log("文件操作", f"⚠️ 媒体像素补插失败:{_media_e}", "error")
                 # P0-5: 跨轮老化——messages总字符超60000时，把最老的工具结果（保护最近2代）原地替换为一行结论+落盘指针，单轮最多归档3条
-                age_tool_messages(messages, current_round)
+                # CTX-ORDER-001:老化对象必须是会话累积区 conv_msgs（不是每轮重建的 messages），否则历史工具结果不会被归档
+                age_tool_messages(conv_msgs, current_round)
                 continue
             # ========== 无工具调用直接停止 ==========
             # 【2026-10-13 根因修复·取消静默收尾（主控侧对齐次级侧已验证口径）】
@@ -3163,8 +3268,8 @@ async def chat(req: ChatRequest):
             #   轮次上限（max_tool_calls，配置项）天然封顶;不设深度上限，回到模型自己判断。
             if _a2b_tk_o in current_response:
                 print("[API] 检测到工具调用开始标记但本轮无完整可执行块，已回灌纠错提示要求模型重发")
-                messages.append({"role": "assistant", "content": current_response})
-                messages.append({"role": "user", "content": (
+                conv_msgs.append({"role": "assistant", "content": current_response})
+                conv_msgs.append({"role": "user", "content": (
                     "⚠️【系统提示】你上一条回复中的工具调用块不完整:缺少"
                     "「工具名称」/「参数列表」/「" + _a2b_tk_c + "」中的一项或多项，系统无法执行。"
                     "请重新完整输出该工具调用块（四部分必须齐全），不要输出任何额外解释。")})
@@ -3502,6 +3607,17 @@ class ChatHistorySaveRequest(BaseModel):
     project: str = "default"
     messages: List[Dict[str, Any]] = []
 
+    @field_validator("messages")
+    @classmethod
+    def _cap_messages(cls, v):
+        """PERF-FIX-002 P0-A-2:兜底条数上限。
+        中间件依赖 Content-Length，chunked 传输或代理改写时该头可能缺失，
+        此处在对象构造阶段再兜一层，超限直接 422 拒绝，绝不进入写盘逻辑。
+        """
+        if v and len(v) > 400:
+            raise ValueError("messages 超过 400 条上限")
+        return v
+
 def _safe_chat_history_file(project: str) -> str:
     """获取项目对应的会话消息持久化文件路径（sessions/chat_{项目}.json）"""
     safe = re.sub(r'[\\/*?:"<>|]', "_", project or "default")
@@ -3516,10 +3632,54 @@ def _safe_chat_history_file(project: str) -> str:
 _CHAT_HISTORY_WRITE_LOCK = threading.Lock()
 
 
-def _write_chat_history_file(path: str, messages) -> None:
-    """串行化会话历史文件写入，避免并发 to_thread 同时占用同一 .tmp 文件。"""
+def _write_chat_history_file(path: str, messages, do_fsync: bool = True) -> None:
+    """串行化会话历史文件写入，避免并发 to_thread 同时占用同一 .tmp 文件。
+
+    PERF-FIX-002 P1-2:do_fsync 默认 True 保持兼容（其它调用点零改动）；
+    合并写盘路径传 False —— 会话历史非关键数据，前端 localStorage 仍有副本，不值得付 fsync 代价。
+    """
     with _CHAT_HISTORY_WRITE_LOCK:
-        _atomic_write_json(path, messages, None)
+        _atomic_write_json(path, messages, None, do_fsync)
+
+
+# ===== PERF-FIX-002 P1-2:会话历史写盘合并（debounce 500ms）=====
+# 现象:SecHost(300ms) + 8 个次级页(400ms) 共 9 路高频全量 POST，逐次落盘会占满线程池并持续挤占事件循环。
+# 改为:同项目 500ms 窗口内的多次请求只保留最后一次，合并后单次落盘 → 写盘频率 9 路降为 1 路。
+_HISTORY_PENDING: Dict[str, list] = {}
+_HISTORY_FLUSH_TASK: Optional["asyncio.Task"] = None
+_HISTORY_FLUSH_LOCK = asyncio.Lock()
+
+
+async def _schedule_history_flush(project: str, messages: list) -> None:
+    """登记待落盘消息；已有等待中的合并任务时直接复用，不再新建（保证窗口内只写一次）。"""
+    global _HISTORY_FLUSH_TASK
+    _HISTORY_PENDING[project] = messages
+    if _HISTORY_FLUSH_TASK is not None and not _HISTORY_FLUSH_TASK.done():
+        return
+    _HISTORY_FLUSH_TASK = asyncio.create_task(_flush_history_later())
+
+
+async def _flush_history_later() -> None:
+    """PERF-FIX-002 收尾:改为循环消费——写盘期间新登记的请求由下一轮带走，
+    避免"最后一次请求恰在写盘期间到达且此后无新请求"导致永久滞留不落盘。"""
+    global _HISTORY_FLUSH_TASK
+    try:
+        while True:
+            await asyncio.sleep(0.5)
+            async with _HISTORY_FLUSH_LOCK:
+                pending = dict(_HISTORY_PENDING)
+                _HISTORY_PENDING.clear()
+            if not pending:
+                return
+            for _proj, _msgs in pending.items():
+                try:
+                    _path = _safe_chat_history_file(_proj)
+                    await asyncio.to_thread(_write_chat_history_file, _path, _msgs, False)
+                except Exception as _e:
+                    print(f"[history/save] 合并写盘失败(已忽略): {str(_e)[:120]}")
+    finally:
+        _HISTORY_FLUSH_TASK = None
+
 
 @app.post("/api/chat/history/save")
 async def save_chat_history(req: ChatHistorySaveRequest):
@@ -3534,8 +3694,10 @@ async def save_chat_history(req: ChatHistorySaveRequest):
     """
     import asyncio
     try:
-        path = _safe_chat_history_file(req.project)
-        await asyncio.to_thread(_write_chat_history_file, path, req.messages)
+        # PERF-FIX-002 P1-2:只登记不直接写盘，由 500ms 合并任务统一落盘；
+        # 路由立即返回，事件循环与线程池均不再被高频写盘占用。
+        # 请求模型 / 返回体结构 / 文件路径均保持不变，读接口零影响。
+        await _schedule_history_flush(req.project, req.messages)
         return {"code": 200, "msg": "ok"}
     except (OSError, IOError) as e:
         return JSONResponse(status_code=500, content={"code": 500, "msg": f"保存失败:{e}"})
@@ -6904,7 +7066,6 @@ async def sync_manual_detail(req: ProjectManualSyncRequest):
 async def get_manual_backup_list(manual_path: str):
     """获取手册的备份列表，支持回滚"""
     return {"code": 200, "data": []}
-import asyncio
 # ========================== 全局截图接口 ==========================
 @app.post("/api/screenshot/trigger")
 async def trigger_screenshot():
@@ -7205,7 +7366,9 @@ async def clear_operation_log():
     global OPERATION_LOGS
     OPERATION_LOGS = []
     add_operation_log("日志管理", "清空所有操作日志")
-    _schedule_log_persist(0)
+    # PERF-FIX-002 P2-2:原 delay=0 会在事件循环线程内同步执行全量 json.dump，
+    # 直接阻塞所有 async 接口；改为极短防抖 0.1s，由 Timer 线程落盘，事件循环立即释放。
+    _schedule_log_persist(0.1)
     return {"code": 200, "msg": "✅ 所有操作日志已清空"}
 
 # 通用工具接口

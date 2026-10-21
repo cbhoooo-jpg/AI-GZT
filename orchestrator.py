@@ -1136,8 +1136,13 @@ def _build_tool_context(slot: Optional[int] = None) -> str:
         return ""
     return "\n【可用插件列表】\n" + "\n".join(plugin_desc)
 
-def _build_role_system(slot: int) -> str:
-    """次级模型自身配置（人设 + 3 固定提示 + 插件清单），复用主控同源数据源"""
+def _build_secondary_sys_tail(slot: int) -> str:
+    """CTX-ORDER-001 次级【尾部】system（紧邻生成位置）:人设 + 3 固定提示 + 插件清单
+
+    - 内部顺序与改造前 _build_role_system 完全一致（人设 → fixed_1/2/3 → 插件）；
+    - 仅去掉「项目上下文」，项目上下文改由 _build_secondary_sys_head() 放首条 system，
+      从而实现「工具调用规则贴近生成位置」。
+    """
     try:
         from model_registry import get_slot_config
         cfg = get_slot_config(int(slot)) or {}
@@ -1159,11 +1164,27 @@ def _build_role_system(slot: int) -> str:
     tool_ctx = _build_tool_context(int(slot))
     if tool_ctx.strip():
         parts.append(tool_ctx.strip())
-    # 项目上下文（A 方案:次级自注入；格式与主控逐字一致）
-    proj_ctx = _build_project_context()
-    if proj_ctx.strip():
-        parts.append(proj_ctx.strip())
     return "\n".join(parts)
+
+def _build_secondary_sys_head() -> str:
+    """CTX-ORDER-001 次级【头部】system:当前开发项目上下文（与主控逐字同格式）
+
+    - 只放项目文件信息，不掺身份/规则，保证首条 system 轻量、语义单一。
+    """
+    proj_ctx = _build_project_context()
+    return proj_ctx.strip() if proj_ctx else ""
+
+def _build_role_system(slot: int) -> str:
+    """兼容包装（保留给历史调用点，输出与改造前逐字一致）
+
+    - 改造前顺序:人设 → fixed_1/2/3 → 插件 → 项目上下文；
+    - 此处按 tail + "\n" + head 拼回同一顺序，任一为空时避免多余换行。
+    """
+    _tail = _build_secondary_sys_tail(int(slot))
+    _head = _build_secondary_sys_head()
+    if _tail and _head:
+        return _tail + "\n" + _head
+    return _tail or _head
 
 def _build_project_context() -> str:
     """当前开发项目上下文（复刻主控 api_server 逐字同格式）
@@ -1279,16 +1300,21 @@ def _build_secondary_history(slot: Optional[int] = None, project_name: str = "")
     return norm[-(rounds * 2):]
 
 def _build_secondary_messages(slot: int, project_name: str, prompt: str) -> List[dict]:
-    """次级调用消息体:system（模型自身配置） + 历史（单文件持久化） + 本轮 prompt
+    """CTX-ORDER-001:system(head=项目) → 历史(正序) → user(prompt) → system(tail=人设+工具+规则)
 
     - 必须在「本轮 prompt 落盘之前」调用，避免本轮 prompt 在历史中重复出现。
+    - head 在前提供项目文件信息；tail 在后让工具调用格式规则紧邻生成位置。
+    - 提示词文本全部原样复用，只调整位置，不改任何内容。
     """
     messages: List[dict] = []
-    sys_text = _build_role_system(slot)
-    if sys_text.strip():
-        messages.append({"role": "system", "content": sys_text})
+    head = _build_secondary_sys_head()
+    tail = _build_secondary_sys_tail(slot)
+    if head.strip():
+        messages.append({"role": "system", "content": head})
     messages.extend(_build_secondary_history(slot, project_name))
     messages.append({"role": "user", "content": str(prompt)})
+    if tail.strip():
+        messages.append({"role": "system", "content": tail})
     return messages
 
 def _build_dev_prompt(meta: Dict[str, Any]) -> str:
@@ -1493,8 +1519,26 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
     conv: List[dict] = list(messages or [])
     accumulated: List[str] = []
     total = max(1, int(max_rounds or 1))
+    # CTX-ORDER-001:分离 head(项目上下文) / tail(人设+工具+规则)，累积区 conv 不含这两段；
+    # 每轮调用前重新组装，保证末尾 system 恒紧邻生成；工具结果 append 到 conv 后 tail 仍在末尾。
+    # 末尾/开头不是 system 时（旧调用形态）原样透传，零回归。
+    _tail_txt = ""
+    if conv and conv[-1].get("role") == "system":
+        _tail_txt = str(conv.pop().get("content") or "")
+    _head_txt = ""
+    if conv and conv[0].get("role") == "system":
+        _head_txt = str(conv.pop(0).get("content") or "")
     for round_no in range(1, total + 1):
         # 流式改造:逐 delta 实时推送真思考 + 正文，让次级窗口具备与主对话页一致的逐字流式观感
+        # CTX-ORDER-001:每轮重组消息——复用主控同一把尺子（含 SUPPORT_MULTI_SYSTEM 降级），主次不漂移。
+        # conv 是累积区（含历史 + 工具结果），只作为组装输入，不做重建，工具结果永不丢失。
+        try:
+            import api_server as _api_cm
+            _call_msgs = _api_cm._compose_chat_messages(
+                _head_txt, conv, _tail_txt, _api_cm.SUPPORT_MULTI_SYSTEM)
+        except Exception as _e_cm:
+            print(f"[Orchestrator] 消息组装失败(降级直传): {str(_e_cm)[:120]}")
+            _call_msgs = list(conv) + ([{"role": "system", "content": _tail_txt}] if _tail_txt else [])
         # 说明:
         #   ① 回调 on_reasoning → ai_reasoning（真思考，来自 delta.reasoning_content）
         #   ② 回调 on_content   → ai_output_stream（正文，含工具调用指令块）
@@ -1526,8 +1570,9 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
 
         try:
             # 流式入口:同一次调用里同时拿到「正文 + 真思考」（避免为拿思考再调一次模型）
+            # CTX-ORDER-001:传组装后的消息（head + conv + tail），累积区 conv 不动
             text, reasoning = _call_model_stream(
-                slot, conv,
+                slot, _call_msgs,
                 on_reasoning=_on_reasoning_chunk, on_content=_on_content_chunk,
                 temperature=temperature, max_tokens=max_tokens,
             )
