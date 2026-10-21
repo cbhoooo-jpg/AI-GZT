@@ -207,13 +207,41 @@ function stripDataPrefix(raw: string): string {
  *  超出时从数组头部裁掉最早轮的全部事件。与 1.vue trimRoundsToLimit 逐字同构，
  *  保证卡片落盘口径与次级页一致（都写最近 4 轮 → 覆盖无害）；原地裁剪（splice）保持引用不变。 */
 function trimRoundsToLimit(list: any[], maxRounds = 4): any[] {
+  // PERF-FIX-002 P0-B: 原逻辑在 dispatch 不足 maxRounds 时完全不裁，
+  // 旧数据/回放数据/事件类型变化会导致 payload 无限增长 → 加条数与字符双硬上限兜底。
+  const HARD_MAX_ITEMS = 400
+  const HARD_MAX_CHARS = 200000
+
   const starts: number[] = []
   for (let i = 0; i < list.length; i++) {
     if (list[i] && list[i].type === 'dispatch') starts.push(i)
   }
-  if (starts.length <= maxRounds) return list
-  const cut = starts[starts.length - maxRounds]
-  if (cut > 0) list.splice(0, cut)
+
+  // ① 原逻辑:dispatch 足够时按轮裁（保持原有口径不变）
+  if (starts.length > maxRounds) {
+    const cut = starts[starts.length - maxRounds]
+    if (cut > 0) list.splice(0, cut)
+  }
+
+  // ② 兜底:按总条数硬上限裁（保尾部最新）
+  if (list.length > HARD_MAX_ITEMS) {
+    list.splice(0, list.length - HARD_MAX_ITEMS)
+  }
+
+  // ③ 兜底:按总字符硬上限裁（从头部丢，保尾部最新；至少保留 1 条）
+  const _charOf = (m: any): number => {
+    const c = m && m.content
+    return typeof c === 'string' ? c.length : 0
+  }
+  let total = 0
+  for (let i = 0; i < list.length; i++) total += _charOf(list[i])
+  let drop = 0
+  while (total > HARD_MAX_CHARS && drop < list.length - 1) {
+    total -= _charOf(list[drop])
+    drop++
+  }
+  if (drop > 0) list.splice(0, drop)
+
   return list
 }
 
