@@ -11,6 +11,7 @@ AI智能助手 PyInstaller 打包脚本（全外置依赖版 / NoDeps）
 
 import os
 import sys
+import re
 import dis
 
 # === Python dis.py Bug 兼容补丁 ===
@@ -166,29 +167,71 @@ print(f"📦 执行命令: PyInstaller {' '.join(cmd)}")
 # 自动 hook 会受 TCL_LIBRARY 环境变量影响（指向错误路径则静默丢弃数据），此处显式收集根治。
 _tcl_root = os.path.join(sys.base_prefix, 'tcl')
 _tcl_src = _tk_src = None
+_tcl_candidates = []
 if os.path.isdir(_tcl_root):
     for _n in sorted(os.listdir(_tcl_root)):
         _p = os.path.join(_tcl_root, _n)
         if not os.path.isdir(_p):
             continue
-        if _n.startswith('tcl') and _n != 'tcl' and _tcl_src is None:
-            _tcl_src = _p
-        elif _n.startswith('tk') and _tk_src is None:
-            _tk_src = _p
+        _tcl_candidates.append(_n)
+
+# PACK-TCL-FIX-001 A + tix 消歧:三重判定锁定核心运行时目录
+#   ① 目录名必须匹配 `tcl<版本>` / `tk<版本>` 正则——排除 tix8.4.3 等扩展库
+#      （tix8.4.3 同样含 init.tcl，靠 sorted 字典序偶然规避并不可靠）；
+#   ② 目录内必须含标志文件:Tcl 核心 ⇔ init.tcl，Tk 核心 ⇔ tk.tcl；
+#   ③ 按版本号降序取首个命中（tcl8.6 优先于 tcl8.5），不再依赖字典序。
+_TCL_DIR_RE = re.compile(r'^tcl\d+(?:\.\d+)*$')
+_TK_DIR_RE = re.compile(r'^tk\d+(?:\.\d+)*$')
+
+def _runtime_ver_key(_n):
+    """把目录名中的版本号转成元组用于降序排序（'tcl8.6' -> (8, 6)）。"""
+    try:
+        return tuple(int(_x) for _x in re.sub(r'^[a-zA-Z]+', '', _n).split('.') if _x != '')
+    except ValueError:
+        return (-1,)
+
+for _n in sorted(_tcl_candidates, key=_runtime_ver_key, reverse=True):
+    if _TCL_DIR_RE.match(_n) and os.path.exists(os.path.join(_tcl_root, _n, 'init.tcl')):
+        _tcl_src = os.path.join(_tcl_root, _n)
+        break
+for _n in sorted(_tcl_candidates, key=_runtime_ver_key, reverse=True):
+    if _TK_DIR_RE.match(_n) and os.path.exists(os.path.join(_tcl_root, _n, 'tk.tcl')):
+        _tk_src = os.path.join(_tcl_root, _n)
+        break
 _tk_sep = ';' if sys.platform == 'win32' else ':'
 if _tcl_src:
     cmd.append(f'--add-data={_tcl_src}{_tk_sep}_tcl_data')
     print(f"✅ 收集 Tcl 数据目录: {_tcl_src} -> _tcl_data")
 else:
-    print("⚠️ 未找到 Tcl 数据目录，打包后可能缺 tcl 运行时数据")
+    # PACK-TCL-FIX-001 B:收集失败即中断打包，绝不静默产出必崩安装包（让 bat 收到非 0 返回码）
+    print(f"❌ 未找到 Tcl 核心运行时目录（需含 init.tcl），中止打包。扫描候选: {_tcl_candidates}")
+    sys.exit(1)
 if _tk_src:
     cmd.append(f'--add-data={_tk_src}{_tk_sep}_tk_data')
     print(f"✅ 收集 Tk 数据目录: {_tk_src} -> _tk_data")
 else:
-    print("⚠️ 未找到 Tk 数据目录，打包后可能缺 tk 运行时数据")
+    # PACK-TCL-FIX-001 B:同上
+    print(f"❌ 未找到 Tk 核心运行时目录（需含 tk.tcl），中止打包。扫描候选: {_tcl_candidates}")
+    sys.exit(1)
 
 # 执行打包
 PyInstaller.__main__.run(cmd)
+
+# === PACK-TCL-FIX-001 C:产物后置校验（兜底闸门） ===
+# 任何上游原因（hook 覆盖、磁盘异常、PyInstaller 布局变更）导致的 Tcl/Tk 数据缺失，
+# 都在编译安装包之前拦住，绝不产出必崩安装包。
+_expected_runtime = [
+    os.path.join(BASE_DIR, 'dist', 'AI_GZT_NoDeps', '_internal', '_tcl_data', 'init.tcl'),
+    os.path.join(BASE_DIR, 'dist', 'AI_GZT_NoDeps', '_internal', '_tk_data', 'tk.tcl'),
+]
+_missing_runtime = [_p for _p in _expected_runtime if not os.path.exists(_p)]
+if _missing_runtime:
+    print("❌ 产物校验失败，Tcl/Tk 运行时数据缺失，中止打包:")
+    for _mp in _missing_runtime:
+        print(f"   缺失: {_mp}")
+    sys.exit(1)
+print("✅ 产物校验通过:_tcl_data/init.tcl 与 _tk_data/tk.tcl 均存在")
+
 # === 全外置版说明 ===
 # builtin_third_party_libs 置空，跳过"手动复制第三方库"环节。与 build.py 的差异点就在此:
 # build.py 会把核心启动库复制进 _internal，本脚本一律不复制，所有依赖全部由用户机 site-packages
