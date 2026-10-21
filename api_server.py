@@ -3509,16 +3509,38 @@ def _safe_chat_history_file(project: str) -> str:
     sessions_dir = os.path.join(BASE_DIR, "sessions")
     os.makedirs(sessions_dir, exist_ok=True)
     return os.path.join(sessions_dir, f"chat_{safe}.json")
+# 会话历史写盘串行锁:本轮将写盘改为 asyncio.to_thread 后，前端 SecHost(300ms) 与各次级页(400ms)
+# 会并发调用 /api/chat/history/save；而 _atomic_write_json 使用固定的 "path.tmp" 临时文件名，
+# 并发写同一路径会互相踩踏（一个线程 os.replace 后另一线程仍写旧句柄）→ 可能读到半截 JSON。
+# 故仅在"会话历史"这一层加专用锁串行化，_atomic_write_json 本体保持不动（它被 config 等 10+ 处复用）。
+_CHAT_HISTORY_WRITE_LOCK = threading.Lock()
+
+
+def _write_chat_history_file(path: str, messages) -> None:
+    """串行化会话历史文件写入，避免并发 to_thread 同时占用同一 .tmp 文件。"""
+    with _CHAT_HISTORY_WRITE_LOCK:
+        _atomic_write_json(path, messages, None)
 
 @app.post("/api/chat/history/save")
 async def save_chat_history(req: ChatHistorySaveRequest):
-    """方案A:持久化前端对话消息数组（user/ai/think/task），与 origin/端口无关，重启后前端可回读"""
+    """方案A:持久化前端对话消息数组（user/ai/think/task），与 origin/端口无关，重启后前端可回读
+
+    PERF-FIX-001:原实现为 async 函数内同步 json.dump(indent=2)，会阻塞 FastAPI 单线程事件循环，
+    叠加前端每 300ms 一次全量 POST 导致全局卡顿。现改为:
+      1) asyncio.to_thread 丢到线程池执行，事件循环不再被阻塞；
+      2) 复用 _atomic_write_json（临时文件 + fsync + os.replace）保证不写坏原文件；
+      3) indent=None 紧凑格式，体积显著减小。
+    路由 / 请求模型 / 返回体 / 文件路径均保持不变，读接口零影响。
+    """
+    import asyncio
     try:
         path = _safe_chat_history_file(req.project)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(req.messages, f, ensure_ascii=False, indent=2)
+        await asyncio.to_thread(_write_chat_history_file, path, req.messages)
         return {"code": 200, "msg": "ok"}
     except (OSError, IOError) as e:
+        return JSONResponse(status_code=500, content={"code": 500, "msg": f"保存失败:{e}"})
+    except Exception as e:  # 兜底:写盘异常不得向上抛，避免影响调用方与主流程
+        print(f"[history/save] 写入异常: {e}")
         return JSONResponse(status_code=500, content={"code": 500, "msg": f"保存失败:{e}"})
 
 @app.get("/api/chat/history/load")

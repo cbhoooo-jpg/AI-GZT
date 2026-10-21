@@ -236,9 +236,18 @@ function flushHost(h: Host): void {
  *  【R4 修正①·治"卡片空"·根因a】回调内先 flushPending(h) 把缓冲的 think/正文增量归并进 msgs，
  *  再 flushHost(h) 落盘 —— 否则流式内容只会累积在 pendingThink/pendingStream 中，从不进 msgs，
  *  卡片列表一直空、无法实时滚动显示。 */
-function scheduleFlush(h: Host): void {
+function scheduleFlush(h: Host, persist = false): void {
+  // 【PERF-FIX-001】persist=true 为「轮次边界/兜底」落盘；默认 false 表示「仅归并 UI，不落盘」
+  if (persist) {
+    // 边界事件:先撤掉排队中的归并 timer，立即归并 + 落盘（避免 if(h.timer)return 吞掉落盘 → 末轮丢失）
+    if (h.timer) { clearTimeout(h.timer); h.timer = 0 }
+    flushPending(h)
+    flushHost(h)
+    return
+  }
   if (h.timer) return
-  h.timer = window.setTimeout(() => { h.timer = 0; flushPending(h); flushHost(h) }, 300)
+  // 流式事件:300ms 归并进 msgs 供卡片实时渲染，但不落盘（落盘统一交给边界事件/兜底 flush）
+  h.timer = window.setTimeout(() => { h.timer = 0; flushPending(h) }, 300)
 }
 
 /** 【R4 修正④】出帧:把缓冲的 think / 正文增量一次性归并提交（与 1.vue flushDomUpdates 口径一致） */
@@ -336,19 +345,23 @@ async function openChannel(slot: number, project: string): Promise<void> {
         if (t && !h.roundAiMsg) appendAiOutput(h, t)
         h.roundThinkMsg = null
         h.roundAiMsg = null
+        // 【PERF-FIX-001】正文终态 → 落盘一次（本轮的最终内容）
+        flushHost(h)
       } else if (msg.type === 'dispatch') {
         // 新一轮开始 → 重置本轮气泡指针
         h.roundThinkMsg = null
         h.roundAiMsg = null
         h.msgs.push({ type: 'dispatch', content: msg.content ?? msg.text ?? '', uid: genMsgUid() })
-        scheduleFlush(h)
+        // 【PERF-FIX-001】轮次边界 → 立即归并 + 落盘一次
+        scheduleFlush(h, true)
       } else if (msg.type === 'report' || msg.type === 'secondary_summary') {
         flushPending(h)
         const r = String(msg.content ?? msg.summary ?? '')
         // 与 1.vue 同款去重:本轮已有 ai 气泡内容同款 → 不重复 push
         const dup = h.msgs.some(m => m.type === 'ai' && String(m.content || '') === r)
         if (r && !dup) h.msgs.push({ type: 'report', content: r, uid: genMsgUid() })
-        scheduleFlush(h)
+        // 【PERF-FIX-001】轮次边界 → 立即归并 + 落盘一次
+        scheduleFlush(h, true)
         closeChannel(key)
       }
     } catch {}
@@ -390,14 +403,39 @@ function onStorageChange(e: StorageEvent): void {
   hosts.value = []
 }
 
+/** 【PERF-FIX-001】兜底落盘:遍历全部宿主，先归并再落盘（页面隐藏/卸载前调用，防最后一段丢失） */
+function flushAllHosts(): void {
+  try {
+    for (const h of hosts.value) {
+      if (h.timer) { clearTimeout(h.timer); h.timer = 0 }
+      flushPending(h)
+      flushHost(h)
+    }
+  } catch {}
+}
+/** 【PERF-FIX-001】页面隐藏 → 强制 flush 一次 */
+function onVisibilityChange(): void {
+  if (document.hidden) flushAllHosts()
+}
+/** 【PERF-FIX-001】页面卸载/刷新前 → 强制 flush 一次 */
+function onBeforeUnloadFlush(): void {
+  flushAllHosts()
+}
+
 onMounted(() => {
   connectSignal()
   window.addEventListener('storage', onStorageChange)
+  // 【PERF-FIX-001】注册兜底落盘监听（页面隐藏 / 卸载刷新）
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  window.addEventListener('beforeunload', onBeforeUnloadFlush)
 })
 onBeforeUnmount(() => {
   try { if (signalEs) signalEs.close() } catch {}
   for (const h of hosts.value) { try { if (h.es) h.es.close() } catch {} }
   window.removeEventListener('storage', onStorageChange)
+  // 【PERF-FIX-001】移除本批新增的兜底落盘监听，避免卸载后仍响应页面事件
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  window.removeEventListener('beforeunload', onBeforeUnloadFlush)
   // 【SEC-HOST-002】清理 UI 定时器与拖动监听，避免悬挂
   if (autoHideTimer) { clearTimeout(autoHideTimer); autoHideTimer = 0 }
   window.removeEventListener('mousemove', onDragMove)
