@@ -749,6 +749,17 @@ def inject_external_dependencies():
         print(f"⚠️ 检测外部依赖环境异常:{str(e)}，向量检索功能将降级运行")
 
 if __name__ == "__main__":
+    # 【FLOAT-010】启动代码指纹（P0 排查锚点，每次启动必打）
+    # 根因:真机 cmd 完全没有 FLOAT-006/008 的任何日志，实证用户运行的是旧版本代码
+    #      （旧进程未重启 / 旧副本），而不是"日志被吞"。本行用于让代码自证版本。
+    # 看不到本行 = 跑的不是最新代码，先重启再说，不必怀疑业务逻辑。
+    try:
+        import datetime as _fp_dt
+        _fp_mtime = _fp_dt.datetime.fromtimestamp(os.path.getmtime(__file__)).strftime('%Y-%m-%d %H:%M:%S')
+    except Exception:
+        _fp_mtime = 'unknown'
+    print(f"[FLOAT-DISPATCH] 🔖 代码指纹 FLOAT-010 | main.py mtime={_fp_mtime} | file={os.path.abspath(__file__)}", flush=True)
+
     # 启动时检测外部依赖，版本匹配则注入路径
     inject_external_dependencies()
     
@@ -1234,6 +1245,478 @@ if __name__ == "__main__":
             # 悬浮窗启动即显示，加载新前端 SPA 对话区
             float_window.show()
             print("✅ AI主窗口已启动（旧悬浮窗已停用）")
+
+            # 3.5 派单独立窗口（FLOAT-002·P1）—— 与悬浮窗同范式，标准窗口（系统标题栏可拖至屏幕任意位置）
+            #     触发链:前端 DispatchWindow.vue 收到 sec_dispatch_signal → 隐藏 iframe 导航自定义协议
+            #             ai-gzt-dispatch://notify?slot=X&project=Y → DispatchWebPage.acceptNavigationRequest 拦截 → show+raise
+            #     零依赖:不依赖 qwebchannel.js（项目前端未引入该库、PySide6 6.x 不再内置 qrc 资源），
+            #             与 main.py 既有 local://open-ai-workbench 同款拦截范式。
+            #     单例复用:窗口已在则 show+raise_+activateWindow，不重复创建多个窗口
+
+            class DispatchWebView(QWebEngineView):
+                """派单窗口专用 WebView:极简右键菜单（刷新 / 检查元素）。
+
+                【FLOAT-012】无外框拖动:重写鼠标三段事件实现"按住任意位置拖窗"。
+                原理:Qt 事件先到 Python 子类，未超过阈值才调 super() 转 renderer（网页交互不丢）；
+                      超过 6px 阈值进入拖动模式，event.accept() 且不再转 renderer（避免触发网页文本选择）。
+                """
+
+                # 【FLOAT-012】拖动状态:起点屏幕坐标 + 窗口原始左上角（类级默认，实例初始化时置空）
+                _dw_drag_start = None
+                _dw_drag_origin = None
+                _dw_drag_active = False
+                _DW_DRAG_THRESHOLD = 6   # 起拖像素阈值（防点击误触）
+
+                def mousePressEvent(self, event):
+                    """【FLOAT-012】左键按下:记录起点，不拦截（仍转 renderer 保证网页可正常点击）。"""
+                    try:
+                        from PySide6.QtCore import Qt as _Qt
+                        if event.button() == _Qt.LeftButton:
+                            self._dw_drag_start = event.globalPosition().toPoint()
+                            self._dw_drag_origin = dispatch_window.pos()
+                            self._dw_drag_active = False
+                    except Exception:
+                        pass
+                    super().mousePressEvent(event)
+
+                def mouseMoveEvent(self, event):
+                    """【FLOAT-012】左键按住移动:超过阈值 → 拖动窗口（accept 且不转 renderer，避免选中网页文本）。"""
+                    try:
+                        from PySide6.QtCore import Qt as _Qt
+                        if (event.buttons() & _Qt.LeftButton) and self._dw_drag_start is not None and self._dw_drag_origin is not None:
+                            _cur = event.globalPosition().toPoint()
+                            _dx = _cur.x() - self._dw_drag_start.x()
+                            _dy = _cur.y() - self._dw_drag_start.y()
+                            if not self._dw_drag_active and (abs(_dx) > self._DW_DRAG_THRESHOLD or abs(_dy) > self._DW_DRAG_THRESHOLD):
+                                self._dw_drag_active = True
+                            if self._dw_drag_active:
+                                dispatch_window.move(self._dw_drag_origin.x() + _dx, self._dw_drag_origin.y() + _dy)
+                                event.accept()
+                                return   # 拖动中不转 renderer
+                    except Exception:
+                        pass
+                    super().mouseMoveEvent(event)
+
+                def mouseReleaseEvent(self, event):
+                    """【FLOAT-012】左键释放:清拖动状态；拖动过则 accept 不转 renderer（否则网页会误判一次点击）。"""
+                    try:
+                        from PySide6.QtCore import Qt as _Qt
+                        if event.button() == _Qt.LeftButton:
+                            _was_drag = self._dw_drag_active
+                            self._dw_drag_start = None
+                            self._dw_drag_origin = None
+                            self._dw_drag_active = False
+                            if _was_drag:
+                                event.accept()
+                                return
+                    except Exception:
+                        pass
+                    super().mouseReleaseEvent(event)
+
+                # 【FLOAT-014】拖动加固:QWebEngineView 内部 render widget（focusProxy）会先吃鼠标事件，
+                #   父类 mouseXxxEvent 在网页区域内可能收不到 → 必须把 eventFilter 装到 focusProxy 上才能捕获拖动。
+                _dw_filter_done = False
+
+                def _install_drag_filter(self):
+                    """【FLOAT-014】把鼠标 eventFilter 装到 QWebEngineView 内部 render widget（幂等）。"""
+                    try:
+                        if self._dw_filter_done:
+                            return
+                        _fp = self.focusProxy()
+                        if _fp is None:
+                            return
+                        _fp.installEventFilter(self)
+                        self._dw_filter_done = True
+                        print("[FLOAT-DISPATCH] 🖱 拖动 eventFilter 已挂载（render widget）", flush=True)
+                    except Exception as _e_f:
+                        print(f"[FLOAT-DISPATCH] ⚠️ 拖动 eventFilter 挂载失败: {_e_f}", flush=True)
+
+                def eventFilter(self, obj, event):
+                    """【FLOAT-014】render widget 鼠标事件捕获:超 6px 阈值拖动窗口，未超阈值原样放行。"""
+                    try:
+                        from PySide6.QtCore import Qt as _Qt, QEvent as _QEv
+                        _et = event.type()
+                        if _et == _QEv.MouseButtonPress:
+                            if event.button() == _Qt.LeftButton:
+                                self._dw_drag_start = event.globalPosition().toPoint()
+                                self._dw_drag_origin = dispatch_window.pos()
+                                self._dw_drag_active = False
+                        elif _et == _QEv.MouseMove:
+                            if (event.buttons() & _Qt.LeftButton) and self._dw_drag_start is not None and self._dw_drag_origin is not None:
+                                _cur = event.globalPosition().toPoint()
+                                _dx = _cur.x() - self._dw_drag_start.x()
+                                _dy = _cur.y() - self._dw_drag_start.y()
+                                if not self._dw_drag_active and (abs(_dx) > self._DW_DRAG_THRESHOLD or abs(_dy) > self._DW_DRAG_THRESHOLD):
+                                    self._dw_drag_active = True
+                                if self._dw_drag_active:
+                                    dispatch_window.move(self._dw_drag_origin.x() + _dx, self._dw_drag_origin.y() + _dy)
+                                    return True   # 拖动中吞掉事件，render widget 不再处理（避免选中网页文本）
+                        elif _et == _QEv.MouseButtonRelease:
+                            if event.button() == _Qt.LeftButton:
+                                _was_drag = self._dw_drag_active
+                                self._dw_drag_start = None
+                                self._dw_drag_origin = None
+                                self._dw_drag_active = False
+                                if _was_drag:
+                                    return True
+                    except Exception:
+                        pass
+                    return super().eventFilter(obj, event)
+
+                def contextMenuEvent(self, event):
+                    from PySide6.QtWebEngineCore import QWebEnginePage as _DW_PAGE
+                    menu = QMenu(self)
+                    reload_action = QAction("刷新页面", self)
+                    reload_action.triggered.connect(lambda: self.reload())
+                    menu.addAction(reload_action)
+                    inspect_action = QAction("检查元素", self)
+                    inspect_action.triggered.connect(lambda: self._open_devtools())
+                    menu.addAction(inspect_action)
+                    menu.exec(event.globalPos())
+
+                def _open_devtools(self):
+                    try:
+                        if getattr(self, '_devtools_view', None) is not None:
+                            self.page().setDevToolsPage(self._devtools_view.page())
+                            self._devtools_view.show()
+                            self._devtools_view.raise_()
+                            return
+                        dev_view = QWebEngineView()
+                        dev_view.setWindowTitle("开发者工具 - 派单窗口")
+                        dev_view.resize(960, 600)
+                        self._devtools_view = dev_view
+                        self.page().setDevToolsPage(dev_view.page())
+                        dev_view.show()
+                    except Exception as e:
+                        print(f"⚠️ 打开派单窗口开发者工具失败: {e}")
+
+            dispatch_window = QWidget()
+            dispatch_window.setWindowTitle("派单窗口")
+            dispatch_window.setWindowIcon(QIcon(os.path.join(_BASE_DIR, "app_icon.ico")))
+            # 【FLOAT-012】卡片化改造:尺寸对齐 SecHost 卡片（400×320）+ 去系统外框 + 置顶 + 初始位置
+            #   尺寸依据:SecHost.vue .sec-host-card { width:400px; height:320px }
+            #   初始位置:x=屏宽-416, y=80（与 SecHost 卡片默认位置同），动态取屏宽，禁硬编码分辨率
+            dispatch_window.resize(400, 320)
+            dispatch_window.setMinimumSize(320, 240)
+            # 【FLOAT-016】白边去除 ①:删除原 setStyleSheet("background-color: #ffffff;") ——
+            #   该白底是整个窗口的底层背景，会把 .dw-root 深色圆角之外的区域整片涂白（白边第一层来源）。
+            #   改为下方 WA_TranslucentBackground 窗口透明，圆角外直接透出桌面。
+            try:
+                from PySide6.QtCore import Qt as _Qt
+                dispatch_window.setWindowFlags(_Qt.FramelessWindowHint | _Qt.WindowStaysOnTopHint)
+                # 【FLOAT-016】白边去除 ②:窗口整体透明化 —— 与 FramelessWindowHint 组合是 Qt 官方范式，
+                #   使窗口圆角外的像素真正透明（不是涂白），桌面/其他窗口内容直接透出。
+                #   注意:必须与「网页控件层透明」+「网页内容层透明」三层同改，少一层白边会换个形式仍存在。
+                dispatch_window.setAttribute(_Qt.WA_TranslucentBackground)
+                from PySide6.QtGui import QGuiApplication as _QGuiApp
+                _dw_scr = _QGuiApp.primaryScreen()
+                if _dw_scr is not None:
+                    _dw_ag = _dw_scr.availableGeometry()
+                    dispatch_window.move(max(0, _dw_ag.x() + _dw_ag.width() - 416), _dw_ag.y() + 80)
+            except Exception as _e_flag:
+                print(f"[FLOAT-DISPATCH] ⚠️ 窗口 flags/初始位置设置失败: {_e_flag}", flush=True)
+            _dispatch_layout = QVBoxLayout(dispatch_window)
+            _dispatch_layout.setContentsMargins(0, 0, 0, 0)
+
+            dispatch_web_view = DispatchWebView()
+            # 【FLOAT-004 回归修复】派单窗专用独立 QWebEngineProfile（off-the-record）:
+            # 根因:三 view（主窗 ai_browser / 悬浮窗 float_window / 派单窗 dispatch_window）共用
+            #      defaultProfile → 同源同 site instance → 同一 renderer 进程 → 同一 JS 主线程；
+            #      dispatch_window 虽 hide()，但完整 SPA（含 App.vue 全局 SecHost 状态机 + DispatchWindow
+            #      二次 SSE 订阅 + localStorage 镜像）已在跑，主窗路由点击排在这条繁忙主线程后 → 卡死。
+            # 修复:独立 profile → 独立 renderer + 独立 JS 主线程 + 独立 localStorage → 主窗零感知。
+            # off-the-record 语义:不落盘（Cookie/Cache 不进用户目录），进程退出自动清理，与 defaultProfile 完全隔离。
+            from PySide6.QtWebEngineCore import QWebEngineSettings as _DW_SETTINGS, QWebEnginePage as _DW_PAGE_CLS, QWebEngineProfile as _DW_PROFILE
+            _dispatch_profile = _DW_PROFILE(dispatch_window)
+            dispatch_web_view.settings().setAttribute(_DW_SETTINGS.JavascriptCanOpenWindows, True)
+            dispatch_web_view.settings().setAttribute(_DW_SETTINGS.AllowWindowActivationFromJavaScript, True)
+
+            # 【FLOAT-006】双协议并发去重（前端 local:// + ai-gzt-dispatch:// 双发 → Python 可能收到两次）
+            # 同槽同项目 1 秒内只处理一次，避免双 show / 双打印
+            _dispatch_wake_ts = [0.0]
+            _dispatch_wake_slot = [-1]
+            _dispatch_wake_proj = ['']
+
+            class DispatchWebPage(_DW_PAGE_CLS):
+                def createWindow(self, window_type):
+                    def _on_new_url(url):
+                        global main_browser
+                        url_str = url.toString()
+                        page_id = "workbench" if "/webapp" in url_str else None
+                        main_browser.open_page(url_str, page_id=page_id)
+                    dummy_page = _DW_PAGE_CLS(self)
+                    dummy_page.urlChanged.connect(_on_new_url)
+                    return None
+
+                def acceptNavigationRequest(self, url, type, is_main_frame):
+                    # 【FLOAT-002·P1·派单唤起桥】前端收到 sec_dispatch_signal 后，用隐藏 iframe 导航
+                    # ai-gzt-dispatch://notify?slot=X&project=Y 反向通知 Python 弹窗。
+                    # 零依赖（不需要 qwebchannel.js），与 main.py 既有 local://open-ai-workbench 同款拦截范式。
+                    try:
+                        _u = url.toString()
+                        # 【FLOAT-006】双协议命中:local://dispatch-notify（主，项目已验证可行）
+                        #                    + ai-gzt-dispatch://notify（兜底，P1 原路径，兼容保留）
+                        if _u.startswith('local://dispatch-notify') or _u.startswith('ai-gzt-dispatch://'):
+                            from urllib.parse import parse_qs
+                            import time as _time_mod
+                            # local:// 不是标准 URL scheme，urlparse 处理 query 不可靠 → 手工 split('?', 1) 取 query
+                            _query = _u.split('?', 1)[1] if '?' in _u else ''
+                            _qs = parse_qs(_query)
+                            _slot = int((_qs.get('slot') or ['0'])[0] or 0)
+                            _proj = (_qs.get('project') or ['default'])[0] or 'default'
+                            # 【FLOAT-006】双协议并发去重:同槽同项目 1 秒内只处理一次（避免双 show / 双打印）
+                            _now = _time_mod.time()
+                            if (_now - _dispatch_wake_ts[0]) < 1.0 and _dispatch_wake_slot[0] == _slot and _dispatch_wake_proj[0] == _proj:
+                                return False   # 双发中的第二条，直接吞掉（仍取消导航）
+                            _dispatch_wake_ts[0] = _now
+                            _dispatch_wake_slot[0] = _slot
+                            _dispatch_wake_proj[0] = _proj
+                            from PySide6.QtCore import QTimer
+                            def _show():
+                                try:
+                                    dispatch_window.show()
+                                    dispatch_window.raise_()
+                                    dispatch_window.activateWindow()
+                                    print(f"[FLOAT-DISPATCH] 📨 唤起触发:slot={_slot} project={_proj}", flush=True)
+                                except Exception as _e2:
+                                    print(f"⚠️ 派单窗口展示失败: {_e2}")
+                            QTimer.singleShot(0, _show)
+                            return False   # 取消导航，页面不跳转
+                    except Exception as _e:
+                        print(f"⚠️ 派单唤起解析失败: {_e}")
+                    return super().acceptNavigationRequest(url, type, is_main_frame)
+            # 【FLOAT-004】:显式用独立 profile 的 page（QWebEnginePage(profile, parent) 二参重载），
+            # 这样 dispatch_web_view 彻底走独立 renderer，主窗点击切换的 JS 主线程不再被共享占用。
+            dispatch_web_view.setPage(DispatchWebPage(_dispatch_profile, dispatch_web_view))
+            # 【FLOAT-016】白边去除 ③:网页控件层背景透明 —— QWebEngineView 默认白底，
+            #   不设透明则窗口 WA_TranslucentBackground 也挡不住这一层白（白边会「换个位置」继续存在）。
+            #   必须在 setPage 之后对当前 page() 设置（独立 profile 的新 page），否则设到旧 page 上无效。
+            try:
+                from PySide6.QtCore import Qt as _Qt_bg
+                dispatch_web_view.page().setBackgroundColor(_Qt_bg.transparent)
+            except Exception as _e_bg:
+                print(f"[FLOAT-DISPATCH] ⚠️ 网页控件背景透明设置失败: {_e_bg}", flush=True)
+            dispatch_web_view._install_drag_filter()   # 【FLOAT-014】setPage 后尝试挂鼠标 eventFilter（幂等；focusProxy 未就绪则加载完成后补挂）
+
+            _dispatch_retry = [0]
+            def _load_dispatch_page():
+                dispatch_web_view.load(f"http://127.0.0.1:{SERVER_PORT}/webapp/#/dispatch-window")
+
+            def _on_dispatch_load_finished(success):
+                if not success and _dispatch_retry[0] < 10:
+                    _dispatch_retry[0] += 1
+                    print(f"[FLOAT-DISPATCH] ⚠️ 加载失败，第 {_dispatch_retry[0]} 次重试", flush=True)
+                    from PySide6.QtCore import QTimer
+                    QTimer.singleShot(1000, _load_dispatch_page)
+                elif success:
+                    print("[FLOAT-DISPATCH] ✅ 页面加载成功（等派单信号唤起）", flush=True)
+                    dispatch_web_view._install_drag_filter()   # 【FLOAT-014】页面就绪后补挂（幂等，兜住 setPage 时 focusProxy 未建好的情况）
+
+            dispatch_web_view.loadFinished.connect(_on_dispatch_load_finished)
+            _load_dispatch_page()
+            _dispatch_layout.addWidget(dispatch_web_view)
+            dispatch_window.hide()   # 初始隐藏:等前端派单信号唤起
+            print("✅ 派单独立窗口已就绪（等派单信号唤起）")
+            # 3.6 【FLOAT-008】Python 端派单信号直连订阅（兜底方案，绕开浏览器协议拦截链路）
+            # 背景:前端「隐藏 iframe 导航自定义协议 → Python 拦截」的反向通知链路连续两轮真机未弹窗
+            #      （FLOAT-002 ai-gzt-dispatch:// / FLOAT-006 local://dispatch-notify 双协议），
+            #      受 Chromium 对自定义 scheme + iframe 子框架导航的行为差异影响，静态无法保证。
+            # 兜底:Python 自身起后台守护线程订阅 sec_dispatch_signal（与前端同一频道），
+            #      收到 {type:dispatch_signal, slot, project} 后直接唤起窗口 —— 彻底绕开浏览器协议拦截。
+            # 兼容:前端反向通知链路一字未改（DispatchWindow.vue 保留双协议），两条路任一打通即可弹窗；
+            #      窗口为单例，show() 幂等，双触发不会重复创建。
+            # 线程安全:后台线程只 emit 信号，UI 操作全部由主线程 QObject 槽执行（Qt 跨线程自动 QueuedConnection）；
+            #          严禁在无 Qt 事件循环的工作线程里用 QTimer.singleShot（定时器不会触发）。
+            # 端口:SERVER_PORT 模块级动态端口，禁硬编码。
+            # 隔离:整块自带 try/except，初始化失败只打印，不影响主窗与派单窗口本身。
+            try:
+                from PySide6.QtCore import QObject as _QObject, Signal as _Signal
+
+                class _DispatchSignalBridge(_QObject):
+                    """派单信号桥:后台订阅线程 → 主线程 UI（QObject 宿主保证跨线程排队）。"""
+
+                    wake = _Signal(int, str)
+                    # 【FLOAT-014】派单结束隐藏信号:后台工作线程只能 emit，真正 UI 操作由主线程槽 _on_hide 执行
+                    #   （Qt 铁律:QWidget 的一切 UI 操作必须在主线程，后台线程直调 → 进程崩溃 0x80000003）
+                    hide_requested = _Signal()
+
+                    def __init__(self, window, parent=None):
+                        super().__init__(parent)
+                        self._window = window
+                        self._hide_fn = None   # 【FLOAT-014】由外部挂载实际隐藏函数（定义顺序在后，故延迟挂载）
+                        # 连接到自身方法（QObject 槽）:接收者线程 = 主线程 → 跨线程 emit 自动排队
+                        self.wake.connect(self._on_wake)
+                        self.hide_requested.connect(self._on_hide)
+
+                    def _on_wake(self, slot: int, project: str):
+                        """主线程执行:可见性校正 + 单例 show/raise/activate（不重复创建窗口）。"""
+                        try:
+                            from PySide6.QtGui import QGuiApplication
+                            _win = self._window
+                            _geo = _win.frameGeometry()
+                            _on_screen = False
+                            for _scr in QGuiApplication.screens():
+                                if _scr.availableGeometry().intersects(_geo):
+                                    _on_screen = True
+                                    break
+                            if not _on_screen:
+                                _scr = QGuiApplication.primaryScreen()
+                                if _scr is not None:
+                                    _ag = _scr.availableGeometry()
+                                    _w = min(_win.width(), _ag.width())
+                                    _h = min(_win.height(), _ag.height())
+                                    _win.move(
+                                        _ag.x() + max(0, (_ag.width() - _w) // 2),
+                                        _ag.y() + max(0, (_ag.height() - _h) // 2),
+                                    )
+                                    print("[FLOAT-DISPATCH] 🔧 [Python] 窗口越界，已归位到主屏可见区", flush=True)
+                            _win.show()
+                            _win.raise_()
+                            _win.activateWindow()
+                            print(f"[FLOAT-DISPATCH] ✅ [Python] 已唤起 window（slot={slot}）", flush=True)
+                        except Exception as _e2:
+                            print(f"[FLOAT-DISPATCH] ⚠️ [Python] 唤起失败: {_e2}", flush=True)
+
+                    def _on_hide(self):
+                        """【FLOAT-014】主线程执行:派单结束隐藏窗口（hide 不销毁，保留实例下次秒弹）。
+
+                        崩溃根因:原实现由 orchestrator 后台工作线程直接调 dispatch_window.hide()（Qt UI），
+                                  违反「UI 必须主线程」铁律 → Windows fatal exception 0x80000003。
+                        修法:改为 hide_requested 信号触发本槽 —— 跨线程 emit 时 Qt 自动 QueuedConnection 回主线程。
+                        """
+                        try:
+                            if callable(self._hide_fn):
+                                self._hide_fn()
+                            else:
+                                self._window.hide()
+                                print("[FLOAT-DISPATCH] 🔻 [Python] 派单结束，窗口已隐藏（保留实例，下次秒弹）", flush=True)
+                        except Exception as _e_h:
+                            print(f"[FLOAT-DISPATCH] ⚠️ [Python] 隐藏窗口失败: {_e_h}", flush=True)
+
+                _dispatch_bridge = _DispatchSignalBridge(dispatch_window)
+
+                # 【FLOAT-012】派单结束隐藏:hide 不销毁（下次派单秒弹，避免重建 WebEngine 进程 300-800ms 开销）
+                def _hide_dispatch_window():
+                    """派单结束（次级模型给出总结）→ 隐藏独立窗口，保留窗口实例供下次复用。
+
+                    【FLOAT-014】本函数只允许在主线程被调用；后台线程请走 _dispatch_bridge.hide_requested.emit()。
+                    """
+                    try:
+                        dispatch_window.hide()
+                        print("[FLOAT-DISPATCH] 🔻 [Python] 派单结束，窗口已隐藏（保留实例，下次秒弹）", flush=True)
+                    except Exception as _e_h:
+                        print(f"[FLOAT-DISPATCH] ⚠️ [Python] 隐藏窗口失败: {_e_h}", flush=True)
+
+                # 【FLOAT-014】把隐藏函数挂到信号桥:后台线程只 emit 信号，真正 hide 在主线程槽 _on_hide 内执行
+                _dispatch_bridge._hide_fn = _hide_dispatch_window
+
+                def _python_dispatch_subscriber():
+                    """后台守护线程:常驻订阅 sec_dispatch_signal，异常自动重连（不静默）。"""
+                    import json as _json
+                    import time as _time2
+                    try:
+                        import requests as _requests
+                    except Exception as _e3:
+                        print(f"[FLOAT-DISPATCH] ⚠️ [Python] requests 不可用，直连订阅未启动: {_e3}", flush=True)
+                        return
+                    _url = f"http://127.0.0.1:{SERVER_PORT}/api/chat/stream/sec_dispatch_signal"
+                    print(f"[FLOAT-DISPATCH] 🐍 Python 直连订阅已启动（端口 {SERVER_PORT}）", flush=True)
+                    while True:
+                        try:
+                            with _requests.get(_url, stream=True, timeout=(5, None)) as _resp:
+                                if _resp.status_code != 200:
+                                    raise RuntimeError(f"HTTP {_resp.status_code}")
+                                # 【FLOAT-011】连接建立锚点:把「线程启动(🐍)」与「连接建立(🔗)」拆成两条
+                                # 若只看到 🐍 没有 🔗 = 连不上（端口/网络）；有 🔗 无 📨 = 连上了但读不到帧。
+                                print(f"[FLOAT-DISPATCH] 🔗 [Python] SSE 连接已建立（HTTP {_resp.status_code}），等待派单信号", flush=True)
+                                for _line in _resp.iter_lines():
+                                    if not _line:
+                                        continue
+                                    _s = _line.decode("utf-8", "ignore") if isinstance(_line, bytes) else str(_line)
+                                    _s = _s.strip()
+                                    # SSE 帧:只处理 data: 行；注释帧(:) / event: / id: 一律跳过
+                                    if not _s.startswith("data:"):
+                                        continue
+                                    _payload = _s[5:].strip()
+                                    if not _payload:
+                                        continue
+                                    try:
+                                        _msg = _json.loads(_payload)
+                                    except Exception:
+                                        continue
+                                    if str(_msg.get("type") or "") != "dispatch_signal":
+                                        continue
+                                    _slot = int(_msg.get("slot") or 0)
+                                    _proj = str(_msg.get("project") or "default")
+                                    print(f"[FLOAT-DISPATCH] 📨 [Python] 收到派单信号:slot={_slot} project={_proj}", flush=True)
+                                    _dispatch_bridge.wake.emit(_slot, _proj)
+                        except Exception as _e:
+                            print(f"[FLOAT-DISPATCH] ⚠️ [Python] 订阅异常，3 秒后重连: {_e}", flush=True)
+                        _time2.sleep(3)
+
+                import threading as _threading
+                _threading.Thread(
+                    target=_python_dispatch_subscriber,
+                    name="DispatchSignalSubscriber",
+                    daemon=True,
+                ).start()
+
+                # 3.7 【FLOAT-011】进程内直连拦截（兜底·绕开 HTTP 传输层）
+                # 根因:FLOAT-008 的 HTTP SSE 订阅线程已启动（🐍 有）却收不到 dispatch_signal（📨 无），
+                #      且全程无「订阅异常」→ 连接建立后 iter_lines 未读到帧（HTTP/SSE 传输层静默失败）。
+                # 方案:main.py 与 api_server.py / orchestrator.py 同进程（main.py:981 import api_server），
+                #      用公开接口 orchestrator.set_sse_pusher 重新注入 pusher 包装器 → 派单信号在本进程内
+                #      直接命中信号桥，不经网络、不经 SSE 队列，彻底绕开传输层不确定性。
+                # 零侵入:api_server.py / orchestrator.py 源文件一字不改；包装器内部仍调用原 push_sse_message，
+                #        浏览器链路（SecHost 卡片）行为完全等价，零回归。
+                # 幂等:窗口单例，两路（HTTP + 进程内）同时命中时 show() 不会重复创建。
+                try:
+                    import api_server as _api_mod
+                    import orchestrator as _orch_mod
+
+                    _orig_pusher = _api_mod.push_sse_message
+
+                    def _dispatch_pusher(session_id, data):
+                        """pusher 包装器:拦截派单信号 → 进程内直接唤醒；其余原样透传（浏览器链路零影响）。"""
+                        try:
+                            if (str(session_id) == "sec_dispatch_signal"
+                                    and isinstance(data, dict)
+                                    and str(data.get("type") or "") == "dispatch_signal"):
+                                _s = int(data.get("slot") or 0)
+                                _p = str(data.get("project") or "default")
+                                print(f"[FLOAT-DISPATCH] 📨 [Python·进程内] 收到派单信号:slot={_s} project={_p}", flush=True)
+                                _dispatch_bridge.wake.emit(_s, _p)
+                            elif (isinstance(data, dict)
+                                    and str(session_id).startswith("sec_")
+                                    and str(session_id) != "sec_dispatch_signal"
+                                    and str(data.get("type") or "") in ("report", "secondary_summary")):
+                                # 【FLOAT-014】派单结束（次级模型给总结）→ 经信号桥回主线程隐藏窗口（hide 不销毁）
+                                #   频道判定:sec_{slot}_{project}（orchestrator.py _chan 口径），排除 sec_dispatch_signal
+                                #   崩溃根因:原实现在后台工作线程直接调 dispatch_window.hide()（Qt UI）→ 0x80000003；
+                                #   现改为 hide_requested 信号 → Qt 自动 QueuedConnection → _on_hide 在主线程执行。
+                                print(f"[FLOAT-DISPATCH] 🔻 [Python·进程内] 派单结束信号 type={data.get('type')} chan={session_id}", flush=True)
+                                try:
+                                    from PySide6.QtCore import QThread as _QThread
+                                    if _QThread.currentThread() is dispatch_window.thread():
+                                        _dispatch_bridge._on_hide()          # 防御性:已在主线程则直接执行
+                                    else:
+                                        _dispatch_bridge.hide_requested.emit()   # 跨线程:Qt 自动排队回主线程
+                                except Exception as _e_hide:
+                                    print(f"[FLOAT-DISPATCH] ⚠️ [Python·进程内] 隐藏窗口投递失败: {_e_hide}", flush=True)
+                        except Exception as _e_ip:
+                            print(f"[FLOAT-DISPATCH] ⚠️ [Python·进程内] 拦截异常: {_e_ip}", flush=True)
+                        # 无论是否命中，都必须原样透传给原 pusher（保证 SecHost 卡片等既有链路不受影响）
+                        try:
+                            _orig_pusher(session_id, data)
+                        except Exception:
+                            pass
+
+                    _orch_mod.set_sse_pusher(_dispatch_pusher)
+                    print("[FLOAT-DISPATCH] 🧷 [Python] 进程内直连已挂载（绕开 HTTP，派单必达）", flush=True)
+                except Exception as _e_ipboot:
+                    print(f"[FLOAT-DISPATCH] ⚠️ [Python] 进程内直连挂载失败: {_e_ipboot}", flush=True)
+            except Exception as _e_boot:
+                print(f"[FLOAT-DISPATCH] ⚠️ [Python] 直连订阅初始化失败（不影响窗口本身）: {_e_boot}", flush=True)
 
             # 4. 启动Qt主循环，两个窗口共用同一个线程，零冲突
             sys.exit(qt_app.exec())

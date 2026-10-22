@@ -211,6 +211,13 @@ export const routes = [
     meta: { title: '3' },
   },
   {
+    // 【FLOAT-002·P1】派单独立窗口专用页（由 main.py 新增 dispatch_window 加载）
+    path: '/dispatch-window',
+    name: 'dispatchWindow',
+    component: () => import('@/views/DispatchWindow.vue'),
+    meta: { title: '派单窗口' },
+  },
+  {
     path: '/:pathMatch(.*)*',
     name: 'NotFound',
     component: () => import('@/views/NotFound.vue'),

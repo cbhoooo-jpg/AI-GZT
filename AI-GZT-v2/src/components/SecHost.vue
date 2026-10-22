@@ -1,31 +1,26 @@
 <template>
-  <!-- 全局常驻宿主 · 派单悬浮卡片（SEC-HOST-002·L1）
-       🔴 硬红线: 不铺满、不加半透明蒙层、不做 modal —— 卡片仅占自身小区域，其余区域点击穿透，用户照常操作工作台 -->
-  <div
-    v-if="popupOpen && activeHost && !isFloatMode"
-    class="sec-host-card"
-    :style="{ left: popupPos.x + 'px', top: popupPos.y + 'px' }"
-  >
-    <!-- 标题栏（唯一可拖动区） -->
-    <div class="sec-host-hd" @mousedown="onDragStart">
-      <span class="sec-host-title">🔹 派单 · 槽{{ activeHost.slot }} · {{ activeHost.project }} · {{ activeHost.state }}</span>
-      <span class="sec-host-x" title="收起" @click="onClose">✕</span>
-    </div>
-    <!-- 内容区（只读滚动流:无输入框 / 无历史回溯 / 无操作按钮） -->
-    <div ref="cardBodyRef" class="sec-host-bd">
-      <div
-        v-for="(m, i) in activeMsgs"
-        :key="m.uid || i"
-        :class="['sec-host-msg', 'sec-host-' + (m.type || 'ai')]"
-      >{{ m.content }}</div>
-      <div v-if="!activeMsgs.length" class="sec-host-empty">等待 AI 输出…</div>
-    </div>
-  </div>
+  <!-- [FLOAT-012] 派单悬浮卡片 UI 已停用 —— 已迁移至独立窗口 DispatchWindow.vue（卡片化改造）
+       🔹 原 UI 由 v-if="popupOpen && activeHost && !isFloatMode" 驱动（卡片 400×320 深色风），
+          现整段停用 —— 派单到达时由独立的 QWebEngineView 窗口（FramelessWindowHint + WindowStaysOnTopHint + 可拖动）显示，
+          视觉与交互对齐本卡片，不再在主窗内渲染重复卡片；
+       🔹 数据层（hosts / connectSignal / openChannel / flushHost / 镜像落盘 / SSE 订阅）完整保留，
+          次级页历史消息（SEC-PERSIST-003 最近 4 轮）不受影响；
+       🔹 UI 相关变量与函数（popupOpen / popupPos / activeHost / activeMsgs / onDrag* / onClose /
+          scrollCardToBottom / cardBodyRef / autoHideTimer）保留待回滚，当前不参与渲染。 -->
 </template>
 
 <script setup lang="ts">
 /**
  * SecHost.vue —— 次级会话全局常驻宿主（SEC-HOST-001-R4 修正版）
+ *
+ * 【FLOAT-012·2026-10-22】派单卡片 UI 迁移至独立窗口 DispatchWindow.vue ——
+ *   · 模板内卡片渲染块（原 `v-if="popupOpen && activeHost && !isFloatMode"`）已删除；
+ *   · script 内 UI 相关变量/函数保留待回滚、不参与渲染:
+ *     popupOpen / popupPos / activeKey / activeHost / activeMsgs / onDragStart|Move|End /
+ *     onClose / cardBodyRef / scrollCardToBottom / autoHideTimer（+ 两个 UI watch）；
+ *   · 数据层（hosts / connectSignal / openChannel / closeChannel / scheduleFlush /
+ *     flushPending / appendThink / appendAiOutput / trimRoundsToLimit / flushHost /
+ *     onStorageChange / flushAllHosts / SSE 订阅 / 镜像落盘）一字未改 —— 次级页历史消息零影响。
  *
  * 目的:次级页未打开时，也持续订阅派单事件并写"镜像文件"，
  *      使次级页打开时读到连续正确的数据（对齐主对话 + 悬浮窗的常驻范式）。
