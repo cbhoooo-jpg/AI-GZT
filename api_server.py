@@ -1320,9 +1320,9 @@ def _get_tool_output_config() -> Dict:
     """读取tool_output配置节点，缺失值用默认值兜底，任何异常都不影响主流程"""
     defaults = {
         "truncate_enabled": True,          # 总开关
-        "head_chars": 24000,               # 头部保留字符数
-        "tail_chars": 8000,                # 尾部保留字符数
-        "trigger_chars": 60000,            # 超过此字符数才触发截断
+        "head_chars": 54000,               # 头部保留字符数
+        "tail_chars": 20000,                # 尾部保留字符数
+        "trigger_chars": 100000,            # 超过此字符数才触发截断
         "save_to_disk": True,              # 完整结果是否落盘
         "output_dir_name": "tool_outputs", # 落盘目录名（打包时exe同级）
         "max_saved_files": 50,            # 落盘文件最多保留个数
@@ -1655,6 +1655,11 @@ system_prompt: str = """你是资深全栈开发工程师，一个严谨的分�
 async def chat(req: ChatRequest):
     global CURRENT_PROJECT
     import asyncio
+    # ⚠️ 工具清单同步提醒（新增工具必须同步，缺一处即故障）
+    # 新增工具后，必须同步到 orchestrator.py 的 _execute_tool_sync（次级执行器），
+    # 否则次级模型调用会报「❌ 未识别的工具:xxx」
+    # 另需同步:tool_template_manager.py 的 FIXED_TEMPLATES（注册表）、
+    #         models_config.json 各槽位 fixed_prompt_1（模型声明，JSON 无法写注释需人工核对）
     # 方案A:初始化/重置本轮会话输出快照（供前端切回后按query补齐断线期间丢弃的流式增量）
     SESSION_LAST_OUTPUT[req.session_id] = {"query": req.query, "reasoning": "", "output": "", "done": False}
     # 判断是否为定时任务触发
@@ -2211,6 +2216,9 @@ async def chat(req: ChatRequest):
                     # 符号定位参数仅locate_symbol需要，按工具名放行（file为通用词，避免进入全局白名单污染其它工具）
                     if tool_name == "locate_symbol":
                         current_param_names.update({"symbol", "file", "with_content"})
+                    # 视频区间参数仅 read_media 需要，按工具名放行（FIX-VIDEO-RANGE-008）
+                    if tool_name == "read_media":
+                        current_param_names.update({"start", "duration"})
                     plugin_config = tool_template_manager.get_plugin_config(tool_name)
                     if plugin_config:
                         plugin_params = [p["name"] for p in plugin_config["parameters"]]
@@ -3221,7 +3229,7 @@ async def chat(req: ChatRequest):
                     if _pending_media:
                         _media_cfg = _mr_push.get_media_config()
                         # 总量红线闸门:超出 media_total_max_mb 时按登记顺序裁剪（至少保留1项）
-                        _total_limit = int(float(_media_cfg.get("media_total_max_mb", 2.0)) * 1024 * 1024)
+                        _total_limit = int(float(_media_cfg.get("media_total_max_mb", 12.0)) * 1024 * 1024)
                         _kept_media, _used_bytes, _dropped_cnt = [], 0, 0
                         for _item in _pending_media:
                             _item_bytes = int(len(_item.get("b64", "")) * 3 / 4)

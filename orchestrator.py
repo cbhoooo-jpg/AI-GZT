@@ -1472,6 +1472,9 @@ def _tool_param_names(tool_name: str) -> set:
         names.update({"start_line", "end_line"})
     if tool_name == "locate_symbol":
         names.update({"symbol", "file", "with_content"})
+    # 视频区间参数仅 read_media 需要，按工具名放行（FIX-VIDEO-RANGE-008）
+    if tool_name == "read_media":
+        names.update({"start", "duration"})
     try:
         import api_server as _api
         cfg = _api.tool_template_manager.get_plugin_config(tool_name)
@@ -1804,7 +1807,7 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
             _pend2 = _mr2.take_media()
             if _pend2:
                 _cfg2 = _mr2.get_media_config()
-                _lim2 = int(float(_cfg2.get("media_total_max_mb", 2.0)) * 1024 * 1024)
+                _lim2 = int(float(_cfg2.get("media_total_max_mb", 12.0)) * 1024 * 1024)
                 _keep2, _used2, _drop2 = [], 0, 0
                 for _it in _pend2:
                     _b2 = int(len(_it.get("b64", "")) * 3 / 4)
@@ -1859,6 +1862,7 @@ def _execute_tool_sync(tool_name: str, params: Dict[str, Any], session_id: str) 
     环境差异适配:req.session_id → 入参 session_id;push_sse_message(req.session_id,..) →
     _api.push_sse_message(session_id,..);次级运行在后台线程（无事件循环）,不用 asyncio.create_task。
     """
+    # ⚠️ 本函数支持的工具清单须与 api_server.py 主控分发保持一致，缺项会报「❌ 未识别的工具」
     import api_server as _api
     try:
         if tool_name == "get_project_tree":
@@ -2002,6 +2006,66 @@ def _execute_tool_sync(tool_name: str, params: Dict[str, Any], session_id: str) 
                 _api.add_operation_log("文件操作", f"❌ 读取文件失败:{file_name}，错误:{str(e)}", "error")
                 return err_msg
 
+        elif tool_name == "read_media":
+            # 与主控 api_server.py 的 read_media 分支同源（A6 收口），纯读取、复用 is_path_forbidden
+            # 像素由 media_reader 登记表承载，orchestrator 消息组装处 take_media() 负责补插多模态消息
+            import media_reader as _mr
+            _media_arg = str(params.get("path", "") or "").strip()
+            if not _media_arg:
+                return "❌ 参数错误:read_media 缺少必填参数 path（媒体文件路径，如 D:/xxx/a.png 或 D:/xxx/a.mp4）"
+            # 宿主层可能为未传的可选参数注入空串，统一转字符串再 strip，避免被误判为"已传参"
+            _raw_s = params.get("start", None)
+            _raw_d = params.get("duration", None)
+            _start_arg = (_raw_s if isinstance(_raw_s, str) else str(_raw_s or "")).strip() or None
+            _dur_arg = (_raw_d if isinstance(_raw_d, str) else str(_raw_d or "")).strip() or None
+            _media_path = _api.get_real_physical_path(_media_arg)
+            if not _media_path:
+                return f"❌ 路径为空:{_media_arg}"
+            _forbid, _reason = _api.is_path_forbidden(_media_path, operation_type="read")
+            if _forbid:
+                _api.add_file_operation_log("read", _media_arg, "fail", _reason)
+                return f"⚠️ {_reason}，禁止读取"
+            if not os.path.exists(_media_path):
+                return f"❌ 媒体文件不存在:{_media_arg}（标准化后路径:{_media_path}）\n⚠️ 请检查路径拼写是否正确，或文件是否已被移动，确认后重新调用。"
+            if not os.path.isfile(_media_path):
+                return f"❌ 路径是文件夹不是文件:{_media_arg}（标准化后路径:{_media_path}）"
+            _media_ext = os.path.splitext(_media_path)[1].lower()
+            _MEDIA_IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".ico", ".psd", ".tga", ".pcx", ".dds", ".qoi", ".icns"}
+            try:
+                if _media_ext in _MEDIA_IMG_EXTS:
+                    # 图片分支:三级降级转码（像素级 → 质量级 → 兜底只返元信息）
+                    try:
+                        _mb64, _mmeta = _mr.media_image_to_base64(_media_path)
+                    except Exception as e:
+                        return f"❌ 图片读取失败:{_media_arg}（绝对路径:{_media_path}）\n原因:{e}\n💡 heic/avif/svg/相机RAW 等格式 PIL 无法解码，请先转换为 PNG/JPG 后再读取。"
+                    _mtip = f"尺寸 {_mmeta.get('width')}x{_mmeta.get('height')}｜格式 {_mmeta.get('format')}｜原始 {_mmeta.get('original_size_mb')}MB｜输出 {_mmeta.get('final_size_mb')}MB"
+                    if not _mb64:
+                        # 第三级兜底:仅返回元信息文字，不登记像素（永不 OOM、永不爆 token）
+                        _mlog = f"✅ 读取图片成功（已降级为元信息）:{_media_arg}\n📸 {_mtip}\n⚠️ {_mmeta.get('degrade_reason')}"
+                    else:
+                        _mr.register_media("image", _media_path, _mb64, _mmeta)
+                        _mlog = f"✅ 读取图片文件成功:{_media_arg}（绝对路径:{_media_path}）\n📸 {_mtip}\n💡 图片像素已随本消息传入，可直接识别其中的文字、场景、物体与图表，无需再次读取。"
+                    _api.add_operation_log("文件操作", _mlog)
+                    return _mlog
+                elif _media_ext in _mr.VIDEO_EXTENSIONS:
+                    # 视频分支:透传 start / duration，支持区间读取（本次修复的第二个短板）
+                    _vres = _mr.extract_video_frames(_media_path, _start_arg, _dur_arg)
+                    if _vres.get("ok"):
+                        _vframes = _vres.get("frames") or []
+                        _vstamps = [f.get("timestamp") for f in _vframes if isinstance(f, dict)]
+                        _mlog = (
+                            f"✅ 读取视频文件成功:{_media_arg}（绝对路径:{_media_path}）\n"
+                            f"{_vres.get('report') or _vres.get('message')}\n"
+                            f"💡 已抽取 {len(_vframes)} 帧（时间戳(s): {_vstamps}），帧像素已随本消息传入，可直接识别画面内容，无需再次读取。"
+                        )
+                    else:
+                        _mlog = f"⚠️ 视频读取暂不可用:{_media_arg}\n{_vres.get('message')}"
+                    _api.add_operation_log("文件操作", _mlog)
+                    return _mlog
+                return (f"⚠️ read_media 不支持该类型:{_media_ext or '无扩展名'}（{_media_arg}）\n"
+                        f"💡 支持图片（jpg/png/webp/gif/bmp 等）与视频（mp4/mov/mkv 等）；其他文件请改用 read_file 按文本读取。")
+            except Exception as e:
+                return f"❌ 媒体读取异常:{_media_arg}（绝对路径:{_media_path}），错误:{e}"
         elif tool_name == "rag_search":
             query = str(params.get("query", "") or "").strip()
             cp = _api.CURRENT_PROJECT
