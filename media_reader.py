@@ -40,20 +40,46 @@ MEDIA_DEFAULTS: Dict[str, Any] = {
     "media_image_max_edge": 1568,                   # 长边像素上限，超了等比缩放
     "media_image_max_size_mb": 1.0,                 # 单图体积上限（MB）
     "media_image_quality_steps": [85, 75, 60, 45],  # JPEG 质量逐档，达标即停
-    "media_total_max_mb": 2.0,                      # 单次读取附件总体积红线（MB）
+    "media_total_max_mb": 12.0,                     # 单次读取附件总体积红线（MB，011:与 video_total_max_mb 对齐为 12.0，避免高分辨率视频帧被二次裁剪）
     # 视频抽帧参数（阶段B 使用·五道闸门）
-    "video_window_seconds": 60,                     # 默认时间窗（秒）
-    "video_frame_interval": 10,                     # 抽帧间隔（秒）
-    "video_max_frames": 8,                          # 最大帧数硬顶
-    "video_frame_max_edge": 1024,                   # 单帧长边上限
-    "video_frame_max_kb": 200,                      # 单帧体积上限（KB）
-    "video_total_max_mb": 2.0,                      # 帧附件总体积红线（MB）
+    "video_window_seconds": 30,                     # 默认时间窗（秒，FIX-VIDEO-DENSITY-010:60→30）
+    "video_frames_per_second": 1.0,                 # 每秒抽帧数（FIX-VIDEO-DENSITY-010 新增，取代固定 interval 语义）
+    "video_frame_interval": 10,                     # 抽帧间隔（秒，保留兼容旧调用）
+    "video_max_frames": 30,                         # 最大帧数硬顶（FIX-VIDEO-DENSITY-010:8→30）
+    "video_min_frames": 3,                          # 短窗口保底帧数（FIX-VIDEO-DENSITY-009）
+    "video_start_tolerance": 0.5,                   # 起点超限容差（秒，FIX-VIDEO-DENSITY-009）
+    "video_frame_max_edge": 1568,                   # 单帧长边上限（FIX-VIDEO-DENSITY-010:1024→1568，对齐截图）
+    "video_frame_quality": 85,                      # JPEG 质量档（FIX-VIDEO-DENSITY-010 新增，对齐截图）
+    "video_frame_max_kb": 350,                      # 单帧体积上限（KB，FIX-VIDEO-DENSITY-010:200→350）
+    "video_total_max_mb": 12.0,                     # 帧附件总体积红线（MB，FIX-VIDEO-DENSITY-010:2.0→12.0）
+    "video_token_budget": 100000,                   # token 预算（FIX-VIDEO-DENSITY-010 新增，帧数动态上限）
+    "video_token_pixels_per_token": 750,            # 图片 token 估算:每 token 覆盖像素数（FIX-VIDEO-DENSITY-010-D 新增）
+    "video_token_bytes_per_token": 200,             # 图片 token 估算:宽高缺失时的退化字节/token 系数（FIX-VIDEO-DENSITY-010-D 新增）
+    "video_quality_floor_edge": 640,                # 质量下限:长边像素（FIX-VIDEO-DENSITY-010 新增，用户定档）
+    "video_quality_floor_quality": 60,              # 质量下限:质量档（FIX-VIDEO-DENSITY-010 新增，用户定档）
+    "video_black_frame_pix_th": 0.10,               # 坏帧（黑帧）亮度阈值（FIX-VIDEO-DENSITY-010 新增）
+    "video_black_frame_min_dur": 0.1,               # 黑帧最短持续（秒，FIX-VIDEO-DENSITY-010 新增）
     # 停滞段分析参数（阶段B 使用）
     "static_scan_fps": 1.0,                         # 停滞扫描采样频率（每秒取帧数）
     "static_mad_threshold": 2.0,                    # 静止判定阈值（MAD）
     "static_min_duration": 3.0,                     # 最短静止时长（秒）
     "smart_sampling": True,                         # 抽帧是否跳过静止段
     "static_dominant_ratio": 0.95,                  # 静止占比超此值→降级文字+1帧代表帧
+}
+
+
+# 旧默认值软迁移表（FIX-VIDEO-DENSITY-010-F）:旧默认值 -> 新默认值
+# 理由:老用户 config.json 里残留旧默认值时，其优先级高于 MEDIA_DEFAULTS，会把软件新默认值整批盖住
+#      （升级覆盖安装不会替换已有 config.json）。仅迁移"当前生效值恰好等于旧默认值"的项，
+#      用户自定义过的值一律不动；且只在内存中替换，**不写回 config.json**（零副作用、不改用户文件）。
+#      数值比较统一转 float，兼容 2 与 2.0、字符串 "60" 与整数 60。
+_LEGACY_MEDIA_MIGRATION: Dict[str, Tuple[Any, Any]] = {
+    "video_window_seconds": (60, 30),
+    "video_max_frames": (8, 30),
+    "video_frame_max_edge": (1024, 1568),
+    "video_frame_max_kb": (200, 350),
+    "video_total_max_mb": (2, 12.0),
+    "media_total_max_mb": (2.0, 12.0),
 }
 
 
@@ -81,6 +107,18 @@ def get_media_config() -> Dict[str, Any]:
         value = tool_output.get(key)
         if value is not None and value != "":
             cfg[key] = value
+
+    # 旧默认值软迁移（FIX-VIDEO-DENSITY-010-F）
+    # 覆盖升级场景:llm_client 只在 config.json 不存在时才用 example 生成，老用户旧文件原样保留，
+    # 不迁移则 30 帧 / 1568 长边 / 350KB / 12MB / 30s 窗口全部被旧值压住（等于白改）。
+    # 只改写"等于旧默认值"的键，用户改过的值（如 video_max_frames=25）原样保留。
+    for _mig_key, (_old_val, _new_val) in _LEGACY_MEDIA_MIGRATION.items():
+        try:
+            if _mig_key in cfg and float(cfg[_mig_key]) == float(_old_val):
+                cfg[_mig_key] = _new_val
+        except (TypeError, ValueError):
+            # 非数值（用户写成字符串描述等）不参与迁移，保持原样
+            continue
     return cfg
 
 
@@ -279,39 +317,90 @@ VIDEO_EXTENSIONS = {
 # ffmpeg/ffprobe 探测缓存（None=尚未探测;空串=探测失败;其他=可执行文件绝对路径）
 _FFMPEG_CACHED: Optional[str] = None
 _FFPROBE_CACHED: Optional[str] = None
+# 最近一次 find_ffmpeg 实际尝试过的全部候选路径（供报错文案动态列出，避免用户不知"去哪找"）
+_LAST_SEARCHED: List[str] = []
 
 
 def find_ffmpeg(binary: str = "ffmpeg") -> Optional[str]:
     """
     探测 ffmpeg / ffprobe 可执行文件（结果进程内缓存，避免重复探测）
 
-    探测顺序（与项目打包资源约定对齐）:
-        1. 项目内置 bin 目录:打包环境=EXE同级/bin，开发环境=项目根/bin
-        2. 系统 PATH
+    探测顺序（5 级候选，逐个 os.path.isfile 校验，命中即返回）:
+        1. sys._MEIPASS\\bin\\<exe>          PyInstaller onedir（_MEIPASS 指向 _internal）
+        2. EXE同级\\bin\\<exe>                用户手动放在 EXE 旁边
+        3. EXE同级\\_internal\\bin\\<exe>     onedir 显式兜底（双保险）
+        4. BASE_DIR\\bin\\<exe>               源码环境（__file__ 推算）
+        5. shutil.which(<exe>)              系统 PATH 兜底
+
+    零硬编码:全部路径由 sys._MEIPASS / sys.executable / __file__ 动态推算，不含任何盘符。
 
     :param binary: "ffmpeg" 或 "ffprobe"
     :return: 可执行文件绝对路径;未找到返回 None（调用方必须给出明确文字提示，禁止静默失败）
     """
-    global _FFMPEG_CACHED, _FFPROBE_CACHED
+    global _FFMPEG_CACHED, _FFPROBE_CACHED, _LAST_SEARCHED
     cached = _FFMPEG_CACHED if binary == "ffmpeg" else _FFPROBE_CACHED
     if cached is not None:
         return cached or None
 
     import shutil as _shutil
     exe_name = binary + (".exe" if os.name == "nt" else "")
-    root = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else BASE_DIR
-    builtin_path = os.path.join(root, "bin", exe_name)
+    frozen = bool(getattr(sys, "frozen", False))
+    searched: List[str] = []
+    result = ""
 
-    if os.path.isfile(builtin_path):
-        result = builtin_path
-    else:
-        result = _shutil.which(binary) or ""
+    # 候选 1:PyInstaller onedir，_MEIPASS 自动指向 _internal（源码环境无此属性，自然跳过）
+    _meipass = getattr(sys, "_MEIPASS", None)
+    if _meipass:
+        _p1 = os.path.join(_meipass, "bin", exe_name)
+        searched.append(_p1)
+        if os.path.isfile(_p1):
+            result = _p1
+
+    # 候选 2 / 3:frozen 环境下 EXE 同级 bin 与 _internal\\bin（源码环境整块跳过，不影响候选 4）
+    if not result and frozen:
+        _exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        _p2 = os.path.join(_exe_dir, "bin", exe_name)
+        searched.append(_p2)
+        if os.path.isfile(_p2):
+            result = _p2
+        else:
+            _p3 = os.path.join(_exe_dir, "_internal", "bin", exe_name)
+            searched.append(_p3)
+            if os.path.isfile(_p3):
+                result = _p3
+
+    # 候选 4:源码环境项目根 bin（BASE_DIR 仅非 frozen 分支定义，故按 frozen 条件保护，避免 NameError）
+    if not result and not frozen:
+        _p4 = os.path.join(BASE_DIR, "bin", exe_name)
+        searched.append(_p4)
+        if os.path.isfile(_p4):
+            result = _p4
+
+    # 候选 5:系统 PATH 兜底（记录字样供报错文案列出）
+    if not result:
+        _which = _shutil.which(binary) or ""
+        if _which:
+            result = _which
+    searched.append("系统 PATH")
+
+    _LAST_SEARCHED = searched
 
     if binary == "ffmpeg":
         _FFMPEG_CACHED = result
     else:
         _FFPROBE_CACHED = result
     return result or None
+
+
+def _format_searched_paths() -> str:
+    """把最近一次 find_ffmpeg 尝试过的候选路径格式化成多行报错文案（① ② ③ …，运行时真实拼出）"""
+    if not _LAST_SEARCHED:
+        return "  （本次探测未记录候选路径）"
+    lines: List[str] = []
+    for i, p in enumerate(_LAST_SEARCHED):
+        mark = chr(0x2460 + i) if i < 20 else f"{i + 1}."
+        lines.append(f"  {mark} {p}")
+    return "\n".join(lines)
 
 
 def _get_cmd_timeout() -> int:
@@ -602,6 +691,182 @@ def _sample_from_active(active_segments: List[Dict[str, Any]], start_sec: float,
     return picks
 
 
+def _frame_long_edge(meta: Dict[str, Any]) -> int:
+    """
+    从帧元信息取实际长边像素（FIX-VIDEO-DENSITY-010 质量下限校验用）
+
+    优先取 resized_to（形如 "1176x1568"）的 max，缺则退回 width/height 的 max。
+    :return: 长边像素;取不到返回 0
+    """
+    resized = str(meta.get("resized_to") or "")
+    if "x" in resized.lower():
+        try:
+            w_txt, h_txt = resized.lower().split("x", 1)
+            return max(int(float(w_txt)), int(float(h_txt)))
+        except Exception:
+            pass
+    try:
+        return max(int(meta.get("width") or 0), int(meta.get("height") or 0))
+    except Exception:
+        return 0
+
+
+def _frame_quality(meta: Dict[str, Any], quality_steps: List[int]) -> int:
+    """
+    从帧元信息取实际采用的质量档（FIX-VIDEO-DENSITY-010 质量下限校验用）
+
+    media_image_to_base64 未单列质量字段，只能从 degrade_reason 文本解析
+    （形如「体积超限，JPEG 质量降至 60」/「体积超限，已降至最低质量档 45」）；
+    解析不到说明未触发降质，实际用的是首档 quality_steps[0]。
+    :return: 质量档整数
+    """
+    import re as _re
+    reason = str(meta.get("degrade_reason") or "")
+    m = _re.search(r"质量降至\s*(\d+)", reason)
+    if m:
+        return int(m.group(1))
+    m2 = _re.search(r"最低质量档\s*(\d+)", reason)
+    if m2:
+        return int(m2.group(1))
+    return int(quality_steps[0]) if quality_steps else 85
+
+
+def _check_quality_floor(meta: Dict[str, Any], floor_edge: int, floor_quality: int,
+                         quality_steps: Optional[List[int]] = None) -> Tuple[bool, str]:
+    """
+    质量下限校验（FIX-VIDEO-DENSITY-010-F 抽成独立函数，便于单测与复用）
+
+    判定规则（FIX-VIDEO-DENSITY-010-C P0-② 定的口径，此处只做封装，不改口径）:
+      1. 该帧**没有任何降质标记**（无 resized_to / degrade_level<=0 / 无 degrade_reason）
+         → 视为原始帧，**直接放行**，不参与下限比较
+         （320x240 这类原生小视频的原始帧本来就是 320 长边，不是被压糊的，不能当不合格丢掉）;
+      2. 该帧**经过缩放或降质** → 才检查长边 ≥ floor_edge 且质量档 ≥ floor_quality，
+         任一不达标即判为不可用。
+
+    :param meta: 帧元信息（来自 media_image_to_base64）
+    :param floor_edge: 长边下限（配置 video_quality_floor_edge，用户定档 640）
+    :param floor_quality: 质量档下限（配置 video_quality_floor_quality，用户定档 60）
+    :param quality_steps: 质量档阶列表，用于未降质时反推实际用的首档
+    :return: (是否低于下限需拦截, 拦截原因文本; 不拦截时原因为空串)
+    """
+    steps = list(quality_steps or [85, 75, 60, 45])
+    # 降质标记三条件:resized_to 非空 / degrade_level>0 / degrade_reason 非空，任一成立即视为已降质
+    degraded = (
+        bool(meta.get("resized_to"))
+        or int(meta.get("degrade_level") or 0) > 0
+        or bool(str(meta.get("degrade_reason") or "").strip())
+    )
+    if not degraded:
+        return False, ""
+    act_edge = _frame_long_edge(meta)
+    act_quality = _frame_quality(meta, steps)
+    if act_edge < floor_edge or act_quality < floor_quality:
+        return True, (
+            f"降质后低于质量下限:长边 {act_edge}px（下限 {floor_edge}px）、"
+            f"质量档 {act_quality}（下限 {floor_quality}），已不采用该帧"
+        )
+    return False, ""
+
+
+def _is_below_quality_floor(meta: Dict[str, Any], floor_edge: int, floor_quality: int,
+                            quality_steps: Optional[List[int]] = None) -> bool:
+    """
+    质量下限判定的布尔薄封装（FIX-VIDEO-DENSITY-010-F 单测入口）
+
+    :return: True=该帧应被拦截; False=可正常采用
+    """
+    return _check_quality_floor(meta, floor_edge, floor_quality, quality_steps)[0]
+
+
+def _frame_wh(meta: Dict[str, Any]) -> Tuple[int, int]:
+    """
+    从帧元信息取实际宽高（FIX-VIDEO-DENSITY-010-D token 面积估算用）
+
+    优先取 resized_to（形如 "1176x1568"），缺则退回原始 width/height。
+    :return: (宽, 高);取不到返回 (0, 0)
+    """
+    resized = str(meta.get("resized_to") or "")
+    if "x" in resized.lower():
+        try:
+            w_txt, h_txt = resized.lower().split("x", 1)
+            return int(float(w_txt)), int(float(h_txt))
+        except Exception:
+            pass
+    try:
+        return int(meta.get("width") or 0), int(meta.get("height") or 0)
+    except Exception:
+        return 0, 0
+
+
+def _estimate_frame_tokens(meta: Dict[str, Any], b64_len: int,
+                           pixels_per_token: int = 750,
+                           bytes_per_token: int = 200) -> int:
+    """
+    单帧 token 粗估（FIX-VIDEO-DENSITY-010 token 预算削减用;010-D 重写）
+
+    图片 token 按**像素面积**计，与文本按字符计不同:
+    多模态视觉编码把图切成 patch，消耗量近似 (宽 × 高) / pixels_per_token，
+    与 base64 文本长度无线性关系。旧实现 int(b64_len / 4) 套用文本公式，
+    对 1568 长边单帧高估约 60 倍（算约 11.6 万，实际约 1800），导致预算恒被撞线。
+
+    :param meta: 帧元信息（含 resized_to / width / height）
+    :param b64_len: base64 字符数，仅在宽高缺失时参与退化粗估
+    :param pixels_per_token: 像素/token 系数（配置 video_token_pixels_per_token）
+    :param bytes_per_token: 退化时字节/token 系数（配置 video_token_bytes_per_token）
+    :return: 估算 token 数
+    """
+    w, h = _frame_wh(meta)
+    if w > 0 and h > 0 and pixels_per_token > 0:
+        return int(w * h / float(pixels_per_token))
+    # 退化:宽高缺失时按原始字节粗估（base64 → 字节约 ×3/4），绝不回落到文本 b64_len/4 公式
+    raw_bytes = int(b64_len * 3 / 4) if b64_len > 0 else 0
+    if raw_bytes <= 0 or bytes_per_token <= 0:
+        return 0
+    return int(raw_bytes / float(bytes_per_token))
+
+
+def _detect_black_segments(ffmpeg_path: str, video_path: str, start_sec: float,
+                           duration_sec: float, pix_th: float, min_dur: float) -> Dict[str, Any]:
+    """
+    坏帧（黑帧）检测:调用 ffmpeg blackdetect 滤镜，只检测不修复（FIX-VIDEO-DENSITY-010）
+
+    :return: {"ok": bool, "message": str, "segments": [{"start","end"}]}
+             失败只回 ok=False + message，绝不抛异常阻断主流程
+    """
+    import re as _re
+    import subprocess as _sp
+    empty = {"ok": False, "message": "", "segments": []}
+    cmd = [
+        ffmpeg_path, "-v", "info", "-nostdin",
+        "-ss", f"{max(0.0, start_sec):.3f}",
+        "-t", f"{max(0.01, duration_sec):.3f}",
+        "-i", video_path,
+        "-vf", f"blackdetect=d={max(0.01, min_dur):.3f}:pix_th={max(0.0, pix_th):.3f}",
+        "-an", "-f", "null", "-",
+    ]
+    try:
+        proc = _sp.run(cmd, capture_output=True, timeout=_get_cmd_timeout())
+    except _sp.TimeoutExpired:
+        r = dict(empty)
+        r["message"] = "坏帧检测超时"
+        return r
+    except Exception as e:
+        r = dict(empty)
+        r["message"] = f"坏帧检测调用失败:{e}"
+        return r
+
+    text = (proc.stderr or b"").decode("utf-8", "replace")
+    segs: List[Dict[str, Any]] = []
+    for m in _re.finditer(r"black_start:\s*([0-9.]+)\s+black_end:\s*([0-9.]+)", text):
+        try:
+            s = float(m.group(1))
+            e = float(m.group(2))
+        except Exception:
+            continue
+        segs.append({"start": round(start_sec + s, 2), "end": round(start_sec + e, 2)})
+    return {"ok": True, "message": "", "segments": segs}
+
+
 def probe_video(video_path: str) -> Dict[str, Any]:
     """
     视频探测（阶段B 填实;本阶段为占位实现，返回明确文字，不做任何 ffmpeg 调用）
@@ -617,8 +882,9 @@ def probe_video(video_path: str) -> Dict[str, Any]:
         return {
             "ok": False,
             "message": (
-                "未检测到 ffprobe，视频信息读取不可用。"
-                "请将 ffprobe 放入项目 bin 目录或加入系统 PATH 后重试"
+                "未检测到 ffprobe，视频信息读取不可用。已查找位置:\n"
+                f"{_format_searched_paths()}\n"
+                "请将 ffmpeg.exe / ffprobe.exe 放入上述任一目录后重启程序重试"
             ),
             "meta": {},
         }
@@ -656,8 +922,9 @@ def extract_video_frames(
         return {
             "ok": False,
             "message": (
-                "未检测到 ffmpeg，视频帧读取不可用。"
-                "请将 ffmpeg 放入项目 bin 目录或加入系统 PATH 后重试"
+                "未检测到 ffmpeg，视频帧读取不可用。已查找位置:\n"
+                f"{_format_searched_paths()}\n"
+                "请将 ffmpeg.exe / ffprobe.exe 放入上述任一目录后重启程序重试"
             ),
             "frames": [],
             "report": "",
@@ -667,8 +934,9 @@ def extract_video_frames(
         return {
             "ok": False,
             "message": (
-                "未检测到 ffprobe，视频信息读取不可用。"
-                "请将 ffprobe 放入项目 bin 目录或加入系统 PATH 后重试"
+                "未检测到 ffprobe，视频信息读取不可用。已查找位置:\n"
+                f"{_format_searched_paths()}\n"
+                "请将 ffmpeg.exe / ffprobe.exe 放入上述任一目录后重启程序重试"
             ),
             "frames": [],
             "report": "",
@@ -690,11 +958,17 @@ def extract_video_frames(
     dur_val, e2 = _parse_time_spec(duration)
     if e2:
         return {"ok": False, "message": e2, "frames": [], "report": ""}
-    default_window = float(cfg.get("video_window_seconds", 60))
+    default_window = float(cfg.get("video_window_seconds", 30))
     window_sec = dur_val if (duration not in (None, "") and dur_val > 0) else default_window
-    if video_dur > 0 and start_sec >= video_dur:
+    requested_window_sec = window_sec   # 用户请求的窗口时长，跳帧失败回显用（FIX-VIDEO-DENSITY-009）
+    # 起点超限判断:加容差，避免 start 与片尾只差零点几秒时未命中判断、却被裁成极小窗口后抽帧失败
+    tolerance = float(cfg.get("video_start_tolerance", 0.5))
+    if video_dur > 0 and start_sec > 0 and start_sec >= video_dur - tolerance:
         return {"ok": False,
-                "message": f"起始时间 {start_sec:.1f}s 超出视频总时长 {video_dur:.1f}s",
+                "message": (
+                    f"起始时间 {start_sec:.2f}s 超出或接近视频总时长 {video_dur:.2f}s"
+                    f"（容差 {tolerance:.2f}s），无法抽帧"
+                ),
                 "frames": [], "report": ""}
     if video_dur > 0:
         window_sec = min(window_sec, max(0.0, video_dur - start_sec))
@@ -716,39 +990,58 @@ def extract_video_frames(
 
     # 4. 五道闸门 + 抽帧落点选择
     smart = bool(cfg.get("smart_sampling", True))
-    max_frames = int(cfg.get("video_max_frames", 8)) or 8
+    max_frames = int(cfg.get("video_max_frames", 30)) or 30
     interval = float(cfg.get("video_frame_interval", 10)) or 10.0
     dominant = float(cfg.get("static_dominant_ratio", 0.95))
 
+    # FIX-VIDEO-DENSITY-010:抽帧密度改为「每秒 fps 帧」，并用 max(min_frames, 计算值) 统一保底
+    # （原式 int(window_sec/interval) or 1 在 window_sec < interval 时恒得 1，造成 9.9s 得 3 帧、10.0s 得 1 帧的断崖）
+    fps = float(cfg.get("video_frames_per_second", 1.0)) or 1.0
+    min_frames = int(cfg.get("video_min_frames", 3)) or 3
+    target_n = max(1, int(round(window_sec * fps)))
+    n = max(1, min(max_frames, max(min_frames, target_n)))
+
     is_static_content = smart and static_ratio >= dominant
     if is_static_content:
-        # 静态内容:降级为文字报告 + 单帧代表帧（取窗口中点）
-        timestamps = [start_sec + window_sec / 2.0]
+        # 静态内容:降级为文字报告，但仍抽 min_frames 帧（FIX-VIDEO-DENSITY-010:1 帧 → 3 帧，避免"只看一帧"）
+        n = max(1, min(max_frames, min_frames))
+        step = window_sec / n
+        timestamps = [start_sec + step * (i + 0.5) for i in range(n)]
     elif smart and static_segments:
-        # 智能抽帧:帧落点只取活动段，每段至少 1 帧
-        timestamps = _sample_from_active(active_segments, start_sec, window_sec, interval, max_frames)
+        # 智能抽帧:活动段按每秒 fps 帧取（FIX-VIDEO-DENSITY-010:不再按 10 秒间隔）
+        inner_interval = (1.0 / fps) if fps > 0 else interval
+        timestamps = _sample_from_active(active_segments, start_sec, window_sec, inner_interval, max_frames)
     else:
-        # 全窗口等距抽样
-        n = max(1, min(max_frames, int(window_sec / interval) or 1))
+        # 全窗口等距:step 等距结构不变，timestamps 仍是 float 列表
         step = window_sec / n
         timestamps = [start_sec + step * (i + 0.5) for i in range(n)]
     if not timestamps:
         timestamps = [start_sec + min(window_sec / 2.0, 1.0)]
 
     # 5. 逐帧抽取 + 三级降级 + 总量红线
-    frame_max_edge = int(cfg.get("video_frame_max_edge", 1024))
-    frame_max_kb = int(cfg.get("video_frame_max_kb", 200))
+    frame_max_edge = int(cfg.get("video_frame_max_edge", 1568))
+    frame_max_kb = int(cfg.get("video_frame_max_kb", 350))
     quality_steps = list(cfg.get("media_image_quality_steps") or [85, 75, 60, 45])
-    total_max_mb = float(cfg.get("video_total_max_mb", 2.0))
+    total_max_mb = float(cfg.get("video_total_max_mb", 12.0))
     total_limit = int(total_max_mb * 1024 * 1024)
 
     frames: List[Dict[str, Any]] = []
     skipped: List[Dict[str, Any]] = []
     total_bytes = 0
+    # 质量下限（FIX-VIDEO-DENSITY-010，用户定档 640/60）:仅拦"被缩放/降质过的帧"，原始帧直接放行
+    # FIX-VIDEO-DENSITY-010-C（P0-②）:原先对所有帧无条件校验，导致 320x240 等原始小帧被整体判死（一帧都读不出）
+    floor_edge = int(cfg.get("video_quality_floor_edge", 640))
+    floor_quality = int(cfg.get("video_quality_floor_quality", 60))
     for ts in timestamps:
         b64, fmeta = _extract_frame_b64(ffmpeg, video_path, ts, frame_max_edge, frame_max_kb, quality_steps)
         if not b64:
             skipped.append({"timestamp": round(ts, 2), "reason": fmeta.get("reason", "抽帧失败")})
+            continue
+        # 质量下限校验（FIX-VIDEO-DENSITY-010-F:判定逻辑抽到 _check_quality_floor，便于单测）
+        # 仅拦"被缩放/降质过的帧"，原始帧直接放行（320x240 原始小视频不再被整体判死）
+        below_floor, floor_reason = _check_quality_floor(fmeta, floor_edge, floor_quality, quality_steps)
+        if below_floor:
+            skipped.append({"timestamp": round(ts, 2), "reason": floor_reason})
             continue
         est = len(b64) * 3 // 4  # base64 → 原始字节估算
         if frames and total_bytes + est > total_limit:
@@ -757,10 +1050,48 @@ def extract_video_frames(
         total_bytes += est
         frames.append({"b64": b64, "meta": fmeta, "timestamp": round(ts, 2)})
 
+    # token 预算削减（FIX-VIDEO-DENSITY-010）:超预算时保留首尾帧 + 均匀削减中间帧
+    token_budget = int(cfg.get("video_token_budget", 100000)) or 100000
+    tokens_pixels = int(cfg.get("video_token_pixels_per_token", 750)) or 750
+    tokens_bytes = int(cfg.get("video_token_bytes_per_token", 200)) or 200
+    budget_cut = 0
+    if frames:
+        est_tokens = sum(
+            _estimate_frame_tokens(f.get("meta") or {}, len(f["b64"]), tokens_pixels, tokens_bytes)
+            for f in frames
+        )
+        if est_tokens > token_budget and len(frames) > 2:
+            keep = int(len(frames) * token_budget / float(est_tokens))
+            keep = max(2, min(keep, len(frames)))
+            if keep < len(frames):
+                budget_cut = len(frames) - keep
+                step_i = (len(frames) - 1) / float(keep - 1)
+                idxs = sorted({int(round(i * step_i)) for i in range(keep)})
+                frames = [frames[k] for k in idxs if 0 <= k < len(frames)]
+                total_bytes = sum(len(f["b64"]) * 3 // 4 for f in frames)
+
     if not frames:
-        msg = "抽帧全部失败或超限，未获得可用帧"
+        # 回显请求窗口（FIX-VIDEO-DENSITY-009）:便于判断是窗口过短、起点接近片尾还是抽帧本身失败
+        _dur_txt = f"{video_dur:.2f}s" if video_dur > 0 else "未知"
+        msg = (
+            f"抽帧全部失败或超限，未获得可用帧"
+            f"（请求起点 {start_sec:.2f}s，请求时长 {requested_window_sec:.2f}s，"
+            f"实际窗口 {window_sec:.2f}s，视频总时长 {_dur_txt}）"
+        )
         if scan_message:
             msg += f"；{scan_message}"
+        # 跳过原因透出（FIX-VIDEO-DENSITY-010-F）
+        # 原实现此处直接 return，"跳过帧: {skipped}" 明细写在正常返回路径（if skipped 之后），
+        # 导致全帧被拦时用户只看到"抽帧全部失败"，看不到任何一条原因。
+        # 现把明细拼进失败 message:最多列前 5 条，超出写「…等共 N 条」，避免长视频刷屏。
+        if skipped:
+            _shown = skipped[:5]
+            _detail = "；".join(
+                f"{s.get('timestamp')}s（{s.get('reason')}）" for s in _shown
+            )
+            msg += f"；跳过帧共 {len(skipped)} 帧: {_detail}"
+            if len(skipped) > 5:
+                msg += f"…等共 {len(skipped)} 条"
         return {"ok": False, "message": msg, "frames": [], "report": ""}
 
     # 6. 登记为「视频帧」类型（供消息构造层补插 user 多模态消息）
@@ -768,26 +1099,56 @@ def extract_video_frames(
         register_media("video_frame", video_path, fr["b64"],
                        {**fr["meta"], "timestamp": fr["timestamp"]})
 
-    # 7. 生成文字报告（含静止段与帧时间戳）
+    # 7. 生成文字报告（含静止段、停顿段、坏帧检测、总时长与占比）
+    # 坏帧检测（FIX-VIDEO-DENSITY-010）:只检测不修复，失败不阻断主流程
+    black_pix_th = float(cfg.get("video_black_frame_pix_th", 0.10))
+    black_min_dur = float(cfg.get("video_black_frame_min_dur", 0.1))
+    black_res = _detect_black_segments(ffmpeg, video_path, start_sec, window_sec, black_pix_th, black_min_dur)
+    black_segs = black_res.get("segments", []) if black_res.get("ok") else []
+
+    cover_pct = (window_sec / video_dur * 100.0) if video_dur > 0 else 0.0
     lines = [
         f"视频: {os.path.basename(video_path)}",
         f"分辨率: {meta.get('width')}x{meta.get('height')}｜帧率: {meta.get('fps')}｜时长: {meta.get('duration')}s",
-        f"读取窗口: 起点 {start_sec:.2f}s，时长 {window_sec:.2f}s",
+        f"视频总时长: {video_dur:.2f}s" if video_dur > 0 else "视频总时长: 未知",
+        f"读取窗口: 起点 {start_sec:.2f}s，时长 {window_sec:.2f}s（占全片 {cover_pct:.1f}%）",
+        ("坏帧检测: " + ("发现 %d 处黑帧（时间点: %s）" % (
+            len(black_segs), "；".join([f"{b['start']}-{b['end']}s" for b in black_segs]))
+        ) if black_segs else ("坏帧检测: 无" if black_res.get("ok") else
+                              f"坏帧检测: 未完成（{black_res.get('message') or '未知原因'}）")),
     ]
     if scan.get("ok"):
         if static_segments:
             segs_txt = "；".join([f"{s['start']}-{s['end']}s({s['duration']}s)" for s in static_segments])
             lines.append(f"静止段: {segs_txt}")
+            # 停顿段（FIX-VIDEO-DENSITY-010 方案 3.4 要求:用户要"有没有停顿帧"）
+            lines.append(f"停顿段: 发现 {len(static_segments)} 处（时间段: {segs_txt}）")
         else:
             lines.append("静止段: 无")
+            lines.append("停顿段: 无")
         lines.append(f"静止占比: {static_ratio * 100:.1f}%")
     elif scan_message:
         lines.append(f"停滞扫描未完成: {scan_message}")
+        lines.append("停顿段: 未完成")
     if is_static_content:
-        lines.append("判定: 静态内容（静止占比超阈值），已降级为单帧代表帧")
+        lines.append(f"判定: 静态内容（静止占比超阈值），已降级为 {len(frames)} 帧代表帧")
     lines.append(f"实抽帧数: {len(frames)}，时间戳(s): {[f['timestamp'] for f in frames]}")
+    # token 预算削减说明（FIX-VIDEO-DENSITY-010 方案六风险项）
+    if budget_cut > 0:
+        lines.append(f"因 token 预算削减 {budget_cut} 帧（预算 {token_budget}，保留首尾与均匀中间帧）")
     if skipped:
         lines.append(f"跳过帧: {skipped}")
+    # 超窗分段提示（FIX-VIDEO-DENSITY-010-B）:仅当用户未传 start 且视频长于本次读取窗口时才提示
+    if start_sec <= 0 and video_dur > window_sec + 0.01:
+        # 时长单位自适应（FIX-VIDEO-DENSITY-010-B）:不足 60 秒直接显示秒，超过 60 秒才显示分钟，避免出现"0.08 分钟"
+        if video_dur < 60:
+            _dur_disp = f"{video_dur:.2f}s"
+        else:
+            _dur_disp = f"{video_dur / 60.0:.1f} 分钟（{video_dur:.0f}s）"
+        lines.append(
+            f"⚠️ 本视频共 {_dur_disp}，本次仅读取前 {window_sec:.2f}s；"
+            f"如需其它片段请传 start 参数分段读取"
+        )
     report = "\n".join(lines)
 
     return {"ok": True, "message": report, "frames": frames, "report": report}
