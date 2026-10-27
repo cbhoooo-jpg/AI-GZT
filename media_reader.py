@@ -65,6 +65,20 @@ MEDIA_DEFAULTS: Dict[str, Any] = {
     "static_min_duration": 3.0,                     # 最短静止时长（秒）
     "smart_sampling": True,                         # 抽帧是否跳过静止段
     "static_dominant_ratio": 0.95,                  # 静止占比超此值→降级文字+1帧代表帧
+    # 音轨读取参数（AUDIO-READ-001 阶段 1 新增·零新增依赖，全部走统一配置中心）
+    # 说明:这 6 项是全新键，用户 config.json 里不存在旧值，故不纳入 _LEGACY_MEDIA_MIGRATION
+    "audio_enabled": True,                          # 音轨读取总开关（false → 退化为只按画面判断）
+    "audio_sample_rate": 16000,                     # 采样率（ASR 硬要求 16kHz，现在就定好）
+    "audio_channels": 1,                            # 声道（单声道足够语音识别，体积最小）
+    "audio_silence_threshold": -30,                 # 静音判定阈值（dB，越接近 0 越严格）
+    "audio_silence_min_duration": 0.5,              # 最短静音时长（秒，短于此不算静音段）
+    "audio_keep_temp": False,                       # 是否保留临时音频（默认删，避免占盘）
+    # 静止+有声段抽帧间隔（AUDIO-READ-001 阶段1 补充，用户定档 2 秒 1 帧）
+    # 说明:静止画面本身无变化，1 秒 1 帧过密（50 秒视频 26 帧里 15 帧在静止区，token 约 5 万）；
+    #      放宽到 2 秒 1 帧可降到 18 帧左右、token 约 3.5 万，信息不丢。
+    #      设为 1.0 退化为旧行为；设为 <=0 表示不特殊处理，跟随 video_frames_per_second。
+    #      全新键，用户 config.json 无旧值，故**不纳入 _LEGACY_MEDIA_MIGRATION**（加了会误迁移自定义值）。
+    "audio_static_frame_interval": 2.0,             # 静止+有声段抽帧间隔（秒）
 }
 
 
@@ -867,6 +881,487 @@ def _detect_black_segments(ffmpeg_path: str, video_path: str, start_sec: float,
     return {"ok": True, "message": "", "segments": segs}
 
 
+# ==================== 音轨路（AUDIO-READ-001 阶段 1:L1 提取 + L2 静音检测） ====================
+# 设计铁律:
+#   1. 零新增依赖——只用已打包的 ffmpeg/ffprobe，不 import 任何第三方音频库；
+#   2. 失败绝不外溢——任何异常都在本函数组内吞掉并降级，画面抽帧链路完全不受影响；
+#   3. 坐标口径统一——静音段/有声段一律用「窗口内相对秒」（0 ~ window_sec），
+#      与 static_segments / active_segments 完全同口径，交叉判断无需再做换算；
+#   4. 临时文件必删——mkstemp 生成，_analyze_audio_route 的 finally 兜底清理。
+
+def _audio_timeout() -> int:
+    """
+    音轨路专用超时（秒）
+
+    音轨提取与静音检测都要完整解一遍音频，比单帧抽取慢得多，
+    固定给 120 秒（不占用 tool_output.exec_cmd_timeout，避免用户把命令超时调小后音轨路天天超时）。
+    """
+    return 120
+
+
+def _probe_audio_stream(ffprobe_path: str, video_path: str) -> Dict[str, Any]:
+    """
+    L1 前置探测:用 ffprobe 判断视频是否含音频流（codec_type=audio）
+
+    :return: {"has_audio": bool, "codec": str, "channels": int, "sample_rate": int,
+              "duration": float, "message": str}
+             无音轨时 has_audio=False 且 message 为空串（「无音轨」是正常情况，不是错误）
+    """
+    import subprocess as _sp
+    empty = {"has_audio": False, "codec": "", "channels": 0,
+             "sample_rate": 0, "duration": 0.0, "message": ""}
+    cmd = [
+        ffprobe_path, "-v", "error",
+        "-select_streams", "a:0",
+        "-show_entries", "stream=codec_name,channels,sample_rate,duration",
+        "-show_entries", "format=duration",
+        "-of", "json",
+        video_path,
+    ]
+    try:
+        proc = _sp.run(cmd, capture_output=True, timeout=_get_cmd_timeout())
+    except _sp.TimeoutExpired:
+        r = dict(empty)
+        r["message"] = "音轨探测超时"
+        return r
+    except Exception as e:
+        r = dict(empty)
+        r["message"] = f"音轨探测调用失败:{e}"
+        return r
+    if proc.returncode != 0:
+        err = (proc.stderr or b"").decode("utf-8", "replace").strip()[:200]
+        r = dict(empty)
+        r["message"] = f"音轨探测失败:{err or '未知原因'}"
+        return r
+    try:
+        data = json.loads((proc.stdout or b"").decode("utf-8", "replace") or "{}")
+    except Exception as e:
+        r = dict(empty)
+        r["message"] = f"音轨探测输出解析失败:{e}"
+        return r
+
+    streams = data.get("streams") or []
+    if not streams:
+        # 无音频流:正常情况，直接返回 has_audio=False，不视为错误
+        return empty
+    st = streams[0] or {}
+    fmt = data.get("format") or {}
+
+    def _f(v: Any) -> float:
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return 0.0
+
+    return {
+        "has_audio": True,
+        "codec": str(st.get("codec_name") or ""),
+        "channels": int(_f(st.get("channels"))),
+        "sample_rate": int(_f(st.get("sample_rate"))),
+        "duration": round(_f(st.get("duration")) or _f(fmt.get("duration")), 3),
+        "message": "",
+    }
+
+
+def _extract_audio_wav(ffmpeg_path: str, video_path: str, start_sec: float, duration_sec: float,
+                       sample_rate: int, channels: int) -> Tuple[str, str]:
+    """
+    L1 音轨提取:把窗口内音轨转成 16kHz 单声道 wav（ASR 硬要求，现在就定好）
+
+    -ss / -t 前置到 -i 之前:只解目标窗口，绝不全片解码（与抽帧/停滞扫描同一优化手法）
+    临时文件用 mkstemp 生成，由调用方 finally 清理（本函数不删除，失败时返回空串前先删）
+
+    :return: (临时 wav 绝对路径 或 空串, 错误文字;成功时错误文字为空串)
+    """
+    import subprocess as _sp
+    import tempfile as _tf
+    try:
+        tmp_fd, tmp_path = _tf.mkstemp(suffix=".wav", prefix="vaudio_")
+        os.close(tmp_fd)
+    except Exception as e:
+        return "", f"临时文件创建失败:{e}"
+
+    cmd = [
+        ffmpeg_path, "-v", "error", "-nostdin", "-y",
+        "-ss", f"{max(0.0, start_sec):.3f}",
+        "-t", f"{max(0.01, duration_sec):.3f}",
+        "-i", video_path,
+        "-vn",
+        "-ar", str(max(8000, int(sample_rate))),
+        "-ac", str(max(1, int(channels))),
+        "-f", "wav",
+        tmp_path,
+    ]
+    try:
+        proc = _sp.run(cmd, capture_output=True, timeout=_audio_timeout())
+    except _sp.TimeoutExpired:
+        _safe_remove(tmp_path)
+        return "", "音轨提取超时"
+    except Exception as e:
+        _safe_remove(tmp_path)
+        return "", f"音轨提取调用失败:{e}"
+
+    # wav 头固定 44 字节，小于等于 44 说明没有任何采样数据
+    if proc.returncode != 0 or not os.path.exists(tmp_path) or os.path.getsize(tmp_path) <= 44:
+        err = (proc.stderr or b"").decode("utf-8", "replace").strip()[:200]
+        _safe_remove(tmp_path)
+        return "", f"音轨提取失败:{err or '音频为空'}"
+    return tmp_path, ""
+
+
+def _detect_silence(ffmpeg_path: str, wav_path: str, window_sec: float,
+                    threshold_db: float, min_duration: float) -> Dict[str, Any]:
+    """
+    L2 静音检测:ffmpeg silencedetect 滤镜，从 stderr 解析静音段
+
+    输入 wav 已经是「窗口内」音频，因此 silencedetect 输出的时间天然就是窗口内相对秒，
+    无需再加 start_sec 折算（与 static_segments / active_segments 同口径）。
+
+    :return: {"ok": bool, "message": str, "segments": [{"start","end","duration"}]}
+             坐标为窗口内相对秒;失败只回 ok=False + message，绝不抛异常
+    """
+    import re as _re
+    import subprocess as _sp
+    empty = {"ok": False, "message": "", "segments": []}
+    cmd = [
+        ffmpeg_path, "-v", "info", "-nostdin",
+        "-i", wav_path,
+        "-af", f"silencedetect=noise={threshold_db}dB:d={min_duration}",
+        "-f", "null", "-",
+    ]
+    try:
+        proc = _sp.run(cmd, capture_output=True, timeout=_audio_timeout())
+    except _sp.TimeoutExpired:
+        r = dict(empty)
+        r["message"] = "静音检测超时"
+        return r
+    except Exception as e:
+        r = dict(empty)
+        r["message"] = f"静音检测调用失败:{e}"
+        return r
+
+    text = (proc.stderr or b"").decode("utf-8", "replace")
+    # 按出现顺序配对 silence_start / silence_end（末条只有 start 时用窗口长度补齐）
+    pairs: List[Tuple[float, float]] = []
+    cur_start: Optional[float] = None
+    for m in _re.finditer(r"silence_(start|end):\s*(-?[0-9.]+)", text):
+        kind = m.group(1)
+        try:
+            val = float(m.group(2))
+        except (TypeError, ValueError):
+            continue
+        if kind == "start":
+            cur_start = max(0.0, val)
+        else:
+            if cur_start is not None:
+                pairs.append((cur_start, max(cur_start, val)))
+                cur_start = None
+    if cur_start is not None:
+        pairs.append((cur_start, max(0.0, window_sec)))
+
+    segs: List[Dict[str, Any]] = []
+    win_end = max(0.0, window_sec)
+    for s, e in pairs:
+        gs = max(0.0, s)
+        ge = min(win_end, e)
+        if ge - gs <= 0.01:
+            continue
+        segs.append({"start": round(gs, 2), "end": round(ge, 2), "duration": round(ge - gs, 2)})
+    return {"ok": True, "message": "", "segments": segs}
+
+
+def _speech_from_silence(silence_segments: List[Dict[str, Any]], window_sec: float) -> List[Dict[str, Any]]:
+    """
+    由静音段反推有声段（全窗口减去静音段）
+
+    :param silence_segments: 窗口内静音段（相对秒，需按 start 升序语义处理）
+    :param window_sec: 窗口时长
+    :return: [{"start","end","duration"}] 窗口内有声段（相对秒）
+    """
+    win_end = max(0.0, float(window_sec))
+    if win_end <= 0:
+        return []
+    if not silence_segments:
+        # 整段没有静音 → 全窗口都是有声
+        return [{"start": 0.0, "end": round(win_end, 2), "duration": round(win_end, 2)}]
+
+    speech: List[Dict[str, Any]] = []
+    cursor = 0.0
+    for seg in sorted(silence_segments, key=lambda x: float(x.get("start", 0.0))):
+        s = max(0.0, float(seg.get("start", 0.0)))
+        e = min(win_end, float(seg.get("end", 0.0)))
+        if e <= s:
+            continue
+        if s - cursor > 0.02:
+            speech.append({"start": round(cursor, 2), "end": round(s, 2),
+                           "duration": round(s - cursor, 2)})
+        cursor = max(cursor, e)
+    if win_end - cursor > 0.02:
+        speech.append({"start": round(cursor, 2), "end": round(win_end, 2),
+                       "duration": round(win_end - cursor, 2)})
+    return speech
+
+
+def _is_segment_audible(seg_start: float, seg_end: float,
+                        speech_segments: List[Dict[str, Any]],
+                        min_overlap: float = 0.5) -> bool:
+    """
+    判断某段时间内「是否有人在讲」:与有声段的重叠累计 > min_overlap 秒即算有声
+
+    :param seg_start: 待判段时间起点（窗口内相对秒）
+    :param seg_end: 待判段时间终点（窗口内相对秒）
+    :param speech_segments: 有声段列表（窗口内相对秒）
+    :param min_overlap: 重叠阈值（秒，默认 0.5，方案定的口径）
+    :return: True=该段有声; False=该段无声
+    """
+    if seg_end <= seg_start or not speech_segments:
+        return False
+    total = 0.0
+    for sp in speech_segments:
+        try:
+            s = float(sp.get("start", 0.0))
+            e = float(sp.get("end", 0.0))
+        except (TypeError, ValueError):
+            continue
+        overlap = min(seg_end, e) - max(seg_start, s)
+        if overlap > 0:
+            total += overlap
+    return total > float(min_overlap)
+
+
+def _merge_segments(segments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    合并重叠/相邻段（容差 0.05 秒）
+
+    用途:活动段 + 有声静止段可能需要合并成干净采样池，避免同一时刻被重复取样。
+    :return: [{"start","end","duration"}]
+    """
+    if not segments:
+        return []
+    ordered: List[Tuple[float, float]] = []
+    for seg in segments:
+        try:
+            s = float(seg.get("start", 0.0))
+            e = float(seg.get("end", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if e > s:
+            ordered.append((s, e))
+    if not ordered:
+        return []
+    ordered.sort(key=lambda x: x[0])
+    merged: List[List[float]] = []
+    for s, e in ordered:
+        if merged and s - merged[-1][1] <= 0.05:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    return [{"start": round(x[0], 2), "end": round(x[1], 2), "duration": round(x[1] - x[0], 2)}
+            for x in merged]
+
+
+def _format_audio_line(audio_info: Dict[str, Any]) -> str:
+    """
+    报告用「音轨」行（严格对齐现有报告风格:视频总时长 / 读取窗口 / 坏帧检测 …）
+
+    三态（AUDIO-READ-001 阶段1 补充，避免"关掉开关就说没音轨"误导用户）:
+      1) 有音轨且已读取        → 音轨: 有（aac，50.10s，单声道 16000Hz）
+      2) 有音轨但开关关闭      → 音轨: 未读取（已关闭 audio_enabled，未探测）
+      3) 视频确实没有音轨      → 音轨: 无
+
+    注意:声道与采样率显示的是**提取后**的目标规格（配置值），不是原始流规格；
+         因为下游 ASR 拿到的就是这份 16k 单声道音频。
+    """
+    # 开关关闭:视频可能有音轨，只是我们没读、也没探测 —— 必须如实说明，不许写「无」
+    if audio_info.get("disabled"):
+        return "音轨: 未读取（已关闭 audio_enabled，未探测）"
+    if not audio_info.get("has_audio"):
+        return "音轨: 无"
+    codec = str(audio_info.get("codec") or "未知")
+    dur = float(audio_info.get("duration") or 0.0)
+    ch = int(audio_info.get("channels") or 0)
+    sr = int(audio_info.get("sample_rate") or 0)
+    if ch == 1:
+        ch_txt = "单声道"
+    elif ch > 1:
+        ch_txt = f"{ch}声道"
+    else:
+        ch_txt = "声道未知"
+    return f"音轨: 有（{codec}，{dur:.2f}s，{ch_txt} {sr}Hz）"
+
+
+def _format_silence_line(silence_segments: List[Dict[str, Any]], window_sec: float,
+                         detected: bool = True) -> str:
+    """
+    报告用「静音段」行（口径与「停顿段」一致:只统计本次读取窗口内）
+
+    三态（AUDIO-READ-001 阶段1 补充，避免"未检测"被误读成"整段都有人讲"）:
+      1) 检测了且有静音        → 静音段: 12.0-20.0s、…（合计 12.0s，占 23.9%）
+      2) 检测了且无静音        → 静音段: 无
+      3) 未检测（开关关闭/无音轨/检测失败）→ 静音段: 未检测
+
+    :param silence_segments: 静音段列表（窗口内相对秒）
+    :param window_sec: 本次读取窗口长度（秒，用于算占比）
+    :param detected: 是否真的做过静音检测（False=未检测，绝不输出「无」）
+    """
+    if not detected:
+        return "静音段: 未检测"
+    if not silence_segments:
+        return "静音段: 无"
+    total = sum(float(x.get("duration") or 0.0) for x in silence_segments)
+    pct = (total / float(window_sec) * 100.0) if float(window_sec) > 0 else 0.0
+    segs_txt = "、".join([f"{x.get('start')}-{x.get('end')}s" for x in silence_segments])
+    return f"静音段: {segs_txt}（合计 {total:.1f}s，占 {pct:.1f}%）"
+
+
+def _resolve_static_interval(cfg: Dict[str, Any], active_interval: float) -> float:
+    """
+    解析「静止+有声段」抽帧间隔（AUDIO-READ-001 阶段1 补充）
+
+    - audio_static_frame_interval > 0  → 用它（默认 2.0 = 2 秒 1 帧）
+    - <= 0 / 非数值 / 缺失             → 跟随活动段间隔（1/fps），退化为改造前行为
+
+    :param cfg: 媒体配置
+    :param active_interval: 活动段间隔（秒）
+    :return: 静止段应使用的间隔（秒）
+    """
+    try:
+        v = float(cfg.get("audio_static_frame_interval", 2.0))
+    except (TypeError, ValueError):
+        return active_interval
+    return v if v > 0 else active_interval
+
+
+def _cap_timestamps(picks: List[float], max_frames: int) -> List[float]:
+    """
+    把候选帧时间点截断到 max_frames（保留首尾 + 均匀中间帧）
+
+    与 `_sample_from_active` 尾部的截断口径完全一致（同一算法），
+    单独抽出来是因为「活动段 + 有声静止段」两路分别采样后需要合并再统一截断，
+    避免两路各自截断导致总数翻倍超限。
+
+    :param picks: 候选时间点（秒）
+    :param max_frames: 最大帧数
+    :return: 去重排序后的时间点列表
+    """
+    picks = sorted({round(p, 3) for p in picks})
+    if len(picks) <= max_frames:
+        return picks
+    if max_frames <= 1:
+        return [picks[len(picks) // 2]]
+    step = (len(picks) - 1) / float(max_frames - 1)
+    idxs = sorted({int(round(i * step)) for i in range(max_frames)})
+    return [picks[k] for k in idxs if 0 <= k < len(picks)]
+
+
+def _safe_remove(path: str) -> None:
+    """静默删除文件（临时音频兜底清理;任何失败都不抛）"""
+    try:
+        if path and os.path.exists(path):
+            os.remove(path)
+    except Exception:
+        pass
+
+
+def _analyze_audio_route(ffmpeg_path: str, ffprobe_path: str, video_path: str,
+                         start_sec: float, window_sec: float,
+                         cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    音轨路统一调度（L1 提取 + L2 静音检测 + 反推有声段）
+
+    铁律:任何失败都只回标记位，绝不抛异常、绝不影响画面抽帧。
+
+    :return: {
+        "has_audio": bool,          # 是否有音轨
+        "audio_line": str,          # 报告用「音轨」行
+        "silence_segments": list,   # 静音段（窗口内相对秒）
+        "speech_segments": list,    # 有声段（窗口内相对秒，供静止降级交叉判断）
+        "silence_ok": bool,         # 静音检测是否成功
+        "extract_ok": bool,         # 音轨提取是否成功
+        "error": str,               # 失败原因（成功时为空串）
+        "kept_temp": str,           # audio_keep_temp=true 时保留的临时 wav 路径
+        "codec": str, "channels": int, "sample_rate": int, "duration": float
+    }
+    """
+    result: Dict[str, Any] = {
+        "has_audio": False,
+        "audio_line": "音轨: 无",
+        "silence_segments": [],
+        "speech_segments": [],
+        "silence_ok": False,
+        "extract_ok": False,
+        "error": "",
+        "kept_temp": "",
+        "codec": "",
+        "channels": 0,
+        "sample_rate": 0,
+        "duration": 0.0,
+    }
+
+    # 总开关关闭 → 直接返回（不探测、不提取、不检测），画面抽帧行为与改造前完全一致
+    # AUDIO-READ-001 阶段1 补充:文案必须写「未读取」而不是「无」——视频其实有音轨，只是没读，
+    # 写成「无」会让用户误判视频没有声音。此处如实标注"未探测"。
+    if not bool(cfg.get("audio_enabled", True)):
+        result["disabled"] = True
+        result["audio_line"] = _format_audio_line(result)
+        return result
+
+    # ---- 步骤 1:探测有无音轨 ----
+    try:
+        info = _probe_audio_stream(ffprobe_path, video_path)
+    except Exception as e:
+        info = {"has_audio": False, "message": f"音轨探测异常:{e}"}
+    if not info.get("has_audio"):
+        # 无音轨是正常情况:不报错、不留 error（除非探测本身失败）
+        result["error"] = str(info.get("message") or "")
+        result["audio_line"] = "音轨: 无"
+        return result
+
+    # ---- 步骤 2:填充音轨基础信息（声道/采样率用「提取后」的配置值） ----
+    result["has_audio"] = True
+    result["codec"] = str(info.get("codec") or "")
+    result["duration"] = float(info.get("duration") or 0.0)
+    result["channels"] = max(1, int(cfg.get("audio_channels", 1)) or 1)
+    result["sample_rate"] = max(8000, int(cfg.get("audio_sample_rate", 16000)) or 16000)
+    result["audio_line"] = _format_audio_line(result)
+
+    # ---- 步骤 3:提取窗口内音轨 ----
+    keep_temp = bool(cfg.get("audio_keep_temp", False))
+    tmp_wav = ""
+    try:
+        tmp_wav, err = _extract_audio_wav(
+            ffmpeg_path, video_path, start_sec, window_sec,
+            result["sample_rate"], result["channels"],
+        )
+        if not tmp_wav:
+            result["error"] = err or "音轨提取失败"
+            return result
+        result["extract_ok"] = True
+
+        # ---- 步骤 4:静音检测（失败只标 silence_ok=False，不影响其它字段） ----
+        threshold = float(cfg.get("audio_silence_threshold", -30))
+        min_dur = float(cfg.get("audio_silence_min_duration", 0.5))
+        try:
+            sil = _detect_silence(ffmpeg_path, tmp_wav, window_sec, threshold, min_dur)
+        except Exception as e:
+            sil = {"ok": False, "message": f"静音检测异常:{e}", "segments": []}
+
+        result["silence_ok"] = bool(sil.get("ok"))
+        if sil.get("ok"):
+            result["silence_segments"] = list(sil.get("segments") or [])
+            result["speech_segments"] = _speech_from_silence(result["silence_segments"], window_sec)
+        else:
+            result["error"] = str(sil.get("message") or "静音检测失败")
+    finally:
+        # 临时音频兜底清理:默认删除；audio_keep_temp=true 时保留并回传路径（便于用户排查）
+        if tmp_wav and os.path.exists(tmp_wav):
+            if keep_temp:
+                result["kept_temp"] = tmp_wav
+            else:
+                _safe_remove(tmp_wav)
+    return result
+
+
 def probe_video(video_path: str) -> Dict[str, Any]:
     """
     视频探测（阶段B 填实;本阶段为占位实现，返回明确文字，不做任何 ffmpeg 调用）
@@ -975,6 +1470,29 @@ def extract_video_frames(
     if window_sec <= 0:
         window_sec = default_window
 
+    # 2.5 音轨路（AUDIO-READ-001 阶段 1）:L1 音轨提取 + L2 静音检测，零新增依赖
+    # 铁律:音轨路任何失败都不得影响画面抽帧；临时音频在 _analyze_audio_route 的 finally 内清理
+    # 退化路径:audio_enabled=false / 无音轨 / 提取失败 / 静音检测失败 → speech_segments 为空，
+    #          后续静止降级判断自动退回「只按画面判断」，与改造前完全一致
+    audio_info = _analyze_audio_route(ffmpeg, ffprobe, video_path, start_sec, window_sec, cfg)
+    silence_segments: List[Dict[str, Any]] = list(audio_info.get("silence_segments") or [])
+    speech_segments: List[Dict[str, Any]] = list(audio_info.get("speech_segments") or [])
+    # 对外返回的 audio 子键（AUDIO-READ-001 阶段 1 新增，纯增字段，对既有调用方零破坏）
+    # 无音轨时 has_audio=False 且 error 为空串（「没有音轨」是正常情况，不是错误）
+    audio_public: Dict[str, Any] = {
+        "has_audio": bool(audio_info.get("has_audio")),
+        "extract_ok": bool(audio_info.get("extract_ok")),
+        "silence_ok": bool(audio_info.get("silence_ok")),
+        "codec": str(audio_info.get("codec") or ""),
+        "channels": int(audio_info.get("channels") or 0),
+        "sample_rate": int(audio_info.get("sample_rate") or 0),
+        "duration": float(audio_info.get("duration") or 0.0),
+        "silence_segments": silence_segments,
+        "speech_segments": speech_segments,
+        "error": str(audio_info.get("error") or ""),
+        "kept_temp": str(audio_info.get("kept_temp") or ""),
+    }
+
     # 3. 停滞段扫描（失败不阻断，退化全窗口活动）
     scan = _scan_static_segments(ffmpeg, video_path, start_sec, window_sec)
     if scan.get("ok"):
@@ -1002,8 +1520,48 @@ def extract_video_frames(
     n = max(1, min(max_frames, max(min_frames, target_n)))
 
     is_static_content = smart and static_ratio >= dominant
-    if is_static_content:
-        # 静态内容:降级为文字报告，但仍抽 min_frames 帧（FIX-VIDEO-DENSITY-010:1 帧 → 3 帧，避免"只看一帧"）
+
+    # 【AUDIO-READ-001 阶段 1 · 核心修正】静止降级交叉音轨判断
+    # 缺陷:原逻辑「画面静止 → 直接跳过不抽帧」，把"界面不动但人在讲"的段落整段丢弃
+    #      （50 秒安装视频静止占比 63.3%，其中相当一部分是讲解静止界面）。
+    # 修正:静止段若与有声段重叠 > 0.5 秒，判为"讲解中的静态画面"，**必须保留抽帧**。
+    # 退化:audio_enabled=false / 无音轨 / 音轨提取失败 / 静音检测失败 → speech_segments 为空
+    #      → audible_static 必为空 → 三个分支与原实现逐字一致，零回归。
+    # 开关:smart_sampling=false 时不做交叉判断（沿用原全窗口等距逻辑）。
+    audible_static: List[Dict[str, Any]] = []
+    if smart and speech_segments and static_segments:
+        for _sg in static_segments:
+            try:
+                _s = float(_sg.get("start", 0.0))
+                _e = float(_sg.get("end", 0.0))
+            except (TypeError, ValueError):
+                continue
+            # 同一坐标系（窗口内相对秒）直接比对，无需换算
+            if _e > _s and _is_segment_audible(_s, _e, speech_segments):
+                audible_static.append({"start": _s, "end": _e, "duration": round(_e - _s, 2)})
+
+    if audible_static:
+        # 存在「静止但有人讲」的段落:不再整体降级，有声静止段按独立间隔采样
+        # AUDIO-READ-001 阶段1 补充（用户定档）:静止区改「2 秒 1 帧」
+        #   原实现把有声静止段并入活动池统一用 1/fps（1 秒 1 帧），50 秒视频实测 26 帧里 15 帧在静止区，
+        #   token 约 5 万。静止画面本身无变化，放宽到 2 秒 1 帧不丢信息，帧数降到 18 左右、token 约 3.5 万。
+        # 关键约束:活动段仍按 1/fps 抽（不动，零回归）;audio_static_frame_interval<=0 时跟随 fps 退化。
+        is_static_content = False
+        active_interval = (1.0 / fps) if fps > 0 else interval
+        static_interval = _resolve_static_interval(cfg, active_interval)
+        # 两路分别采样（各自间隔不同），合并去重后统一按 max_frames 截断
+        _picks_active = _sample_from_active(active_segments, start_sec, window_sec,
+                                            active_interval, max_frames)
+        _picks_static = _sample_from_active(audible_static, start_sec, window_sec,
+                                            static_interval, max_frames)
+        timestamps = _cap_timestamps(list(_picks_active) + list(_picks_static), max_frames)
+        if not timestamps:
+            # 兜底:两路都空时退回全窗口等距采样（不允许空时间表）
+            timestamps = _sample_from_active(
+                [{"start": 0.0, "end": round(window_sec, 2)}],
+                start_sec, window_sec, active_interval, max_frames)
+    elif is_static_content:
+        # 静态内容（且确认无人讲）:降级为文字报告，但仍抽 min_frames 帧（FIX-VIDEO-DENSITY-010:1 帧 → 3 帧）
         n = max(1, min(max_frames, min_frames))
         step = window_sec / n
         timestamps = [start_sec + step * (i + 0.5) for i in range(n)]
@@ -1092,7 +1650,7 @@ def extract_video_frames(
             msg += f"；跳过帧共 {len(skipped)} 帧: {_detail}"
             if len(skipped) > 5:
                 msg += f"…等共 {len(skipped)} 条"
-        return {"ok": False, "message": msg, "frames": [], "report": ""}
+        return {"ok": False, "message": msg, "frames": [], "report": "", "audio": audio_public}
 
     # 6. 登记为「视频帧」类型（供消息构造层补插 user 多模态消息）
     for fr in frames:
@@ -1112,6 +1670,13 @@ def extract_video_frames(
         f"分辨率: {meta.get('width')}x{meta.get('height')}｜帧率: {meta.get('fps')}｜时长: {meta.get('duration')}s",
         f"视频总时长: {video_dur:.2f}s" if video_dur > 0 else "视频总时长: 未知",
         f"读取窗口: 起点 {start_sec:.2f}s，时长 {window_sec:.2f}s（占全片 {cover_pct:.1f}%）",
+        # 音轨行 + 静音段行（AUDIO-READ-001 阶段 1）
+        # 静音段只统计本次读取窗口内的部分，口径与「停顿段」完全一致（不统计全片）
+        str(audio_info.get("audio_line") or "音轨: 无"),
+        # detected 传 silence_ok:未检测（开关关闭/无音轨/检测失败）时输出「静音段: 未检测」，
+        # 绝不把"没检测"说成"无静音"（那会被误读成整段都有人讲话）
+        _format_silence_line(silence_segments, window_sec,
+                             detected=bool(audio_info.get("silence_ok"))),
         ("坏帧检测: " + ("发现 %d 处黑帧（时间点: %s）" % (
             len(black_segs), "；".join([f"{b['start']}-{b['end']}s" for b in black_segs]))
         ) if black_segs else ("坏帧检测: 无" if black_res.get("ok") else
@@ -1151,7 +1716,8 @@ def extract_video_frames(
         )
     report = "\n".join(lines)
 
-    return {"ok": True, "message": report, "frames": frames, "report": report}
+    return {"ok": True, "message": report, "frames": frames, "report": report,
+            "audio": audio_public}
 
 
 # 模块对外导出清单（供 api_server / orchestrator 统一引用）

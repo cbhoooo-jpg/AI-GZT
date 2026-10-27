@@ -11,7 +11,11 @@
       <div class="box-div-8j9ko">
         <div class="box-div-lfnhv">
           <h2 class="box-h2-3af74">工具输出与任务防中断</h2>
-          <button class="box-button-pv1yq" type="submit" @click="saveConfig">保存配置</button>
+          <!-- 保存结果页内提示（非阻塞，替代 alert；成功绿/失败红，2 秒自动消失） -->
+          <div style="display: flex; align-items: center; gap: 12px;">
+            <p v-if="saveMsg" class="box-p-savemsg" :style="{ color: saveErr ? '#f53f3f' : '#00b42a' }">{{ saveMsg }}</p>
+            <button class="box-button-pv1yq" type="submit" @click="saveConfig">保存配置</button>
+          </div>
         </div>
         <div class="box-div-n3xpg">
           <p class="box-p-ylqpr">入口超长截断</p>
@@ -79,6 +83,57 @@
           <p class="box-p-4nldz">每轮文档归档上限</p>
           <input class="box-input-qqtss" type="text" placeholder="请输入内容" v-model.number="config.tool_output.aging_max_per_round" />
         </div>
+        <h2 class="box-h2-3af74">音频读取</h2>
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">读取音轨</p>
+          <div
+            class="box-div-93amg"
+            @click="config.tool_output.audio_enabled = !config.tool_output.audio_enabled"
+            :style="{ justifyContent: config.tool_output.audio_enabled ? 'flex-end' : 'flex-start', backgroundColor: config.tool_output.audio_enabled ? 'var(--primary)' : '#c9cdd4' }"
+          >
+            <div class="box-div-x4bug"></div>
+          </div>
+          <p class="box-p-hqhlb">关闭后不读取音轨，视频按纯画面处理</p>
+        </div>
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">采样率</p>
+          <input class="box-input-qqtss" type="text" placeholder="请输入内容" v-model.number="config.tool_output.audio_sample_rate" />
+          <p class="box-p-hqhlb">语音识别标准采样率，一般不用改</p>
+        </div>
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">声道</p>
+          <select class="box-input-qqtss" v-model.number="config.tool_output.audio_channels">
+            <option :value="1">单声道</option>
+            <option :value="2">立体声</option>
+          </select>
+          <p class="box-p-hqhlb">单声道即可，立体声无额外收益</p>
+        </div>
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">静音阈值(dB)</p>
+          <input class="box-input-qqtss" type="text" placeholder="请输入内容" v-model.number="config.tool_output.audio_silence_threshold" />
+          <p class="box-p-hqhlb">低于此音量判为静音，环境噪音大时调高（如 -25）</p>
+        </div>
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">最短静音(秒)</p>
+          <input class="box-input-qqtss" type="text" placeholder="请输入内容" v-model.number="config.tool_output.audio_silence_min_duration" />
+          <p class="box-p-hqhlb">连续静音超过此时长才算一段静音</p>
+        </div>
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">保留临时音频</p>
+          <div
+            class="box-div-93amg"
+            @click="config.tool_output.audio_keep_temp = !config.tool_output.audio_keep_temp"
+            :style="{ justifyContent: config.tool_output.audio_keep_temp ? 'flex-end' : 'flex-start', backgroundColor: config.tool_output.audio_keep_temp ? 'var(--primary)' : '#c9cdd4' }"
+          >
+            <div class="box-div-x4bug"></div>
+          </div>
+          <p class="box-p-hqhlb">开启后保留提取的音频文件，仅排查问题时用</p>
+        </div>
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">静止段抽帧间隔(秒)</p>
+          <input class="box-input-qqtss" type="text" placeholder="请输入内容" v-model.number="config.tool_output.audio_static_frame_interval" />
+          <p class="box-p-hqhlb">画面静止但有人讲解时的抽帧间隔；0=跟随帧率，1.0=每秒1帧</p>
+        </div>
       </div>
     </div>
   </div>
@@ -107,27 +162,67 @@ const config = ref<{ tool_output: Record<string, any> }>({
     aging_keep_rounds: 2,
     aging_trigger_chars: 60000,
     aging_max_per_round: 3,
+    // 音频读取（AUDIO-READ-001 阶段 3A）:默认值与 media_reader.MEDIA_DEFAULTS 保持一致，
+    // 保存时随完整 tool_output 子对象一并落盘，后端 get_media_config() 直接读取。
+    audio_enabled: true,
+    audio_sample_rate: 16000,
+    audio_channels: 1,
+    audio_silence_threshold: -30,
+    audio_silence_min_duration: 0.5,
+    audio_keep_temp: false,
+    audio_static_frame_interval: 2.0,
   },
 })
+
+// 配置是否已从后端成功加载（AUDIO-READ-001 阶段3A 加固）:
+// 加载失败时本地仅有初始默认键，若此时保存会把后端已有的 media/video 等键整体覆盖丢失，
+// 因此加载未成功前禁止保存（saveConfig 内拦截）。
+const configLoaded = ref(false)
 
 // 加载工具输出配置（后端返回完整 config，取 tool_output 子对象并按默认值兜底）
 async function loadConfig() {
   try {
     const data = await get<Record<string, any>>('/api/config/get')
     const raw = data && data.tool_output ? data.tool_output : {}
+    // 合并而非替换:保留后端已存在但本地初始结构未声明的键（media/video/static 等），
+    // 确保下次保存提交的是完整子对象，不会被后端顶层浅合并整体覆盖。
     config.value.tool_output = { ...config.value.tool_output, ...raw }
+    configLoaded.value = true
   } catch (e) {
     console.error('加载工具输出配置失败:', e)
   }
 }
 
+// 保存结果页内提示状态（AUDIO-READ-001 阶段3A 收尾）:
+// 项目无 ElMessage/toast 组件（全库 MSG_HITS 0），按派单要求改用页内状态文字，非阻塞、2 秒自动消失。
+//   saveMsg:提示文案；saveErr:true=失败（红），false=成功（绿）
+const saveMsg = ref('')
+const saveErr = ref(false)
+let saveMsgTimer: ReturnType<typeof setTimeout> | null = null
+
+/** 显示保存结果提示；同一时刻只保留最新一条，避免连续点击造成提示叠加 */
+function showSaveMsg(text: string, isErr: boolean) {
+  saveMsg.value = text
+  saveErr.value = isErr
+  if (saveMsgTimer) clearTimeout(saveMsgTimer)
+  saveMsgTimer = setTimeout(() => { saveMsg.value = '' }, 2000)
+}
+
 // 保存工具输出配置:提交完整 tool_output 子对象，避免后端浅合并丢失未提交的子键
 async function saveConfig() {
+  // 加载未成功时禁止保存，防止用初始默认键覆盖后端已有配置（丢键）
+  if (!configLoaded.value) {
+    showSaveMsg('配置尚未加载成功，已取消本次保存，请刷新后重试', true)
+    return
+  }
   try {
     await post('/api/config/set', { config: { tool_output: config.value.tool_output } })
     console.log('工具输出配置保存成功')
+    showSaveMsg('已保存', false)
   } catch (e) {
     console.error('保存工具输出配置失败:', e)
+    const msg = e instanceof Error ? e.message : String(e)
+    showSaveMsg(`保存失败:${msg}`, true)
   }
 }
 
@@ -167,7 +262,12 @@ onMounted(loadConfig)
   display: flex;
   flex-direction: column;
   gap: 12px;
-  min-height: 40px;
+  /* 滚动布局:照抄参考页 3.vue 滚动区 .box-div-09npd 的四项真实声明
+     （height:320px / min-height:0px / flex-grow:1 / overflow:auto），
+     使内容区独立滚动、不再把整页拉长。卡片白底+阴影+内边距保持不变。*/
+  height: 320px;
+  min-height: 0px;
+  overflow: auto;
   background-color: #ffffff;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
   padding-top: 16px;
@@ -190,12 +290,27 @@ onMounted(loadConfig)
   width: 100%;
   min-height: 40px;
   justify-content: space-between;
+  /* 标题栏吸顶:参考页 3.vue 的标题栏位于滚动区内部且无 sticky（实测会随内容滚走），
+     玲珑明确要求「标题与保存按钮固定可见」，故在此补 sticky。
+     显式声明背景色，否则滚动内容会从标题下方透出。*/
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background-color: #ffffff;
   border-top-left-radius: 6px;
   border-top-right-radius: 6px;
   border-bottom-right-radius: 6px;
   border-bottom-left-radius: 6px;
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
   font-size: 14px;
+}
+
+/* 保存结果提示文字（页内状态，非阻塞；颜色由模板 :style 动态控制） */
+.box-p-savemsg {
+  font-size: 13px;
+  margin-top: 0;
+  margin-bottom: 0;
+  white-space: nowrap;
 }
 
 .box-h2-3af74 {
