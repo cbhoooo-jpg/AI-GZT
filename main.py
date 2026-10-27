@@ -1436,6 +1436,19 @@ if __name__ == "__main__":
             _dispatch_wake_ts = [0.0]
             _dispatch_wake_slot = [-1]
             _dispatch_wake_proj = ['']
+            # 【2026-10-25 派单代次·容器】与上面去重变量同处定义（闭包内可变容器，跨分支共享）:
+            #   · _dispatch_wake_gen  = 上一次唤起所对应的派单代次（供 1 秒去重按代次区分）
+            #   · _dispatch_active_gen = 当前活跃窗口所属的派单代次（供 hide 判定"这条关闭指令是不是自己那一代"）
+            #   代次来源 = orchestrator.py 的 task_id（_new_task_id 单调递增、永不复用），
+            #   由 dispatch_signal / report 报文的 "gen" 字段携带；旧报文无 gen → 空串（零回归）。
+            _dispatch_wake_gen = ['']
+            _dispatch_active_gen = ['']
+            # 【2026-10-26 方向2·无损加强（玲珑裁决①）】记录当前活跃窗口的 slot/project，
+            #   仅用于 hide 判定的日志与真机排查；🔴 不参与判定结果 ——
+            #   按方案字面实现（槽位不一致则原路 hide）会在「跨槽重派」时
+            #   把旧任务 report（sec_2_x）与活跃窗口（sec_3_x）判为不同窗口 → 误关新窗口 → 破坏上轮 V3。
+            #   故本轮为无损加强:记录 + 日志，判定结果与上轮完全一致（防吞窗能力零退化）。
+            _dispatch_active_win = [0, '']
 
             class DispatchWebPage(_DW_PAGE_CLS):
                 def createWindow(self, window_type):
@@ -1466,11 +1479,23 @@ if __name__ == "__main__":
                             _proj = (_qs.get('project') or ['default'])[0] or 'default'
                             # 【FLOAT-006】双协议并发去重:同槽同项目 1 秒内只处理一次（避免双 show / 双打印）
                             _now = _time_mod.time()
-                            if (_now - _dispatch_wake_ts[0]) < 1.0 and _dispatch_wake_slot[0] == _slot and _dispatch_wake_proj[0] == _proj:
-                                return False   # 双发中的第二条，直接吞掉（仍取消导航）
+                            # 【2026-10-25 去重改按代次】原判据只看「同槽 + 同项目 + 1 秒内」，
+                            #   若主控在同一轮内重派（中断报警 → 立即重派），新派单的唤起会被这条
+                            #   去重误吞（1 秒内同槽同项目第二次 show 直接被 return False 掉）。
+                            #   现把「派单代次」纳入去重键:同槽 + 同项目 + **同代次** + 1 秒内才去重；
+                            #   新代次（新 task_id）→ 代次不同 → 穿透不被吞，窗口正常重新唤起。
+                            #   代次读自 _dispatch_active_gen（由进程内 pusher 收到 dispatch_signal 时写入），
+                            #   旧链路无代次 → 空串，空串 == 空串 仍按原逻辑去重（零回归）。
+                            _gen = str(_dispatch_active_gen[0] or '')
+                            if ((_now - _dispatch_wake_ts[0]) < 1.0
+                                    and _dispatch_wake_slot[0] == _slot
+                                    and _dispatch_wake_proj[0] == _proj
+                                    and _dispatch_wake_gen[0] == _gen):
+                                return False   # 双发中的第二条（同代次），直接吞掉（仍取消导航）
                             _dispatch_wake_ts[0] = _now
                             _dispatch_wake_slot[0] = _slot
                             _dispatch_wake_proj[0] = _proj
+                            _dispatch_wake_gen[0] = _gen
                             from PySide6.QtCore import QTimer
                             def _show():
                                 try:
@@ -1684,7 +1709,17 @@ if __name__ == "__main__":
                                     and str(data.get("type") or "") == "dispatch_signal"):
                                 _s = int(data.get("slot") or 0)
                                 _p = str(data.get("project") or "default")
-                                print(f"[FLOAT-DISPATCH] 📨 [Python·进程内] 收到派单信号:slot={_s} project={_p}", flush=True)
+                                # 【2026-10-25 派单代次·记录活跃代次】每次派单信号到达 → 记住"当前窗口属于哪一代"
+                                #   代次 = orchestrator.push_secondary_event 广播里的 gen（= task_id，单调递增永不复用）。
+                                #   之后旧任务的收尾 report 若代次与之不符 → 视为上一代残留 → 不得隐藏本代窗口。
+                                #   零回归:旧链路无 gen → 空串，hide 侧判据要求两侧均非空才拦截，行为与改动前一致。
+                                _g = str(data.get("gen") or "")
+                                _dispatch_active_gen[0] = _g
+                                # 【2026-10-26 无损加强】同步记录活跃窗口 slot/project
+                                #   仅供 hide 侧日志排查用，🔴 不参与任何判定（判定仍只看代次）
+                                _dispatch_active_win[0] = _s
+                                _dispatch_active_win[1] = _p
+                                print(f"[FLOAT-DISPATCH] 📨 [Python·进程内] 收到派单信号:slot={_s} project={_p} gen={_g or '-'}", flush=True)
                                 _dispatch_bridge.wake.emit(_s, _p)
                             elif (isinstance(data, dict)
                                     and str(session_id).startswith("sec_")
@@ -1695,14 +1730,31 @@ if __name__ == "__main__":
                                 #   崩溃根因:原实现在后台工作线程直接调 dispatch_window.hide()（Qt UI）→ 0x80000003；
                                 #   现改为 hide_requested 信号 → Qt 自动 QueuedConnection → _on_hide 在主线程执行。
                                 print(f"[FLOAT-DISPATCH] 🔻 [Python·进程内] 派单结束信号 type={data.get('type')} chan={session_id}", flush=True)
-                                try:
-                                    from PySide6.QtCore import QThread as _QThread
-                                    if _QThread.currentThread() is dispatch_window.thread():
-                                        _dispatch_bridge._on_hide()          # 防御性:已在主线程则直接执行
-                                    else:
-                                        _dispatch_bridge.hide_requested.emit()   # 跨线程:Qt 自动排队回主线程
-                                except Exception as _e_hide:
-                                    print(f"[FLOAT-DISPATCH] ⚠️ [Python·进程内] 隐藏窗口投递失败: {_e_hide}", flush=True)
+                                # 【2026-10-25 主修复①·代次校验】吞窗根治点（根因 A + B）:
+                                #   原实现只要收到 report/secondary_summary 就无条件 hide → 旧任务收尾能把新窗口按下去:
+                                #     根因 A:hide 判定不校验槽位/项目/代次，任何旧任务收尾都能隐藏当前新窗口；
+                                #     根因 B:wake_main 同步阻塞 → 主控同轮重派时，新窗口 show 先、旧任务 hide 后 → 必现吞窗。
+                                #   现按「派单代次」判定:仅当代次一致（或任一侧无代次，兼容旧链路）才允许 hide。
+                                #   · 中断后已重派:活跃代次已是新 task_id → 本条旧代次不匹配 → 跳过 hide，新窗口保住（V1 达标）；
+                                #   · 中断后未重派:活跃代次仍是本 task_id → 代次匹配 → 正常 hide，窗口不挂住（V3 达标）；
+                                #   · 正常派单流程:代次天然一致 → 行为与改动前完全一致（V4 零回归）。
+                                _rgen = str(data.get("gen") or "")
+                                _agen = str(_dispatch_active_gen[0] or "")
+                                if _rgen and _agen and _rgen != _agen:
+                                    # 【2026-10-26 无损加强】日志带上活跃窗口 slot/project，便于真机定位
+                                    #   （判定结果与上轮完全一致:仍只按代次跳过 hide，不因槽位差异多关一次）
+                                    print(f"[FLOAT-DISPATCH] 🛡️ [Python·进程内] 旧代次收尾已跳过隐藏:"
+                                          f"report_gen={_rgen} active_gen={_agen} "
+                                          f"active_win=slot{_dispatch_active_win[0]}_{_dispatch_active_win[1]}", flush=True)
+                                else:
+                                    try:
+                                        from PySide6.QtCore import QThread as _QThread
+                                        if _QThread.currentThread() is dispatch_window.thread():
+                                            _dispatch_bridge._on_hide()          # 防御性:已在主线程则直接执行
+                                        else:
+                                            _dispatch_bridge.hide_requested.emit()   # 跨线程:Qt 自动排队回主线程
+                                    except Exception as _e_hide:
+                                        print(f"[FLOAT-DISPATCH] ⚠️ [Python·进程内] 隐藏窗口投递失败: {_e_hide}", flush=True)
                         except Exception as _e_ip:
                             print(f"[FLOAT-DISPATCH] ⚠️ [Python·进程内] 拦截异常: {_e_ip}", flush=True)
                         # 无论是否命中，都必须原样透传给原 pusher（保证 SecHost 卡片等既有链路不受影响）

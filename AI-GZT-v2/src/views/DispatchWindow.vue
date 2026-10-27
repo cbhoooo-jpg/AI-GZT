@@ -166,10 +166,21 @@ function scheduleScroll(): void {
 }
 
 /** 建连业务通道 sec_{slot}_{project}?fast=1（每次派单信号到 → 展示最新一轮） */
-function openChannel(slot: number, project: string): void {
-  const key = slot + '_' + project
-  // 同槽同项目且已在连 → 复用，不重连（避免重复派单信号打断流）
-  if (currentKey === key && secEs) return
+function openChannel(slot: number, project: string, gen: string): void {
+  // 【2026-10-26 方向4·重派必刷新（玲珑裁决③）】key 纳入派单代次（gen = orchestrator 的 task_id，
+  //   _new_task_id 单调递增、永不复用）:
+  //   · 同槽同项目 **不同代次**（主控重派）→ key 不同 → 不复用 → closeChannel + 清屏 + 重建，
+  //     内容刷新为新任务 → 修复「窗口还在、但重派没反应」；
+  //   · 同槽同项目 **同代次** + 连接仍 OPEN → 复用（不打断正在进行的流，行为与改动前一致）；
+  //   · 旧链路无 gen → 空串，同槽同项目仍按原逻辑复用/重连（零回归）。
+  const key = slot + '_' + project + '_' + gen
+  // 【2026-10-25 残留根因D·防御性最小修复】同槽同项目复用判据加「连接仍处于 OPEN」校验。
+  //   原判据只判 `secEs` 对象是否存在 → 若通道已断开/半死（readyState=CLOSED/CONNECTING，
+  //   例如断网、服务重启、浏览器掐流），再次派单会直接 return 而复用一条死连接
+  //   → 新一轮派单内容永远进不来（表现为"窗口在、但内容不刷新"）。
+  //   现改为:连接仍 OPEN → 复用（行为不变，避免重复派单信号打断正在进行的流）；
+  //          已断开/未就绪 → 先 close 旧连接再强制重连（自愈，且零协议改动、零后端改动）。
+  if (currentKey === key && secEs && secEs.readyState === EventSource.OPEN) return
   closeChannel()
   // 新一轮:清空旧内容 + 重置气泡指针（本页只展示最新派单）
   messages.value = []
@@ -232,10 +243,15 @@ function connectSignal(): void {
         if (m.slot == null) return
         const slot = Number(m.slot)
         const project = String(m.project || 'default')
+        // 【2026-10-26 方向4】消费派单代次:orchestrator 广播的 gen（= task_id）
+        //   代次变化 → openChannel 内部 key 不同 → 清屏 + 重建通道（内容刷新为新任务）。
+        //   notifyPython 不加 gen:Python 侧 acceptNavigationRequest 只解析 slot/project，
+        //   加 gen 属无谓协议扩张，故不动。
+        const gen = String(m.gen || '')
         // ① 反向通知 Python 展示独立窗口（自定义协议，零依赖）
         notifyPython(slot, project)
         // ② 建连业务通道拿内容
-        openChannel(slot, project)
+        openChannel(slot, project, gen)
       } catch { /* 忽略单帧解析异常 */ }
     }
     signalEs.onerror = () => { /* EventSource 自带重连，无需额外逻辑 */ }

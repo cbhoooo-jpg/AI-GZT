@@ -806,7 +806,9 @@ def push_secondary_summary(session_id: str, text: str) -> None:
 
 def push_secondary_event(session_id: str, etype: str, content: str,
                          slot: Optional[int] = None,
-                         project: str = "") -> None:
+                         project: str = "",
+                         gen: str = "",
+                         terminal: str = "") -> None:
     """次级对话页业务事件推送（对齐 1.vue 的 dispatch / report type）
 
     - 派发 → type=dispatch；开发/审查回报 → type=report；
@@ -826,6 +828,16 @@ def push_secondary_event(session_id: str, etype: str, content: str,
             payload["slot"] = int(slot)
         except Exception:
             pass
+    # 【2026-10-25 派单代次】gen = 本次派单代次（直接复用 task_id:_new_task_id 单调递增、永不复用）:
+    #   main.py 进程内 pusher 据此判定「这条 report 是否属于当前活跃窗口的那一代」——
+    #   旧任务的收尾 report 不再能隐藏新一代窗口（吞窗根治）。
+    #   零回归:旧调用不传 gen → payload 无 "gen" 键 → pusher/前端按空处理，行为与改动前完全一致。
+    if gen:
+        payload["gen"] = str(gen)
+    # terminal:仅信息标记（interrupted = 次级模型任务中断），供日志/排查区分中断与正常收尾，
+    #   🔴 按玲珑裁决 A:**不参与 hide 判定**（代次校验已独立覆盖"重派保住 / 未重派正常关"两场景）。
+    if terminal:
+        payload["terminal"] = str(terminal)
     # 目标通道（Step 1 新增 + 方案C 项目维度）:次级事件走 sec_{slot}_{project} 独立分包。
     # 【方案C·根因修复·跨项目串台】原实现通道键仅为 sec_{slot}，项目A 与 项目B 物理上是同一条通道:
     #   项目A 派发 → 写入 SESSION_LAST_OUTPUT["sec_2"]；切到项目B → B 页连的仍是 sec_2
@@ -855,11 +867,61 @@ def push_secondary_event(session_id: str, etype: str, content: str,
                     "type": "dispatch_signal",
                     "slot": slot,
                     "project": str(project or "").strip() or "default",
+                    # 【2026-10-25 派单代次】广播同步携带代次，供接收端（pusher / 前端）记住"当前窗口属于哪一代"；
+                    #   旧调用不传 gen → 空串，接收端按"无代次"处理，零回归。
+                    "gen": str(gen or ""),
                 })
             except Exception:
                 pass
     except Exception as e:
         print(f"[Orchestrator] 次级业务推送失败: {e}")
+
+
+def _has_main_mention(text: str) -> bool:
+    """判断文本里是否 @主控（或主控人设名）—— 全项目唯一口径。
+
+    - 口径来源:由原 push_secondary_to_main 内的 @主控 识别逻辑**原样抽出**，逐字同源;
+    - _names = ["主控"] + 主控槽位的 persona_name（用户在主控槽位改人设名 → 自动生效）;
+    - 匹配方式:子串 "@名字"（与原实现一致，零行为漂移）;
+    - 异常:抛错按「未命中」处理并打印真实异常摘要（与原 try/except 行为一致）;
+    - 🔴 共用方:
+        ① push_secondary_to_main()（次级 → 主控 派发门控）;
+        ② _call_model_with_tools()（中断检测:无工具 且 无@主控 = 中断）。
+      两处**必须**共用本函数，禁止各自复制 _names 逻辑，否则「检测认玲珑、派发认主控」口径漂移。
+    """
+    body = str(text or "")
+    if not body:
+        return False
+    try:
+        _pool = build_role_pool()
+        _main = _main_slot(_pool)
+        _names = ["主控"]
+        for _it in (_pool or []):
+            if _main is not None and int(_it.get("slot", 0) or 0) == int(_main):
+                if str(_it.get("persona_name", "") or "").strip():
+                    _names.append(str(_it.get("persona_name", "")).strip())
+        return any(("@" + _n) in body for _n in _names if _n)
+    except Exception as e:
+        print(f"[Orchestrator] @主控识别失败(按未命中处理): {str(e)[:120]}")
+        return False
+
+
+def _secondary_interrupt_kind(text: str) -> str:
+    """次级模型任务中断分型:「格式错误型」/「空转型」。
+
+    - 格式错误型:输出含非规范工具标记（DSML 尖括号竖线类标记），解析器抓不到 →
+      工具未执行 → 无结果回灌 → 循环无法继续;
+    - 空转型:输出是普通文本，既无工具调用、也无 @主控 → 无循环条件、无任务提交。
+    """
+    s = str(text or "")
+    try:
+        if "DSML" in s.upper():
+            return "格式错误型"
+        if re.search(r"<[\\\|｜]", s):
+            return "格式错误型"
+    except Exception as e:
+        print(f"[Orchestrator] 中断分型判定失败(按空转型处理): {str(e)[:120]}")
+    return "空转型"
 
 
 def push_secondary_to_main(session_id: str, sender: str, text: str, task_id: str = "",
@@ -882,18 +944,10 @@ def push_secondary_to_main(session_id: str, sender: str, text: str, task_id: str
     body = str(text or "").strip()
     if not body:
         return
-    try:
-        _pool = build_role_pool()
-        _main = _main_slot(_pool)
-        _names = ["主控"]
-        for _it in (_pool or []):
-            if _main is not None and int(_it.get("slot", 0) or 0) == int(_main):
-                if str(_it.get("persona_name", "") or "").strip():
-                    _names.append(str(_it.get("persona_name", "")).strip())
-        _hit = any(("@" + _n) in body for _n in _names if _n)
-    except Exception:
-        _hit = False
-    if not _hit:
+    # 🔴【2026-10-24 口径统一】@主控 识别已抽出为 _has_main_mention():
+    #   本函数（派发）与「次级模型中断检测」共用同一实现 —— 用户在主控槽位改人设名，
+    #   两处同步生效；禁止各写一套导致「检测认玲珑、派发认主控」的口径漂移。
+    if not _has_main_mention(body):
         return
     payload = {"type": "secondary_to_main", "sender": str(sender or ""),
                "content": body, "task_id": str(task_id or ""),
@@ -925,6 +979,46 @@ def push_secondary_to_main(session_id: str, sender: str, text: str, task_id: str
             waker(body, str(sender or ""), str(task_id or ""))
         except Exception as e:
             print(f"[Orchestrator] 次级→主控 唤醒主控模型失败: {e}")
+
+def _on_secondary_interrupt(session_id: str, slot: int, text: str, task_id: str = "",
+                                project: str = "", sender: str = "次级模型") -> str:
+    """次级模型「任务中断」处置:次级窗口提示 + @主控 报警。
+
+    - 触发条件（用户定义，一刀切）:本轮输出「无工具调用」且「无 @主控」→ A 且 B → 任务中断；
+    - 处置两件事:
+        ① 次级窗口推一条 ai_output 气泡 —— 用户在次级窗口直接看到「中断类型 + 原因 + 输出摘要」；
+        ② 复用 push_secondary_to_main 把带 @主控 的报文送到主对话页 ——
+           该函数内部走 _has_main_mention 门控（报文含 @主控 必命中）+ _MAIN_WAKER 唤醒主控模型；
+    - 🔴 本函数**不调用 finalize**:
+        advance() 无终态保护（meta["state"] 无条件覆盖），若在此标「已中止」，
+        会被 _run_task 收尾时的 finalize(task_id, "已闭环") 覆盖 → 报警白报、状态错。
+        故终态改由 _run_task 收尾统一标记（与派发描述的必要差异，已在回报中说明）。
+    - 返回中断原因串:供 _run_task 判定 _abnormal 并去重（避免主控收到两份报警）。
+    """
+    kind = _secondary_interrupt_kind(text)
+    _tail = str(text or "").strip()
+    if len(_tail) > 200:
+        _tail = _tail[:200] + "…"
+    _reason = f"{kind}:本轮既无工具调用、也无 @主控（无继续循环的条件）"
+    # ① 次级窗口提示（与正常轮次同一条 ai_output 通道，前端无需改动）
+    try:
+        _bubble = (f"⚠️【任务中断】{_reason}\n"
+                   f"模型最后一段输出摘要:\n{_tail or '（空）'}")
+        push_secondary_event(session_id, "ai_output", _bubble, slot=slot, project=project)
+    except Exception as e:
+        print(f"[Orchestrator] 中断提示推次级窗口失败(忽略): {str(e)[:120]}")
+    # ② @主控 报警（复用唯一派发通道:主对话页可见 + 唤醒主控模型）
+    try:
+        _warn = (f"@主控 ⚠️【次级模型任务中断】#{task_id}\n"
+                 f"类型:{kind}\n"
+                 f"原因:本轮输出既无工具调用、也无 @主控 → 无继续循环的条件，任务已中断。\n"
+                 f"最后一段输出摘要:\n{_tail or '（空）'}\n"
+                 f"请主控决定是否重新派发。")
+        push_secondary_to_main(session_id, sender, _warn, task_id, slot=slot)
+    except Exception as e:
+        print(f"[Orchestrator] 中断 @主控 报警失败(忽略): {str(e)[:120]}")
+    return _reason
+
 
 # ============================ 模型调用与角色路由 ============================
 
@@ -1501,7 +1595,8 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
                            max_tokens: Optional[int] = None,
                            task_id: str = "", kind: str = "dev",
                            history_out: Optional[List[str]] = None,
-                           project: str = "") -> str:
+                           project: str = "",
+                           interrupt_out: Optional[List[str]] = None) -> str:
     """A1:次级工具执行循环（与主控 api_server /api/chat 同源同口径）
 
     流程:调模型 → 检测工具块 → 执行 → 回填 messages → 再调模型 → 无工具即结束
@@ -1515,6 +1610,9 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
       每轮工具执行结果「工具执行结果:…」段），由调用方 _run_task 收尾时按主模型
       latest_chat_history_{项目}.json 口径一次性拼装「用户问:…\n回答:…」落盘;
       不传（旧调用）→ 零影响，行为与改造前完全一致。
+    - interrupt_out（新增,2026-10-24）:传值后，若某轮「无工具调用 且 无@主控」被判定为
+      任务中断，则把中断提示串追加进该列表，供调用方 _run_task 收尾统一标记「已中止」；
+      不传（旧调用）→ 中断仍会被检测处置，只是不向外回报，其余行为零变化。
     """
     conv: List[dict] = list(messages or [])
     accumulated: List[str] = []
@@ -1651,6 +1749,32 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
                     "「工具名称」/「参数列表」/「" + _TC_CLOSE + "」中的一项或多项，系统无法执行。"
                     "请重新完整输出该工具调用块（四部分必须齐全），不要输出任何额外解释。")})
                 continue
+            # 🔴【2026-10-24 新增·次级模型任务中断检测】用户定义，一刀切:
+            #   「无工具调用」且「无 @主控」→ A 且 B 同时成立 = 任务中断。
+            #   此时既无工具结果回灌（无继续循环的条件），也无任务提交（无 @主控），
+            #   原实现直接 break 当正常闭环 → 用户白等、静默卡死、浪费 tokens。
+            #   故:先判 @主控（与 push_secondary_to_main 共用 _has_main_mention，唯一口径）:
+            #     ① 有 @主控 → 模型已提交任务 → 不误报，走原 break 正常闭环；
+            #     ② 无 @主控 → 判为中断 → 次级窗口气泡提示 + @主控 报警唤起主控，
+            #        并把原因串写入 interrupt_out 供 _run_task 收尾标记「已中止」。
+            #   注意:此处**不调用 finalize**（advance 无终态保护，会被 _run_task 覆盖）。
+            if not _has_main_mention(cur):
+                _ir_sender = "次级模型"
+                try:
+                    for _it_p in (build_role_pool() or []):
+                        if int(_it_p.get("slot", 0) or 0) == int(slot):
+                            _pn_p = str(_it_p.get("persona_name", "") or "").strip()
+                            if _pn_p:
+                                _ir_sender = _pn_p
+                            break
+                except Exception as _e_pn:
+                    print(f"[Orchestrator] 中断回报发送者取值失败(回退默认): {str(_e_pn)[:120]}")
+                _ir_reason = _on_secondary_interrupt(
+                    session_id, slot, cur, task_id, project=project, sender=_ir_sender)
+                if interrupt_out is not None:
+                    interrupt_out.append(_ir_reason)
+                print(f"[Orchestrator] 第 {round_no} 轮判定为任务中断（无工具且无@主控）:{_ir_reason}")
+                break
             break  # 真·无工具调用 → 模型已给总结，正常结束（唯一合法闭环出口）
         # 回填 assistant 本轮到对话（与主控 messages.append 口径一致）
         conv.append({"role": "assistant", "content": cur})
@@ -2354,8 +2478,32 @@ def _run_task(task_id: str, forced_slot: Optional[int] = None) -> None:
         return
     limits = _limits()
     deadline = float(meta.get("deadline_at") or (time.time() + limits["task_timeout_sec"]))
+    # 【2026-10-25 C-1 主修复】统一收尾兜底:任何终止路径都必须推一次带本任务 gen 的 report。
+    #   不推 → pusher 收不到 hide → 窗口永久挂住（无角色/无槽位/超时/异常/手动中止五条路径必现）。
+    #   幂等:_reported[0] 置位后不重复推（正常路径已推过 report → 不再重复）。
+    #   slot 取法:优先 forced_slot（submit_by_mention 定槽，meta 落盘前就已知道），否则 0；
+    #   0 也能形成 sec_0_{proj}，满足 pusher 的 startswith("sec_") 前缀判据（不校验 slot 数值）。
+    _proj0 = str(meta.get("project_name", "") or "")
+    _reported = [False]
+    def _close_report(_slot, _proj, _reason) -> None:
+        if _reported[0]:
+            return
+        _reported[0] = True
+        _slot_i = int(_slot if _slot is not None else 0)
+        _proj_s = str(_proj or "")
+        # 【玲珑裁决③】早期终止路径 forced_slot 可能为 None → slot=0（无订阅者通道），
+        #   必须打日志三要素（gen / slot / project），便于真机排查是否真走到兜底分支。
+        print(f"[Orchestrator] 🧹 收尾兜底推送:gen={task_id} slot={_slot_i} "
+              f"project={_proj_s} reason={_reason}", flush=True)
+        try:
+            push_secondary_event(meta.get("session_id", "default"), "report",
+                                 str(_reason or "任务结束"),
+                                 slot=_slot_i, project=_proj_s, gen=str(task_id))
+        except Exception as _e_cr:
+            print(f"[Orchestrator] 收尾事件推送失败（不影响终态落盘）: {_e_cr}")
     pool = build_role_pool(with_probe=True)
     if not pool:
+        _close_report(forced_slot, meta.get("project_name", ""), "任务已驳回:无可用角色")
         finalize(task_id, "已驳回", "无可用角色:字段未填全或探针全部失败")
         return
 
@@ -2374,14 +2522,17 @@ def _run_task(task_id: str, forced_slot: Optional[int] = None) -> None:
     else:
         dev_slot = _route_by_main(meta, pool, "开发任务执行", "开发")
         if dev_slot is None:
+            _close_report(forced_slot, meta.get("project_name", ""), "任务已驳回:无法确定开发槽位")
             finalize(task_id, "已驳回", "无法确定开发槽位,已前置拦截（未派发）")
             return
         advance(task_id, STATE_DISPATCH_PENDING, f"主控已选定开发槽位 {dev_slot}", dev_slot=dev_slot)
 
     while True:
         if is_aborted(task_id):
+            _close_report(dev_slot, _proj0, "任务已中止:用户手动中止")
             return
         if time.time() > deadline:
+            _close_report(dev_slot, _proj0, "任务超时中止")
             finalize(task_id, "超时中止", f"任务总耗时超过 {limits['task_timeout_sec']} 秒")  # 硬终止②
             return
 
@@ -2407,14 +2558,21 @@ def _run_task(task_id: str, forced_slot: Optional[int] = None) -> None:
         #   累积片段由 _call_model_with_tools 通过 history_out 按轮填充（每轮 AI 正文 + "工具执行结果:…" 段）,
         #   调用结束在这里一次性落盘;不再拆成 user/assistant 两条,也不再写 header 字段（重复根因一并切除）。
         _history_parts: List[str] = []
+        # 🔴【2026-10-24 中断检测】收集「次级模型任务中断」原因串（无工具且无@主控）。
+        #   非空 → 收尾标记「已中止」，且不重复推送报警（_on_secondary_interrupt 已推送）。
+        #   不传（旧调用）路径不受影响:默认 None，中断仍会被检测处置，只是不向外回报。
+        _interrupts: List[str] = []
         try:
             dev_report = _call_model_with_tools(dev_slot, dev_messages, meta.get("session_id", "default"),
                                                 max_rounds=_slot_max_rounds(dev_slot),
                                                 task_id=task_id, kind="dev",
                                                 history_out=_history_parts,
                                                 # 【方案C·串台修复】透传项目名 → 内部 5 处推送通道键带项目维度
-                                                project=_proj)
+                                                project=_proj,
+                                                # 🔴【2026-10-24】中断原因回传（空列表 = 未中断）
+                                                interrupt_out=_interrupts)
         except Exception as e:
+            _close_report(dev_slot, _proj, f"开发调用失败:{str(e)[:150]}")
             finalize(task_id, "已中止", f"开发调用失败:{str(e)[:150]}")
             return
         # 一次性落盘 1 条（1 轮）:结构/字段/时间戳/条目粒度 与主模型逐字同构。
@@ -2443,8 +2601,17 @@ def _run_task(task_id: str, forced_slot: Optional[int] = None) -> None:
                                f"#{task_id} 开发回报完成:{str(dev_report)[:120]}")
         # 开发回报原样推给开发自己的窗口（不加 [开发回报|任务 #x] 包装）
         # 【方案C·串台修复】透传 _proj → 通道键 sec_{dev_slot}_{项目}，项目A 与 项目B 物理隔离
+        # 【2026-10-25 派单代次 + 中断标记】gen=task_id 让 pusher 判定该 report 是否属于当前活跃代次；
+        #   terminal 仅为信息标记（interrupted=次级模型任务中断），按玲珑裁决 A **不参与 hide 判定** ——
+        #   ① 中断后已重派:活跃代次已是新 task_id → 本条代次不匹配 → 不 hide（新窗口保住）；
+        #   ② 中断后未重派:活跃代次仍是本 task_id → 代次匹配 → 正常 hide（窗口不挂住）。
+        #   判据用 bool(_interrupts)（本作用域上文已定义），不改动下方 2593 行 _interrupted 的既有语义。
         push_secondary_event(meta.get("session_id", "default"), "report",
-                             str(dev_report or ""), slot=dev_slot, project=_proj)
+                             str(dev_report or ""), slot=dev_slot, project=_proj,
+                             gen=str(task_id),
+                             terminal=("interrupted" if bool(_interrupts) else ""))
+        # 正常路径已推 report → 置位幂等标记，避免后续兜底重复推一条
+        _reported[0] = True
         # 【修复·根因级】sender 不再硬编码 "开发":按真实派发的开发槽位 dev_slot，
         # 从角色池 pool 里取该槽位的 persona_name（人设名）动态传入，
         # 让主对话页 PageO0x2f.vue 显示「来自<真实角色名>的消息」，
@@ -2471,8 +2638,16 @@ def _run_task(task_id: str, forced_slot: Optional[int] = None) -> None:
         #   ① 强制把异常回报推给主控（报文加 @主控 前缀绕过门控），让主控能感知并决策重派;
         #   ② 任务状态标「已中止」，不再伪标「已闭环」，让排查能一眼区分真完成/假完成。
         # 正常路径（模型给出总结、无残留标记）保持原样:@主控 门控 → 唤醒主控 → 已闭环。
-        _abnormal = bool(_TC_OPEN in str(dev_report or ""))
-        if _abnormal:
+        # 🔴【2026-10-24 新增·中断态接入】_interrupts 非空 = 本轮已判定「次级模型任务中断」
+        #   （无工具调用 且 无 @主控）。与「输出截断」区分:两者都属异常中止，但中断已由
+        #   _on_secondary_interrupt 在检测点完成「次级窗口气泡 + @主控 报警」双推送，
+        #   此处**不得重复推送**，否则主控会收到两份报警（噪音）。
+        _interrupted = bool(_interrupts)
+        _abnormal = bool(_TC_OPEN in str(dev_report or "")) or _interrupted
+        if _interrupted:
+            # 已推送过报警 → 只补一条汇总到开发自身窗口，便于回溯本轮为何中止
+            print(f"[Orchestrator] 任务 #{task_id} 判定为次级模型任务中断:{_interrupts[0]}")
+        elif _abnormal:
             _warn = ("@主控 " + f"⚠️【任务异常中止】#{task_id}\n"
                      f"任务因「模型输出被截断（工具调用块不完整）」未能完成，请重新派发。\n"
                      f"已输出内容（截断处）:\n{str(dev_report or '')[:800]}")
@@ -2485,7 +2660,14 @@ def _run_task(task_id: str, forced_slot: Optional[int] = None) -> None:
 
         # ---- 2 派发结束:自动流水线已按用户口径移除（不再转审查/不再主控决策/不再自动续派/不再主控裁决/不再回炉） ----
         # 开发回报已通过 push_secondary_event(slot=dev_slot) 推到开发自己的窗口,本任务到此结束
-        if _abnormal:
+        # 🔴【2026-10-24 终态保护】中断与截断都标「已中止」，绝不伪标「已闭环」:
+        #   - 中断:无工具且无@主控 → 无循环条件、无任务提交，代码不得替模型判闭环；
+        #   - 截断:工具块不完整 → 模型输出被截，重发至轮次上限仍未自愈。
+        #   注:advance() 无终态保护（meta["state"] 无条件覆盖），故「已中止」只能在此处标，
+        #   不能在 _on_secondary_interrupt 里标（否则会被本函数的 finalize 覆盖 → 报警白报）。
+        if _interrupted:
+            finalize(task_id, "已中止", f"次级模型任务中断(无工具且无@主控):#{task_id}")
+        elif _abnormal:
             finalize(task_id, "已中止", f"模型输出截断(未完成):#{task_id}")
         else:
             finalize(task_id, "已闭环", f"开发回报完成:#{task_id}")
@@ -2581,8 +2763,11 @@ def submit_by_mention(requirement: str, session_id: str = "default",
     meta = create_task(req, session_id, project_name)
     # 原样派发:把主控回复原文整段送进目标模型窗口（不加系统包装头/槽位号/轮次标记）
     # 【方案C·串台修复】透传 project_name → 通道键 sec_{forced}_{项目}，与前端建连 URL 严格对应
+    # 【2026-10-25 派单代次】gen=task_id:每次派单必得新 task_id（_new_task_id 单调递增、永不复用），
+    #   下游 main.py 进程内 pusher 用它记录"当前窗口属于哪一代"；
+    #   中断后重派 → 新代次覆盖活跃代次 → 旧任务的收尾 report 代次不匹配 → 不得 hide 新窗口（吞窗根治）。
     push_secondary_event(meta.get("session_id", "default"), "dispatch", req, slot=forced,
-                         project=project_name)
+                         project=project_name, gen=str(meta["task_id"]))
     threading.Thread(target=_run_task, args=(meta["task_id"], forced),
                      daemon=True, name=f"orch-{meta['task_id']}").start()
     return {"ok": True, "task_id": meta["task_id"],
