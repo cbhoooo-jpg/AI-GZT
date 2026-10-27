@@ -9,6 +9,12 @@ import sys
 class ToolTemplateManager:
     # 全局唯一模板版本标识，只有带这个标识的指令才会被执行
     TEMPLATE_VERSION = "1.0"
+    # ⚠️ 工具清单同步提醒（注册工具必须同步，缺一处即故障）
+    # 注册工具后，必须同步到:
+    #   ① api_server.py 主控工具分发（主控实现）
+    #   ② orchestrator.py 的 _execute_tool_sync（次级实现）
+    # 否则模型调用会报「❌ 未识别的工具:xxx」
+    # 另需同步:models_config.json 各槽位 fixed_prompt_1（模型声明，JSON 无法写注释需人工核对）
     # 内置固化模板（可支持外部配置文件兜底，优先读内部固化避免配置被篡改）
     FIXED_TEMPLATES = {
         "read_file": {
