@@ -2596,32 +2596,6 @@ async def chat(req: ChatRequest):
                             else:
                                 all_exec_results.append(f"⚠️ read_media 不支持该类型:{media_ext or '无扩展名'}（{media_path}）\n💡 支持图片（jpg/png/webp/gif/bmp 等）与视频（mp4/mov/mkv 等）；其他文件请改用 read_file 按文本读取。")
                                 continue
-                        # ==================== 语音识别模型管理（asr_model_manager）:阶段3B ====================
-                        # action: status 查状态 / download 下载 / remove 删除
-                        # 模型路径 / 下载源 / 分块大小 / 校验哈希全部走 media_reader.MEDIA_DEFAULTS 配置，此处不硬编码
-                        if func_call.get("name") == "asr_model_manager":
-                            _asr_params = func_call.get("parameters") or {}
-                            _asr_action = str(_asr_params.get("action") or "").strip().lower()
-                            if _asr_action not in ("status", "download", "remove"):
-                                all_exec_results.append("❌ 参数错误:asr_model_manager 的 action 必须是 status / download / remove 之一")
-                                continue
-                            try:
-                                import asr_manager as _asr
-                                if _asr_action == "status":
-                                    _asr_res = _asr.status()
-                                elif _asr_action == "download":
-                                    _asr_res = _asr.download()
-                                else:
-                                    _asr_res = _asr.remove()
-                                _asr_ok = bool(_asr_res.get("ok"))
-                                _asr_msg = f"{'✅' if _asr_ok else '⚠️'} 语音识别模型{_asr_action}:{_asr_res.get('message') or ''}"
-                                add_operation_log("模型管理", _asr_msg)
-                                all_exec_results.append(_asr_msg)
-                            except Exception as e:
-                                _asr_err = f"❌ 语音识别模型操作异常（{_asr_action}）:{e}"
-                                add_operation_log("模型管理", _asr_err, "error")
-                                all_exec_results.append(_asr_err)
-                            continue
                         if func_call.get("name") == "read_file":
                             file_name = func_call["parameters"]["file_name"].strip()
                             # P0-2: 可选按行翻页参数（大文件分段读取，避免全量内容撑爆上下文）

@@ -140,6 +140,11 @@
           <p class="box-p-x6fww">模型状态</p>
           <p class="box-p-hqhlb">{{ asrStatusText }}</p>
         </div>
+        <!-- 模型目录行:显示后端 status() 返回的真实绝对路径，word-break 允许任意字符折行防溢出 -->
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">模型目录</p>
+          <p class="box-p-hqhlb" style="word-break: break-all; font-size: 12px;">{{ asrStatus.model_dir || '加载中…' }}</p>
+        </div>
         <!-- 操作行:标签 + 按钮组 + 说明，与同页其他卡片同构（共 3 个元素） -->
         <div class="box-div-9xxtb">
           <p class="box-p-x6fww">模型操作</p>
@@ -253,6 +258,8 @@ async function saveConfig() {
 interface AsrStatus {
   ok?: boolean
   installed?: boolean
+  /** 模型目录真实绝对路径（后端 asr_manager.status() 返回，安装版=<EXE目录>\models\asr\sensevoice-small，源码版=<项目根>\models\asr\sensevoice-small） */
+  model_dir?: string
   size_mb?: number
   expected_mb?: number
   part_mb?: number

@@ -277,7 +277,8 @@ def download(progress_cb: Optional[Callable[[int, int], None]] = None) -> Dict[s
             "size_mb": 0.0,
         }
 
-    chunk_mb = max(1, int(cfg.get("asr_chunk_size_mb", 8) or 8))
+    # 兜底值与 media_reader.MEDIA_DEFAULTS["asr_chunk_size_mb"] 保持一致（4），避免配置缺键时两处口径不一
+    chunk_mb = max(1, int(cfg.get("asr_chunk_size_mb", 4) or 4))
     chunk_bytes = chunk_mb * 1024 * 1024
     timeout = max(5, int(cfg.get("asr_download_timeout", 60) or 60))
     total_bytes = _probe_remote_size(url, timeout)
