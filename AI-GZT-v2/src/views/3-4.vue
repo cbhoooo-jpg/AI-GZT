@@ -134,6 +134,17 @@
           <input class="box-input-qqtss" type="text" placeholder="请输入内容" v-model.number="config.tool_output.audio_static_frame_interval" />
           <p class="box-p-hqhlb">画面静止但有人讲解时的抽帧间隔；0=跟随帧率，1.0=每秒1帧</p>
         </div>
+        <h2 class="box-h2-3af74">语音识别模型</h2>
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">模型状态</p>
+          <p class="box-p-hqhlb">{{ asrStatusText }}</p>
+          <div style="display: flex; align-items: center; gap: 12px; margin-top: 8px;">
+            <button class="box-button-pv1yq" type="button" :disabled="asrBusy" @click="handleAsrDownload">下载</button>
+            <button class="box-button-pv1yq" type="button" :disabled="asrBusy || !asrInstalled" @click="handleAsrRemove">删除</button>
+          </div>
+          <p v-if="asrMsg" class="box-p-hqhlb" :style="{ color: asrErr ? '#f53f3f' : '#00b42a' }">{{ asrMsg }}</p>
+          <p class="box-p-hqhlb">首次使用语音识别前需下载模型（约 939 MB），下载耗时较长；下载过程中请勿关闭程序，进度每秒刷新</p>
+        </div>
       </div>
     </div>
   </div>
@@ -142,7 +153,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, onUnmounted } from 'vue'
 import { get, post } from '@/api/request'
 import LayoutPageO0x2f from '@/layouts/LayoutPageO0x2f.vue'
 import Layout4 from '@/layouts/Layout4.vue'
@@ -226,7 +237,143 @@ async function saveConfig() {
   }
 }
 
-onMounted(loadConfig)
+// ==================== 语音识别模型管理（AUDIO-READ-001 阶段 3B） ====================
+// 后端接口 POST /api/asr/model，action = status（查状态）/ download（下载）/ remove（删除）
+// 注意:download 是 939MB 级重活，后端虽已 asyncio.to_thread 丢线程池，但 HTTP 请求仍会一直挂到
+// 下载结束才返回 → 前端「点了就发、不等待」，进度靠每秒轮询 status 的 part_mb 取得（不引 SSE）。
+interface AsrStatus {
+  ok?: boolean
+  installed?: boolean
+  size_mb?: number
+  expected_mb?: number
+  part_mb?: number
+  vad_installed?: boolean
+  version?: string
+  sha256_ok?: boolean | null
+  message?: string
+}
+
+const asrStatus = ref<AsrStatus>({})
+const asrStatusText = ref('未下载')
+const asrInstalled = ref(false)
+const asrBusy = ref(false)
+const asrMsg = ref('')
+const asrErr = ref(false)
+let asrMsgTimer: ReturnType<typeof setTimeout> | null = null
+let asrPollTimer: ReturnType<typeof setInterval> | null = null
+
+/** 显示模型管理结果提示；同一时刻只保留最新一条，4 秒自动消失 */
+function showAsrMsg(text: string, isErr: boolean) {
+  asrMsg.value = text
+  asrErr.value = isErr
+  if (asrMsgTimer) clearTimeout(asrMsgTimer)
+  asrMsgTimer = setTimeout(() => { asrMsg.value = '' }, 4000)
+}
+
+/** 依据后端 status 结果刷新状态文字:未下载 / 已下载（X MB）/ 下载中（已下 X MB） */
+function applyAsrStatus(s: AsrStatus) {
+  asrStatus.value = s || {}
+  asrInstalled.value = !!s.installed
+  if (s.installed) {
+    asrStatusText.value = `已下载（${Number(s.size_mb || 0)} MB）`
+  } else if (Number(s.part_mb || 0) > 0) {
+    asrStatusText.value = `下载中（已下 ${Number(s.part_mb || 0)} MB）`
+  } else {
+    asrStatusText.value = '未下载'
+  }
+}
+
+/** 查询一次模型状态；下载中则维持轮询，否则停表 */
+async function loadAsrStatus() {
+  try {
+    const data = await post<AsrStatus>('/api/asr/model', { action: 'status' })
+    applyAsrStatus(data || {})
+    const downloading = !asrInstalled.value && Number(asrStatus.value.part_mb || 0) > 0
+    if (downloading) {
+      if (!asrPollTimer) startAsrPolling()
+    } else {
+      stopAsrPolling()
+    }
+  } catch (e) {
+    console.error('查询语音识别模型状态失败:', e)
+    stopAsrPolling()
+  }
+}
+
+/** 启动 1 秒/次 轮询（不用 SSE，避免长连接复杂度） */
+function startAsrPolling() {
+  if (asrPollTimer) clearInterval(asrPollTimer)
+  asrPollTimer = setInterval(loadAsrStatus, 1000)
+}
+
+/** 停止轮询（下载完成 / 页面卸载 / 查询异常时调用） */
+function stopAsrPolling() {
+  if (asrPollTimer) {
+    clearInterval(asrPollTimer)
+    asrPollTimer = null
+  }
+}
+
+/** 下载模型:必须先二次确认（防误触真下 939MB），点击后立即开始轮询进度 */
+async function handleAsrDownload() {
+  if (asrInstalled.value) {
+    showAsrMsg('模型已下载，无需重复下载', true)
+    return
+  }
+  if (asrBusy.value) return
+  const okConfirm = window.confirm('即将下载语音识别模型（约 939 MB），下载耗时较长并占用带宽，确认继续？')
+  if (!okConfirm) return
+  asrBusy.value = true
+  showAsrMsg('已开始下载，请等待…', false)
+  startAsrPolling()
+  try {
+    // 不 await 下载完成:该请求会一直挂到下载结束（可能几十分钟），只要求它跑起来即可。
+    // 超时给到 24 小时，避免前端 AbortController 提前中断请求（后端下载仍会继续，仅是前端断开）。
+    post('/api/asr/model', { action: 'download' }, 86400000).catch((e) => {
+      const msg = e instanceof Error ? e.message : String(e)
+      showAsrMsg(`下载失败:${msg}`, true)
+      asrBusy.value = false
+      loadAsrStatus()
+    })
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e)
+    showAsrMsg(`下载请求失败:${msg}`, true)
+    asrBusy.value = false
+    stopAsrPolling()
+  }
+}
+
+/** 删除模型:同样二次确认，删除后刷新状态 */
+async function handleAsrRemove() {
+  if (asrBusy.value) return
+  const okConfirm = window.confirm('确认删除已下载的语音识别模型？删除后需重新下载才能使用语音识别。')
+  if (!okConfirm) return
+  asrBusy.value = true
+  try {
+    const data = await post<Record<string, any>>('/api/asr/model', { action: 'remove' })
+    showAsrMsg(String(data?.message || '已删除'), false)
+    await loadAsrStatus()
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e)
+    showAsrMsg(`删除失败:${msg}`, true)
+    await loadAsrStatus()
+  } finally {
+    asrBusy.value = false
+  }
+}
+
+onMounted(() => {
+  loadConfig()
+  // 页面加载时先查一次模型状态，把卡片初始化成真实状态（未下载 / 已下载 / 下载中）
+  loadAsrStatus()
+})
+
+onUnmounted(() => {
+  // 离开页面必须清掉定时器，避免后台继续轮询造成无谓请求
+  stopAsrPolling()
+  if (asrMsgTimer) clearTimeout(asrMsgTimer)
+  if (saveMsgTimer) clearTimeout(saveMsgTimer)
+})
 </script>
 
 <style scoped>
@@ -290,12 +437,11 @@ onMounted(loadConfig)
   width: 100%;
   min-height: 40px;
   justify-content: space-between;
-  /* 标题栏吸顶:参考页 3.vue 的标题栏位于滚动区内部且无 sticky（实测会随内容滚走），
-     玲珑明确要求「标题与保存按钮固定可见」，故在此补 sticky。
-     显式声明背景色，否则滚动内容会从标题下方透出。*/
-  position: sticky;
-  top: 0;
-  z-index: 2;
+  /* 标题栏跟随滚动，严格对齐参考页 3.vue:
+     参考页 .box-div-clw05（L565）无 position:sticky，标题与「保存配置」按钮
+     均位于滚动区 .box-div-09npd 内部，随内容一起滚动。
+     本轮撤销先前的吸顶（sticky）加固，避免标题压住下方内容造成穿模。
+     背景色保留（无害），供标题行遮挡滚动内容时使用。*/
   background-color: #ffffff;
   border-top-left-radius: 6px;
   border-top-right-radius: 6px;

@@ -27,6 +27,12 @@ class ToolTemplateManager:
             "required_params": ["path"],
             "structure": {"__template_version": TEMPLATE_VERSION, "name": "read_media", "parameters": {"path": "", "start": "", "duration": ""}}
         },
+        # 语音识别模型管理工具（阶段3B）:status 查状态 / download 下载 / remove 删除
+        # action: 操作类型；模型路径/下载源/分块/校验哈希全部走 media_reader.MEDIA_DEFAULTS 配置，工具层不硬编码
+        "asr_model_manager": {
+            "required_params": ["action"],
+            "structure": {"__template_version": TEMPLATE_VERSION, "name": "asr_model_manager", "parameters": {"action": ""}}
+        },
         "edit_file": {
             "required_params": ["file_name", "operation", "gzt_anchor", "gzt_newtext"],
             "structure": {"__template_version": TEMPLATE_VERSION, "name": "edit_file", "parameters": {"file_name": "", "operation": "", "gzt_anchor": "", "gzt_newtext": ""}}

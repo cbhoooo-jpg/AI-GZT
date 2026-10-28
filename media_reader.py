@@ -79,6 +79,17 @@ MEDIA_DEFAULTS: Dict[str, Any] = {
     #      设为 1.0 退化为旧行为；设为 <=0 表示不特殊处理，跟随 video_frames_per_second。
     #      全新键，用户 config.json 无旧值，故**不纳入 _LEGACY_MEDIA_MIGRATION**（加了会误迁移自定义值）。
     "audio_static_frame_interval": 2.0,             # 静止+有声段抽帧间隔（秒）
+    # ===== 语音识别（ASR）模型管理参数（AUDIO-READ-001 阶段 3B 新增）=====
+    # 说明:以下 6 项均为全新键，用户 config.json 里不存在旧值，故不纳入 _LEGACY_MEDIA_MIGRATION。
+    #      模型文件不随安装包分发，由 asr_manager 按需下载（主包体积不涨）。
+    # ⚠️ 风险提示:asr_model_url 采用 ModelScope 官方 resolve 地址，尚未验证 302 跳转 CDN 是否可直连；
+    #    首次真实下载前请人工确认可访问性（见阶段3B执行步骤文件风险表第 1 条）。
+    "asr_model_dir": "",                            # 模型目录（留空=自动解析；安装版<EXE目录>/models/asr/sensevoice-small，源码版<项目根>/models/asr/sensevoice-small）
+    "asr_model_url": "https://modelscope.cn/models/iic/SenseVoiceSmall/resolve/master/model.pt",  # 模型下载地址（官方 ModelScope，302 跳转未验证）
+    "asr_model_sha256": "",                         # 期望的模型 SHA256（留空=跳过校验；首次真实下载后 download() 会回传实际值，建议回填）
+    "asr_chunk_size_mb": 4,                         # 分块下载大小（MB，每块 flush+fsync，断点续传以块为粒度）
+    "asr_download_timeout": 60,                     # 单块下载超时（秒）
+    "asr_auto_download": False,                     # 模型缺失时是否自动下载（默认关，由用户显式确认后再下）
 }
 
 
@@ -1263,6 +1274,48 @@ def _safe_remove(path: str) -> None:
         pass
 
 
+def _build_asr_hint(cfg: Dict[str, Any]) -> str:
+    """
+    构造语音识别缺失引导文案（AUDIO-READ-001 阶段 3B）
+
+    文案严格对齐实施方案第三节「引导式降级」原文，不做自由发挥。
+    返回空串的情形（不污染正常报告）:
+        - audio_enabled=false（用户主动关闭音轨读取，不该提示下载）
+        - 主模型 model.pt 与 fsmn_vad 配套模型均已就位
+
+    :param cfg: 媒体配置字典（来自 get_media_config）
+    :return: 多行引导文案；无需提示时为空串
+    """
+    if not bool(cfg.get("audio_enabled", True)):
+        return ""
+    # 延迟导入:asr_manager 只做文件管理，不引入 funasr 等重型依赖
+    try:
+        import asr_manager
+        st = asr_manager.status()
+    except Exception as e:
+        return f"语音识别: ⚠️ 模型状态检查失败（{e}），请到设置页查看"
+    if st.get("installed") and st.get("vad_installed"):
+        return ""
+
+    model_dir = str(st.get("model_dir") or "")
+    if not st.get("installed"):
+        cur_state = "目录不存在" if not os.path.isdir(model_dir) else "目录存在但缺少 model.pt"
+    else:
+        cur_state = "主模型已就位，但缺少 fsmn_vad 配套模型"
+    lines = [
+        "语音识别: ⚠️ 未启用 — 本地未找到语音模型",
+        "  模型名: SenseVoiceSmall（约 892.9 MB，中文优化，比 whisper 快约 15 倍）",
+        "  配套模型: fsmn_vad 语音端点检测（1.6 MB，防静音段幻觉，必装）",
+        "  依赖包: funasr / onnxruntime / av / soundfile / kaldiio（合计约 44.3 MB）",
+        f"  安装位置: {model_dir}",
+        f"  当前状态: {cur_state}",
+        "  → 如需转写语音，请告诉我\"下载语音模型\"，我会向你确认后执行下载",
+        "  → 或打开 设置 → 语音识别 → 下载模型",
+        "本次仅提供画面帧，未包含语音内容。",
+    ]
+    return "\n".join(lines)
+
+
 def _analyze_audio_route(ffmpeg_path: str, ffprobe_path: str, video_path: str,
                          start_sec: float, window_sec: float,
                          cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -1296,6 +1349,8 @@ def _analyze_audio_route(ffmpeg_path: str, ffprobe_path: str, video_path: str,
         "channels": 0,
         "sample_rate": 0,
         "duration": 0.0,
+        # 语音识别缺失引导文案（AUDIO-READ-001 阶段 3B）:模型就位时为空串，不污染报告
+        "asr_hint": "",
     }
 
     # 总开关关闭 → 直接返回（不探测、不提取、不检测），画面抽帧行为与改造前完全一致
@@ -1324,6 +1379,9 @@ def _analyze_audio_route(ffmpeg_path: str, ffprobe_path: str, video_path: str,
     result["channels"] = max(1, int(cfg.get("audio_channels", 1)) or 1)
     result["sample_rate"] = max(8000, int(cfg.get("audio_sample_rate", 16000)) or 16000)
     result["audio_line"] = _format_audio_line(result)
+    # 步骤 2.5:语音识别模型状态（AUDIO-READ-001 阶段 3B）
+    # 铁律:只查状态 + 生成引导文案，绝不在此下载（下载必须用户显式确认）
+    result["asr_hint"] = _build_asr_hint(cfg)
 
     # ---- 步骤 3:提取窗口内音轨 ----
     keep_temp = bool(cfg.get("audio_keep_temp", False))
@@ -1491,6 +1549,8 @@ def extract_video_frames(
         "speech_segments": speech_segments,
         "error": str(audio_info.get("error") or ""),
         "kept_temp": str(audio_info.get("kept_temp") or ""),
+        # 语音识别缺失引导文案（阶段 3B）:模型就位时为空串，调用方可据此判断是否需要提示用户
+        "asr_hint": str(audio_info.get("asr_hint") or ""),
     }
 
     # 3. 停滞段扫描（失败不阻断，退化全窗口活动）
@@ -1677,6 +1737,9 @@ def extract_video_frames(
         # 绝不把"没检测"说成"无静音"（那会被误读成整段都有人讲话）
         _format_silence_line(silence_segments, window_sec,
                              detected=bool(audio_info.get("silence_ok"))),
+        # 语音识别引导（AUDIO-READ-001 阶段 3B）:仅在「有音轨且模型未就位」时非空，
+        # 模型已安装或音轨关闭时不输出，避免污染正常报告。
+        *([str(audio_info.get("asr_hint"))] if audio_info.get("asr_hint") else []),
         ("坏帧检测: " + ("发现 %d 处黑帧（时间点: %s）" % (
             len(black_segs), "；".join([f"{b['start']}-{b['end']}s" for b in black_segs]))
         ) if black_segs else ("坏帧检测: 无" if black_res.get("ok") else

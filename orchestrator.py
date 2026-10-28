@@ -2066,6 +2066,28 @@ def _execute_tool_sync(tool_name: str, params: Dict[str, Any], session_id: str) 
                         f"💡 支持图片（jpg/png/webp/gif/bmp 等）与视频（mp4/mov/mkv 等）；其他文件请改用 read_file 按文本读取。")
             except Exception as e:
                 return f"❌ 媒体读取异常:{_media_arg}（绝对路径:{_media_path}），错误:{e}"
+        elif tool_name == "asr_model_manager":
+            # 语音识别模型管理（阶段3B）:status 查状态 / download 下载 / remove 删除
+            # 与主控 api_server.py 的 asr_model_manager 分支同源；配置读取 asr_manager → media_reader.MEDIA_DEFAULTS，此处不硬编码
+            _asr_action = str(params.get("action", "") or "").strip().lower()
+            if _asr_action not in ("status", "download", "remove"):
+                return "❌ 参数错误:asr_model_manager 的 action 必须是 status / download / remove 之一"
+            try:
+                import asr_manager as _asr
+                if _asr_action == "status":
+                    _asr_res = _asr.status()
+                elif _asr_action == "download":
+                    _asr_res = _asr.download()
+                else:
+                    _asr_res = _asr.remove()
+                _asr_ok = bool(_asr_res.get("ok"))
+                _asr_msg = f"{'✅' if _asr_ok else '⚠️'} 语音识别模型{_asr_action}:{_asr_res.get('message') or ''}"
+                _api.add_operation_log("模型管理", _asr_msg)
+                return _asr_msg
+            except Exception as e:
+                _asr_err = f"❌ 语音识别模型操作异常（{_asr_action}）:{e}"
+                _api.add_operation_log("模型管理", _asr_err, "error")
+                return _asr_err
         elif tool_name == "rag_search":
             query = str(params.get("query", "") or "").strip()
             cp = _api.CURRENT_PROJECT
