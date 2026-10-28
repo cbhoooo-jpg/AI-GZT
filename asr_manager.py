@@ -296,16 +296,26 @@ def download(progress_cb: Optional[Callable[[int, int], None]] = None) -> Dict[s
         downloaded = os.path.getsize(part_file) if os.path.isfile(part_file) else 0
         if total_bytes > 0 and downloaded >= total_bytes:
             break
-        end = downloaded + chunk_bytes - 1
-        if total_bytes > 0 and end > total_bytes - 1:
-            end = total_bytes - 1
-        req = urllib.request.Request(
-            url,
-            headers={
-                "Range": f"bytes={downloaded}-{end}",
-                "User-Agent": "AI-GZT/asr_manager",
-            },
-        )
+        if total_bytes > 0:
+            end = downloaded + chunk_bytes - 1
+            if end > total_bytes - 1:
+                end = total_bytes - 1
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "Range": f"bytes={downloaded}-{end}",
+                    "User-Agent": "AI-GZT/asr_manager",
+                },
+            )
+        else:
+            # 总大小未知（服务器既不给 Content-Length 也不给 Content-Range）时必须不带 Range:
+            # chunk_bytes 有上限，带 Range 只会拿回一块（如 8MB），拼出来必然是残缺文件，
+            # 且未配置 asr_model_sha256 时无哈希兜底，会把坏文件当成完整模型落盘。
+            # 改为不带 Range 直接要全量，响应仍按 1MB 流式写盘，不会爆内存。
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "AI-GZT/asr_manager"},
+            )
         try:
             resp = urllib.request.urlopen(req, timeout=timeout)
         except urllib.error.HTTPError as e:
@@ -374,7 +384,8 @@ def download(progress_cb: Optional[Callable[[int, int], None]] = None) -> Dict[s
                 "size_mb": round(downloaded / 1048576.0, 1),
             }
 
-        # 总大小未知时，单次全量响应即视为完成
+        # 总大小未知:上面已改为不带 Range 的全量请求，本轮响应写完即文件完整，
+        # 此时 break 不会落残缺文件（若 .part 有残留，上面的 code==200 分支会先清空重下）。
         if total_bytes <= 0:
             break
 

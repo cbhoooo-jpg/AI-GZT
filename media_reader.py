@@ -1379,9 +1379,9 @@ def _analyze_audio_route(ffmpeg_path: str, ffprobe_path: str, video_path: str,
     result["channels"] = max(1, int(cfg.get("audio_channels", 1)) or 1)
     result["sample_rate"] = max(8000, int(cfg.get("audio_sample_rate", 16000)) or 16000)
     result["audio_line"] = _format_audio_line(result)
-    # 步骤 2.5:语音识别模型状态（AUDIO-READ-001 阶段 3B）
-    # 铁律:只查状态 + 生成引导文案，绝不在此下载（下载必须用户显式确认）
-    result["asr_hint"] = _build_asr_hint(cfg)
+    # 步骤 2.5 已移至步骤 3 提取成功之后（AUDIO-READ-001 阶段 3B 收尾补丁）:
+    # asr_hint 原本在提取前生成，音轨提取失败提前 return 时仍会输出「模型未下载，建议下载」，
+    # 把用户引向错误方向（真正原因是提取失败，不是缺模型）。移到提取成功之后再生成，提取失败即不带该引导。
 
     # ---- 步骤 3:提取窗口内音轨 ----
     keep_temp = bool(cfg.get("audio_keep_temp", False))
@@ -1395,6 +1395,10 @@ def _analyze_audio_route(ffmpeg_path: str, ffprobe_path: str, video_path: str,
             result["error"] = err or "音轨提取失败"
             return result
         result["extract_ok"] = True
+        # 步骤 3.5:语音识别模型状态（AUDIO-READ-001 阶段 3B 收尾补丁）
+        # 放在提取成功之后:提取失败已在上方提前 return，不会带出误导性的「模型未下载」引导。
+        # 铁律:只查状态 + 生成引导文案，绝不在此下载（下载必须用户显式确认）。
+        result["asr_hint"] = _build_asr_hint(cfg)
 
         # ---- 步骤 4:静音检测（失败只标 silence_ok=False，不影响其它字段） ----
         threshold = float(cfg.get("audio_silence_threshold", -30))

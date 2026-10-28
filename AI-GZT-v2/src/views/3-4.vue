@@ -329,12 +329,19 @@ async function handleAsrDownload() {
   try {
     // 不 await 下载完成:该请求会一直挂到下载结束（可能几十分钟），只要求它跑起来即可。
     // 超时给到 24 小时，避免前端 AbortController 提前中断请求（后端下载仍会继续，仅是前端断开）。
-    post('/api/asr/model', { action: 'download' }, 86400000).catch((e) => {
-      const msg = e instanceof Error ? e.message : String(e)
-      showAsrMsg(`下载失败:${msg}`, true)
-      asrBusy.value = false
-      loadAsrStatus()
-    })
+    post('/api/asr/model', { action: 'download' }, 86400000)
+      .then(() => {
+        // 下载请求正常返回 = 后端下载流程已结束（无论成功还是失败都会返回）:
+        // 必须在这里复位 asrBusy，否则 asrBusy 永远为 true → 下载/删除按钮永久禁用，只能刷新页面才能恢复。
+        asrBusy.value = false
+        loadAsrStatus()
+      })
+      .catch((e) => {
+        const msg = e instanceof Error ? e.message : String(e)
+        showAsrMsg(`下载失败:${msg}`, true)
+        asrBusy.value = false
+        loadAsrStatus()
+      })
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e)
     showAsrMsg(`下载请求失败:${msg}`, true)
