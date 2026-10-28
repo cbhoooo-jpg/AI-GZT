@@ -1302,15 +1302,17 @@ def _build_asr_hint(cfg: Dict[str, Any]) -> str:
         cur_state = "目录不存在" if not os.path.isdir(model_dir) else "目录存在但缺少 model.pt"
     else:
         cur_state = "主模型已就位，但缺少 fsmn_vad 配套模型"
+    # 下载链接:优先取配置中心 asr_model_url；未配置时给出明确占位说明（不静默留空）
+    download_url = str(cfg.get("asr_model_url") or "").strip() or "（未配置下载地址，请在配置中心填写 asr_model_url）"
     lines = [
-        "语音识别: ⚠️ 未启用 — 本地未找到语音模型",
+        "语音识别: ⚠️ 未启用 — 请向用户说明:当前未安装音频模型，无法识别音频内容",
         "  模型名: SenseVoiceSmall（约 892.9 MB，中文优化，比 whisper 快约 15 倍）",
         "  配套模型: fsmn_vad 语音端点检测（1.6 MB，防静音段幻觉，必装）",
         "  依赖包: funasr / onnxruntime / av / soundfile / kaldiio（合计约 44.3 MB）",
+        f"  下载链接: {download_url}",
         f"  安装位置: {model_dir}",
         f"  当前状态: {cur_state}",
-        "  → 如需转写语音，请告诉我\"下载语音模型\"，我会向你确认后执行下载",
-        "  → 或打开 设置 → 语音识别 → 下载模型",
+        "  → 请在系统配置页面中的「工具配置」页面点击「下载」按钮下载相应的模型文件",
         "本次仅提供画面帧，未包含语音内容。",
     ]
     return "\n".join(lines)

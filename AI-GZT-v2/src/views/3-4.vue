@@ -135,15 +135,24 @@
           <p class="box-p-hqhlb">画面静止但有人讲解时的抽帧间隔；0=跟随帧率，1.0=每秒1帧</p>
         </div>
         <h2 class="box-h2-3af74">语音识别模型</h2>
+        <!-- 状态行:与同页其他卡片同构（标签 134px + 内容），避免元素过多挤压按钮 -->
         <div class="box-div-9xxtb">
           <p class="box-p-x6fww">模型状态</p>
           <p class="box-p-hqhlb">{{ asrStatusText }}</p>
-          <div style="display: flex; align-items: center; gap: 12px; margin-top: 8px;">
-            <button class="box-button-pv1yq" type="button" :disabled="asrBusy" @click="handleAsrDownload">下载</button>
-            <button class="box-button-pv1yq" type="button" :disabled="asrBusy || !asrInstalled" @click="handleAsrRemove">删除</button>
+        </div>
+        <!-- 操作行:标签 + 按钮组 + 说明，与同页其他卡片同构（共 3 个元素） -->
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">模型操作</p>
+          <div style="display: flex; align-items: center; gap: 12px;">
+            <button class="box-button-pv1yq" style="white-space: nowrap; flex-shrink: 0;" type="button" :disabled="asrBusy" @click="handleAsrDownload">下载</button>
+            <button class="box-button-pv1yq" style="white-space: nowrap; flex-shrink: 0;" type="button" :disabled="asrBusy || !asrInstalled" @click="handleAsrRemove">删除</button>
           </div>
-          <p v-if="asrMsg" class="box-p-hqhlb" :style="{ color: asrErr ? '#f53f3f' : '#00b42a' }">{{ asrMsg }}</p>
           <p class="box-p-hqhlb">首次使用语音识别前需下载模型（约 939 MB），下载耗时较长；下载过程中请勿关闭程序，进度每秒刷新</p>
+        </div>
+        <!-- 执行结果行:仅在 asrMsg 非空时显示 -->
+        <div class="box-div-9xxtb" v-if="asrMsg">
+          <p class="box-p-x6fww">执行结果</p>
+          <p class="box-p-hqhlb" :style="{ color: asrErr ? '#f53f3f' : '#00b42a' }">{{ asrMsg }}</p>
         </div>
       </div>
     </div>
