@@ -124,9 +124,12 @@ tasks_config.json
 !项目文档/说明文档/AI智能助手功能清单.md
 !项目文档/说明文档/AI智能助手项目完整报告.md
 !项目文档/说明文档/AI智能助手-工作台架构说明（对外版）.md
-# ===== CLEANUP-001（2026-10-29）=====
-# ASR 模型权重目录（228MB，体积过大不进仓库；由 tools/_download_models.py 下载重建）
-models/
+# ===== CLEANUP-001 / CLEANUP-003（2026-10-29）=====
+# ASR 模型权重:仅排除「配置页可下载」的文件（asr_manager.ASR_FILES 清单）
+#   model.int8.onnx 228MB / tokens.txt 0.3MB → 用户点下载即得，不进仓库
+# silero_vad.int8.onnx 0.2MB 不在下载清单（安装版随包内置、源码版已落盘）→ 必须进仓库
+models/asr/sensevoice-small/model.int8.onnx
+models/asr/sensevoice-small/tokens.txt
 # ASR 模型发布信息 API 缓存（918KB，运行时拉取，可重建）
 gh_asr.json
 # TTS/ASR 冒烟测试临时产物（可重新生成）
