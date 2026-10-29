@@ -81,7 +81,29 @@
           <div v-else style="color: #e6a23c; font-size: 14px;">
             ⚠️ 向量检索功能已禁用，当前仅保留元数据记忆。依赖与模型文件均已就绪，但模型加载失败，请查看日志后重启程序。
           </div>
-          <button class="box-button-0p8ps" type="button" @click="checkVectorEnv" :disabled="vectorEnvLoading" style="align-self: flex-start; margin-top: 4px;">{{ vectorEnvLoading ? '检测中…' : '重新检测' }}</button>
+          <!-- 阶段 D-6（PACK-SLIM-001）:用户要求模型名并入按钮行，第二行取消，页面更紧凑。
+               结构:第一行 [重新检测][下载] + 模型名灰色小字 + 右侧状态文字(margin-left:auto) / 第二行(仅下载中) 进度条。
+               对齐机制:两按钮同级、共用 .box-button-0p8ps（height:32px; padding:6px 16px），天然同高同排，不手算 padding。
+               窄窗兜底:容器 flex-wrap: wrap，各子项 white-space: nowrap，放不下时换行、绝不重叠溢出。 -->
+          <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 4px; padding-top: 12px; border-top: 1px solid #e5e6eb;">
+            <button class="box-button-0p8ps" type="button" @click="checkVectorEnv" :disabled="vectorEnvLoading" style="white-space: nowrap; flex-shrink: 0;">{{ vectorEnvLoading ? '检测中…' : '重新检测' }}</button>
+            <button
+              class="box-button-0p8ps"
+              style="white-space: nowrap; flex-shrink: 0; min-width: 84px;"
+              type="button"
+              :disabled="gteBusy || gteInstalled || gteDownloading"
+              @click="handleGteDownload"
+            >{{ gteInstalled ? '已安装' : (gteDownloading ? '下载中' : '下载') }}</button>
+            <!-- 阶段 D-6（PACK-SLIM-001）:模型名并入第一行，紧跟按钮右侧（gap 12px 自然间距）；nowrap + flex-shrink:0 保证不被压扁 -->
+            <span style="font-size: 12px; color: #86909c; line-height: 1.6; white-space: nowrap; flex-shrink: 0;">记忆检索模型（gte-small-zh）</span>
+            <!-- 三态状态文字由前端状态推导，不依赖后端 message 文案差异；margin-left:auto 贴到同一行最右侧 -->
+            <span style="margin-left: auto; font-size: 13px; color: #86909c; line-height: 1.6; white-space: nowrap;">{{ gteInstalled ? '已就位（约 ' + gteSizeText + '）' : (gteDownloading ? '下载中（' + gteProgress + '%）' : '未下载（约 ' + gteSizeText + '）') }}</span>
+          </div>
+          <!-- 进度条独立成行、位于横排下方:行内右侧已被状态文字占用，塞进去会撑破一行；独立成行可给足宽度 -->
+          <div v-if="gteDownloading" style="width: 100%; height: 6px; background: #e5e6eb; border-radius: 3px; overflow: hidden; margin-top: 8px;">
+            <div :style="{ width: gteProgress + '%', height: '100%', background: 'var(--primary)', transition: 'width 0.3s' }"></div>
+          </div>
+          <p v-if="gteMsg" :style="{ margin: '8px 0 0', fontSize: '14px', color: gteErr ? '#f53f3f' : '#00b42a' }">{{ gteMsg }}</p>
         </div>
       </div>
     </div>
@@ -91,7 +113,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, onUnmounted } from 'vue'
 import { get, post } from '@/api/request'
 import LayoutPageO0x2f from '@/layouts/LayoutPageO0x2f.vue'
 import Layout4 from '@/layouts/Layout4.vue'
@@ -168,9 +190,172 @@ async function checkVectorEnv() {
   }
 }
 
+// ==================== 记忆检索模型按需下载（PACK-SLIM-001 阶段 D-2） ====================
+// 由配置页 3-4.vue 迁移至此:与「向量环境检索检测」合并展示，用户看完检测状态可直接下载。
+// 接口:GET /api/tools/status（后端返回全部工具，本页按 name==='gte-small-zh' 过滤，
+// 避免为 ffmpeg 白耗请求；配置页 3-4.vue 反向只查 ffmpeg） / POST /api/tools/download。
+// 字段与 asr_manager.status() 一致，统一走 @/api/request 的 get/post，不写裸 fetch。
+interface ToolStatus {
+  name?: string
+  installed?: boolean
+  expected_size?: number
+  downloaded_bytes?: number
+  progress_percent?: number
+  downloading?: boolean
+  message?: string
+}
+
+/** 本页唯一关心的工具（另一个 ffmpeg 卡留在配置页 3-4.vue，两页各查各的） */
+const GTE_TOOL_NAME = 'gte-small-zh'
+
+const gteInstalled = ref(false)
+const gteDownloading = ref(false)
+const gteProgress = ref(0)
+const gteDownloadedBytes = ref(0)
+const gteSizeText = ref('未知大小')
+const gteMessage = ref('')
+/** 本次点击是否已发出（按钮防连点，与后端 downloading 是两个维度） */
+const gteBusy = ref(false)
+const gteMsg = ref('')
+const gteErr = ref(false)
+let gteMsgTimer: ReturnType<typeof setTimeout> | null = null
+let gtePollTimer: ReturnType<typeof setInterval> | null = null
+
+// 轮询双保护（与配置页 3-4.vue 完全一致）:
+// 后端下载失败会保留 .part 供续传 → downloading 恒为 true → 前端无限轮询、UI 永远「下载中」。
+/** 最大轮询次数（2 秒/次，300 次 ≈ 10 分钟） */
+const GTE_POLL_MAX_TIMES = 300
+/** 连续停滞阈值（已下载字节连续 5 次无增长，2 秒/次 = 10 秒） */
+const GTE_STALL_MAX_TIMES = 5
+let gtePollCount = 0
+/** 上一次已下载字节快照（-1 表示未建立基线，首轮不计入停滞） */
+let gteLastBytes = -1
+let gteStallCount = 0
+
+/** 字节转人类可读（与 3-4.vue 同口径） */
+function gteHumanSize(bytes?: number): string {
+  const n = Number(bytes || 0)
+  if (n <= 0) return '未知大小'
+  if (n >= 1024 * 1024 * 1024) return `${(n / 1024 / 1024 / 1024).toFixed(1)} GB`
+  return `${(n / 1024 / 1024).toFixed(1)} MB`
+}
+
+/** 页内提示，4 秒自动消失（沿用本页既有「页内文字」风格，不引 UI 库） */
+function showGteMsg(text: string, isErr: boolean) {
+  gteMsg.value = text
+  gteErr.value = isErr
+  if (gteMsgTimer) clearTimeout(gteMsgTimer)
+  gteMsgTimer = setTimeout(() => { gteMsg.value = '' }, 4000)
+}
+
+/** 查询一次状态（按工具名过滤，只取 gte-small-zh） */
+async function loadGteStatus() {
+  try {
+    const data = await get<{ tools?: ToolStatus[] }>('/api/tools/status')
+    const list = (data && data.tools) || []
+    const s = list.find((x) => String(x.name || '') === GTE_TOOL_NAME)
+    if (s) {
+      gteInstalled.value = !!s.installed
+      gteDownloading.value = !!s.downloading
+      gteProgress.value = Number(s.progress_percent || 0)
+      gteDownloadedBytes.value = Number(s.downloaded_bytes || 0)
+      gteSizeText.value = gteHumanSize(s.expected_size)
+      gteMessage.value = String(s.message || '')
+    }
+    // 已就位或已不在下载态 → 停表并重置停滞基线，避免下次误判
+    if (gteInstalled.value || !gteDownloading.value) {
+      stopGtePolling()
+      gteStallCount = 0
+      gteLastBytes = -1
+    }
+  } catch (e) {
+    console.error('查询记忆检索模型状态失败:', e)
+    stopGtePolling()
+  }
+}
+
+/** 启动 2 秒/次轮询（下载耗时较长，2 秒足够，避免无谓请求） */
+function startGtePolling() {
+  if (gtePollTimer) clearInterval(gtePollTimer)
+  gtePollTimer = setInterval(async () => {
+    // 保护 1:最大轮询次数
+    gtePollCount += 1
+    if (gtePollCount > GTE_POLL_MAX_TIMES) {
+      stopGtePolling()
+      showGteMsg('下载状态查询超时（约 10 分钟），请刷新页面查看当前状态；若仍显示下载中，可点击「下载」按钮续传', true)
+      return
+    }
+    await loadGteStatus()
+    // 保护 2:进度停滞检测（仅在仍处下载态时生效）
+    if (gteInstalled.value || !gteDownloading.value) {
+      gteStallCount = 0
+      gteLastBytes = -1
+      return
+    }
+    const cur = Number(gteDownloadedBytes.value || 0)
+    if (gteLastBytes >= 0 && cur <= gteLastBytes) {
+      gteStallCount += 1
+    } else {
+      gteStallCount = 0
+    }
+    gteLastBytes = cur
+    if (gteStallCount >= GTE_STALL_MAX_TIMES) {
+      stopGtePolling()
+      showGteMsg('下载可能已中断（进度连续 10 秒无增长），可点击「下载」按钮续传，或刷新页面查看状态', true)
+    }
+  }, 2000)
+}
+
+/** 停止轮询（全部就位 / 页面卸载 / 查询异常时调用） */
+function stopGtePolling() {
+  if (gtePollTimer) {
+    clearInterval(gtePollTimer)
+    gtePollTimer = null
+  }
+}
+
+/** 触发下载:后端立即返回「已开始」态，真实进度靠轮询刷新 */
+async function handleGteDownload() {
+  if (gteInstalled.value) {
+    showGteMsg('记忆检索模型已安装，无需重复下载', true)
+    return
+  }
+  if (gteBusy.value || gteDownloading.value) return
+  gteBusy.value = true
+  try {
+    const started = await post<ToolStatus>('/api/tools/download', { name: GTE_TOOL_NAME })
+    showGteMsg('已开始下载记忆检索模型，请等待…', false)
+    // 首帧对齐:用返回值立刻把按钮切到「下载中」，避免用户以为点了没反应
+    if (started) {
+      gteDownloading.value = !!started.downloading
+      gteProgress.value = Number(started.progress_percent || 0)
+      gteMessage.value = String(started.message || gteMessage.value)
+    }
+    // 新一轮下载:清零计数与停滞基线，避免上一轮残留立即触发保护
+    gtePollCount = 0
+    gteStallCount = 0
+    gteLastBytes = -1
+    startGtePolling()
+  } catch (e) {
+    // 非 2xx（400 未知工具 / locked）由 request.ts 抛错，必须明确提示，不许静默
+    const msg = e instanceof Error ? e.message : String(e)
+    showGteMsg(`下载失败:${msg}`, true)
+  } finally {
+    gteBusy.value = false
+  }
+}
+
 onMounted(() => {
   loadConfig()
   checkVectorEnv()
+  // 页面挂载先拉一次模型下载状态，避免首屏显示「未下载」而后端其实已就位
+  loadGteStatus()
+})
+
+onUnmounted(() => {
+  // 离开页面必须清定时器，避免后台继续轮询造成无谓请求（内存泄漏防护）
+  stopGtePolling()
+  if (gteMsgTimer) clearTimeout(gteMsgTimer)
 })
 </script>
 
@@ -207,7 +392,12 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  min-height: 40px;
+  /* 阶段 D-3（PACK-SLIM-001）:修复内容溢出视口、底部不可达。
+     - min-height: 0px —— flex 子项默认 min-height:auto 不可压缩，会被内容撑高、溢出上传；
+     - overflow: auto —— 内容超出时在本容器内滚动，成为唯一内滚区（外层 .lc-frame 不再产生第二条滚动条）。
+     背景/阴影/圆角/内边距等其余声明保持不变。 */
+  min-height: 0px;
+  overflow: auto;
   background-color: #ffffff;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
   padding-top: 16px;

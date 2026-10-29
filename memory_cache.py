@@ -64,11 +64,25 @@ class MemoryCache:
                     else:
                         print("⚠️ 本地gte-small-zh模型不存在，自动加载轻量多语言向量模型（首次运行会自动下载缓存）")
                         model_path = 'paraphrase-multilingual-MiniLM-L12-v2'
-                self.encoder = SentenceTransformer(model_path, device='cpu')
-                # 动态获取向量维度，避免硬编码维度不匹配问题
-                test_vec = self.encoder.encode(["测试"])
-                self.index_dim = test_vec.shape[1]
-                print(f"✅ 向量模型加载完成，向量维度:{self.index_dim}")
+                # PACK-SLIM-001 阶段 A:权重缺失前置检查（仅针对本地目录，远程模型名必须放行）
+                # pytorch_model.bin 已从安装包排除改按需下载，缺失时 SentenceTransformer 抛 OSError。
+                # 提前判掉有三个目的:1) 快速失败，不必先加载 config/tokenizer 再抛；2) 明确告知
+                # "模型未下载"而非笼统的"加载失败"，用户知道去哪补；3) os.path.isdir 为假说明走的是
+                # 远程模型名 paraphrase-multilingual-MiniLM-L12-v2，必须放行，不能误伤回退逻辑。
+                # 路径解析逻辑本轮零改动，只在加载前插一道存在性判断。
+                _weight_files = ("pytorch_model.bin", "model.safetensors")
+                if os.path.isdir(model_path) and not any(
+                    os.path.isfile(os.path.join(model_path, _w)) for _w in _weight_files
+                ):
+                    print(f"⚠️ 向量模型权重缺失（{model_path} 下无 pytorch_model.bin），"
+                          f"记忆召回已降级为元数据记忆；如需语义召回请在配置页下载「记忆检索模型」")
+                    self.encoder = None
+                else:
+                    self.encoder = SentenceTransformer(model_path, device='cpu')
+                    # 动态获取向量维度，避免硬编码维度不匹配问题
+                    test_vec = self.encoder.encode(["测试"])
+                    self.index_dim = test_vec.shape[1]
+                    print(f"✅ 向量模型加载完成，向量维度:{self.index_dim}")
             except Exception as e:
                 print(f"❌ 向量模型加载失败:{str(e)}，记忆召回功能暂时不可用，其他功能正常")
                 self.encoder = None

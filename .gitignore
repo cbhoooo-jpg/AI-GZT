@@ -124,3 +124,12 @@ tasks_config.json
 !项目文档/说明文档/AI智能助手功能清单.md
 !项目文档/说明文档/AI智能助手项目完整报告.md
 !项目文档/说明文档/AI智能助手-工作台架构说明（对外版）.md
+# ===== CLEANUP-001（2026-10-29）=====
+# ASR 模型权重目录（228MB，体积过大不进仓库；由 tools/_download_models.py 下载重建）
+models/
+# ASR 模型发布信息 API 缓存（918KB，运行时拉取，可重建）
+gh_asr.json
+# TTS/ASR 冒烟测试临时产物（可重新生成）
+tools/_test_speech.wav
+tools/_tts_text.txt
+tools/_gen_tts.ps1

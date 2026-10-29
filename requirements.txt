@@ -60,6 +60,9 @@ regex==2023.12.25  # transformers文本处理硬依赖
 # transformers中文分词核心依赖，缺少会导致本地向量模型tokenizer加载失败
 sentencepiece==0.2.2
 numpy==1.26.4
+# 语音识别依赖（AUDIO-READ-001 阶段2·外置轨，源码版/全外置依赖版使用）
+# sherpa-onnx 自带 ONNX Runtime 静态库，无需额外安装 onnxruntime；体积约 18MB
+sherpa-onnx==2.0.1
 # PyInstaller打包工具依赖（build.py所需）
 pyinstaller==6.5.0
 pywin32-ctypes==0.2.2  # PyInstaller Windows平台硬依赖

@@ -47,7 +47,10 @@ data_files = [
 
 # 定义要打包的目录数据
 data_dirs = [
-    'static', 'plugins', 'plugin_templates', 'tools', 'gte-small-zh', 'bin',
+    # 阶段 E（PACK-SLIM-001）:'bin'（ffmpeg 314MB）不再打包，改由前端按需下载到 EXE 同级 bin/；
+    # 'gte-small-zh' 目录保留（config.json / tokenizer.json / vocab.txt 约 2MB 必须进包），
+    # 仅权重 pytorch_model.bin 由下方「阶段 E 权重清理」段从 dist 中删除（--add-data 无法按文件名排除）。
+    'static', 'plugins', 'plugin_templates', 'tools', 'gte-small-zh',
     'AI-GZT-v2/dist'  # 新前端构建产物（打包后落点: _internal/AI-GZT-v2/dist，与 api_server.py 的 _WEBAPP_DIST_DIR 一致，避免每次手动同步）
 ]
 
@@ -336,6 +339,38 @@ for doc_file in ['AI_GZT_User_Guide.md', 'THIRD_PARTY_LICENSES.md']:
         print(f"✅ 说明文档 [{doc_file}] 已复制到exe同级目录")
     else:
         print(f"⚠️  未找到源文档 [{doc_file}]，跳过复制")
+
+# === 阶段 E（PACK-SLIM-001）:打包后清理嵌入权重 ===
+# 依据实施方案 §阶段 A 用户拍板:gte-small-zh 目录结构保留（config/tokenizer/vocab 约 2MB 继续打包），
+# 只排除权重 pytorch_model.bin（59MB）。因 PyInstaller --add-data 按目录整体投递、
+# 无法在 add-data 层按文件名排除，故在此处（PyInstaller 完成之后、Inno Setup 编译之前）
+# 从 dist 产物中删除权重文件，确保安装包内不含 59MB 权重。
+# 删除失败不中断打包（仅告警），避免因权限/占用导致整个打包流程报废。
+_weight_rel_candidates = [
+    os.path.join('_internal', 'gte-small-zh', 'pytorch_model.bin'),  # 标准落点（目录 add-data 进 _internal）
+    os.path.join('gte-small-zh', 'pytorch_model.bin'),               # 兜底:万一布局变化落在 exe 同级
+]
+_removed_weight = False
+for _rel in _weight_rel_candidates:
+    _p = os.path.join(BASE_DIR, 'dist', 'AI_GZT_NoDeps', _rel)
+    if os.path.isfile(_p):
+        try:
+            _sz_mb = round(os.path.getsize(_p) / (1024 * 1024), 1)
+            os.remove(_p)
+            print(f"✅ 阶段E清理:已删除嵌入权重 {_rel}（{_sz_mb} MB）")
+            _removed_weight = True
+        except Exception as _e:
+            print(f"⚠️  阶段E清理:删除权重失败 {_p}，原因: {_e}")
+if not _removed_weight:
+    print("ℹ️  阶段E清理:dist 中未发现 pytorch_model.bin（源目录可能本就未放权重），无需删除")
+
+# 校验 gte-small-zh 目录仍有配置文件（防止误删导致记忆检索彻底不可用）
+_gte_check_dir = os.path.join(BASE_DIR, 'dist', 'AI_GZT_NoDeps', '_internal', 'gte-small-zh')
+if os.path.isdir(_gte_check_dir):
+    _cfg_ok = os.path.isfile(os.path.join(_gte_check_dir, 'config.json'))
+    print(f"✅ 阶段E校验:gte-small-zh 目录保留，config.json {'存在' if _cfg_ok else '缺失(需检查!)'}")
+else:
+    print("⚠️  阶段E校验:dist 中未找到 gte-small-zh 目录（源目录可能不存在）")
 
 # === 自动编译Inno Setup安装包（使用独立的外置版脚本 setup_external.iss） ===
 import subprocess

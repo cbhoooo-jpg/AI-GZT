@@ -1959,16 +1959,20 @@ def _execute_tool_sync(tool_name: str, params: Dict[str, Any], session_id: str) 
                     # 视频分支（阶段B）:ffprobe 探测 → 停滞段扫描 → 五道闸门智能抽帧 → 逐帧三级降级 → 登记像素
                     # 与主控 api_server 完全同源（同一 media_reader + 同一登记表），像素由上层补插逻辑送达模型
                     _vres = _mr.extract_video_frames(target_file_path, None, None)
+                    # 阶段 2E:语音转写透出兜底（与 api_server 同一 render_asr_block，输出逐字一致）
+                    # report 已内嵌转写文字时返回空串 → 绝不重复拼接
+                    _asr_extra = _mr.render_asr_block(_vres)
+                    _asr_line = (f"\n{_asr_extra}") if _asr_extra else ""
                     if _vres.get("ok"):
                         _vframes = _vres.get("frames") or []
                         _vstamps = [f.get("timestamp") for f in _vframes if isinstance(f, dict)]
                         log_msg = f"✅ 读取视频文件成功:{file_name}（绝对路径:{target_file_path}）"
                         _api.add_operation_log("文件操作", log_msg)
                         return (
-                            f"{log_msg}\n{_vres.get('report') or _vres.get('message')}\n"
+                            f"{log_msg}\n{_vres.get('report') or _vres.get('message')}{_asr_line}\n"
                             f"💡 已抽取 {len(_vframes)} 帧（时间戳(s): {_vstamps}），帧像素已随本消息传入，可直接识别画面内容，无需再次读取。"
                         )
-                    return f"⚠️ 视频读取暂不可用:{file_name}\n{_vres.get('message')}"
+                    return f"⚠️ 视频读取暂不可用:{file_name}\n{_vres.get('message')}{_asr_line}"
                 with open(target_file_path, "r", encoding="utf-8", errors="ignore") as f:
                     content = f.read()
                 if page_start is not None:
@@ -2050,16 +2054,19 @@ def _execute_tool_sync(tool_name: str, params: Dict[str, Any], session_id: str) 
                 elif _media_ext in _mr.VIDEO_EXTENSIONS:
                     # 视频分支:透传 start / duration，支持区间读取（本次修复的第二个短板）
                     _vres = _mr.extract_video_frames(_media_path, _start_arg, _dur_arg)
+                    # 阶段 2E:语音转写透出兜底（与 api_server / read_file 分支同一 render_asr_block）
+                    _asr_extra = _mr.render_asr_block(_vres)
+                    _asr_line = (f"\n{_asr_extra}") if _asr_extra else ""
                     if _vres.get("ok"):
                         _vframes = _vres.get("frames") or []
                         _vstamps = [f.get("timestamp") for f in _vframes if isinstance(f, dict)]
                         _mlog = (
                             f"✅ 读取视频文件成功:{_media_arg}（绝对路径:{_media_path}）\n"
-                            f"{_vres.get('report') or _vres.get('message')}\n"
+                            f"{_vres.get('report') or _vres.get('message')}{_asr_line}\n"
                             f"💡 已抽取 {len(_vframes)} 帧（时间戳(s): {_vstamps}），帧像素已随本消息传入，可直接识别画面内容，无需再次读取。"
                         )
                     else:
-                        _mlog = f"⚠️ 视频读取暂不可用:{_media_arg}\n{_vres.get('message')}"
+                        _mlog = f"⚠️ 视频读取暂不可用:{_media_arg}\n{_vres.get('message')}{_asr_line}"
                     _api.add_operation_log("文件操作", _mlog)
                     return _mlog
                 return (f"⚠️ read_media 不支持该类型:{_media_ext or '无扩展名'}（{_media_arg}）\n"

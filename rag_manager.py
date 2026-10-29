@@ -181,15 +181,42 @@ class CodeRAGManager:
         _load_update_cache()
         
         # 降级模式:无外部依赖时不初始化模型，直接返回空壳
+        # 【PACK-SLIM-001 阶段A返修】不再清空 self.meta、不再提前 return:
+        # 原写法 self.meta={} + return 会让 search() 首行 `if not self.meta: return []` 直接短路，
+        # 导致词面通道的降级兜底永不可达，且磁盘上已有的 code_meta.json 被"遗忘"（老用户升级前建的索引白建）。
+        # 正确语义:向量能力降级，但词面检索所需的 meta 必须照常加载。
         if not HAS_RAG_DEPENDENCIES:
             print("[RAG] 未检测到torch/sentence_transformers依赖，代码RAG知识库功能已降级禁用")
             self.emb_model = None
             self.emb_dim = 0
             self.index = None
-            self.meta = {}
-            self.next_id = 0
+            # 仅加载 meta（faiss 不可用，索引保持 None），供 search 词面通道使用
+            self.meta = self._load_meta_only()
+            # 【PACK-SLIM-001 阶段B】加固:meta 的 key 若混入非数字脏数据（手工编辑/跨版本残留），
+            # 裸 int(k) 会抛 ValueError 致 __init__ 崩溃、整个 RAG 起不来。此处跳过非数字 key。
+            self.next_id = max((int(k) for k in self.meta.keys() if str(k).isdigit()), default=-1) + 1
             return
         
+        # PACK-SLIM-001 阶段 A:权重缺失前置检查（路径逻辑不变，只加存在性判断）
+        # pytorch_model.bin 已从安装包排除改按需下载，缺失时 SentenceTransformer 抛 OSError。
+        # 提前判掉有两个目的:1) 快速失败，不必先加载 config/tokenizer 再抛；
+        # 2) 明确告知"模型未下载"而非笼统的"加载失败"，用户知道去哪补。
+        _weight_files = ("pytorch_model.bin", "model.safetensors")
+        _has_weight = any(os.path.isfile(os.path.join(EMB_MODEL_NAME, _w)) for _w in _weight_files)
+        if os.path.isdir(EMB_MODEL_NAME) and not _has_weight:
+            print(f"[RAG] ⚠️ 向量模型权重缺失（{EMB_MODEL_NAME} 下无 pytorch_model.bin），"
+                  f"代码检索已降级为关键词检索；如需语义检索请在配置页下载「记忆检索模型」")
+            self.emb_model = None
+            self.emb_dim = 0
+            # 降级态不构造 faiss 索引:emb_dim=0 时 IndexFlatIP(0) 会直接报错，且降级也不用向量通道
+            self.index = None
+            # 【PACK-SLIM-001 阶段A返修】此处原为 self.meta={} + return，是"降级等于返回空"的根因断点。
+            # 改为照常加载磁盘 meta:search() 的词面通道只需要 meta 原文，不依赖 faiss / emb_model。
+            self.meta = self._load_meta_only()
+            # 【PACK-SLIM-001 阶段B】同上加固:非数字 key 跳过，避免裸 int() 抛 ValueError 崩掉初始化
+            self.next_id = max((int(k) for k in self.meta.keys() if str(k).isdigit()), default=-1) + 1
+            return
+
         try:
             # 加载embedding模型，默认用CPU，要GPU的话去掉device参数
             self.emb_model = SentenceTransformer(EMB_MODEL_NAME, device="cpu")
@@ -224,7 +251,8 @@ class CodeRAGManager:
                 self.index = faiss.IndexIDMap(faiss.IndexFlatIP(self.emb_dim))
                 self.meta = {}
             # next_id 取现存最大id+1，保证新增切片id不与存量冲突（空库为0）
-            self.next_id = max((int(k) for k in self.meta.keys()), default=-1) + 1
+            # 【PACK-SLIM-001 阶段B】加固:非数字 key 跳过，避免裸 int() 抛 ValueError 崩掉初始化
+            self.next_id = max((int(k) for k in self.meta.keys() if str(k).isdigit()), default=-1) + 1
         except Exception as e:
             # 模型加载失败时降级为空壳，避免启动崩溃
             print(f"[RAG] 模型加载失败，代码RAG知识库功能已降级禁用:{str(e)}")
@@ -234,6 +262,29 @@ class CodeRAGManager:
             self.meta = {}
             self.next_id = 0
     
+    @staticmethod
+    def _load_meta_only():
+        """仅加载磁盘 meta 切片（不碰 faiss 索引）
+
+        降级态专用（PACK-SLIM-001 阶段A返修）:向量权重缺失 / RAG 依赖缺失时，
+        faiss 索引既无法使用也无法安全构造（emb_dim=0 时 IndexFlatIP(0) 抛错），
+        但"关键词检索"只需要 meta 里的 content 原文，meta 必须照常加载，
+        否则 search() 首行 `if not self.meta: return []` 会把降级兜底挡在门外。
+
+        约束:读失败一律返回空字典，绝不抛异常、绝不删除任何文件（与既有索引容错风格一致）。
+        """
+        try:
+            if os.path.exists(META_PATH):
+                with open(META_PATH, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    return loaded
+                # 非字典格式（历史脏数据）不认，按空库处理，绝不覆盖磁盘文件
+                print(f"[RAG] 元数据格式异常（非字典），降级态按空库处理:{META_PATH}")
+        except Exception as e:
+            print(f"[RAG] 降级态加载元数据失败:{str(e)}，关键词检索暂用空库")
+        return {}
+
     def _save_index(self):
         """保存索引和元数据到本地"""
         # faiss 不会自动创建目录:索引写入前确保 code_rag 目录存在，避免「No such file or directory」
@@ -408,8 +459,12 @@ class CodeRAGManager:
     @_with_write_lock
     def add_file(self, file_path: str):
         """添加单个文件到RAG库，自动提取项目归属标签"""
-        # 降级模式:无依赖时直接返回False，不执行向量操作
+        # 降级模式:无依赖 / 权重缺失时直接返回False，不执行向量操作（不会走到 _encode，无 AttributeError 风险）
+        # 【PACK-SLIM-001 阶段A返修】补明确提示，禁止静默失败。
+        # 刻意不采用"只存 meta 不写向量"的方案:那会造成 meta 有 id 而 faiss 无对应向量，
+        # 一旦用户之后补下权重，词面通道会召回指向空向量的 id，且 next_id 与索引真实容量错位，风险大于收益。
         if not HAS_RAG_DEPENDENCIES or self.emb_model is None:
+            print(f"[RAG] 向量模型未就绪，已跳过入库（关键词检索不受影响）: {os.path.basename(str(file_path))}")
             return False
         if not os.path.exists(file_path) or not os.path.isfile(file_path):
             return False
@@ -659,11 +714,13 @@ class CodeRAGManager:
         3) RRF 融合:两路结果按排名倒数融合，量纲无关，兼顾语义与字面命中；
         4) score:统一输出 0~1 的余弦相似度，纯词面命中按 0.5 保底，便于前端设阈值。
         """
-        # 降级模式:无依赖时直接返回空列表，不执行向量操作
-        if not HAS_RAG_DEPENDENCIES or self.emb_model is None:
-            return []
         if not self.meta:
             return []
+
+        # 降级模式（PACK-SLIM-001 阶段 A）:依赖缺失 / 向量权重未下载 / 索引空壳时，
+        # 不再直接返回空列表，改为跳过通道1（向量召回），只走通道2（词面召回），
+        # 保证"关键词检索"仍可用——这是派单要求的降级语义，复用已有词面通道，不另造一套。
+        _degraded = (not HAS_RAG_DEPENDENCIES) or self.emb_model is None or self.index is None
         # 候选池放大:先大范围召回，最后才按项目过滤截断，避免本项目结果被其它项目挤掉
         pool_k = max(top_k * 20, 50)
 
@@ -672,21 +729,43 @@ class CodeRAGManager:
             return max(0.0, min(1.0, float(v)))
 
         # ---------- 通道1:向量召回（归一化向量，内积即余弦相似度，越大越相关） ----------
-        query_emb = self._encode([query])
-        scores, indices = self.index.search(np.array(query_emb, dtype=np.float32), pool_k)
         vec_score = {}
-        for rank, idx in enumerate(indices[0]):
-            if idx == -1:
-                continue
-            key = str(int(idx))
-            if key in vec_score or key not in self.meta:
-                continue
-            vec_score[key] = _clamp(scores[0][rank])
-        vec_ids = sorted(vec_score.keys(), key=lambda k: vec_score[k], reverse=True)
+        vec_ids = []
+        if not _degraded:
+            query_emb = self._encode([query])
+            scores, indices = self.index.search(np.array(query_emb, dtype=np.float32), pool_k)
+            for rank, idx in enumerate(indices[0]):
+                if idx == -1:
+                    continue
+                key = str(int(idx))
+                if key in vec_score or key not in self.meta:
+                    continue
+                vec_score[key] = _clamp(scores[0][rank])
+            vec_ids = sorted(vec_score.keys(), key=lambda k: vec_score[k], reverse=True)
 
         # ---------- 通道2:词面召回（标识符/中文短语精确匹配，补词面兜底能力） ----------
         lexical_ids = []
         tokens = self._extract_query_tokens(query)
+        # 降级兜底（PACK-SLIM-001 阶段 A）:无向量通道时，分词结果为空必须仍能召回，否则"降级"等于返回空。
+        # 典型场景:「日志写入失败」——「写入」在中文停用词表被剥离，剩余「日志」「失败」各 2 字，
+        # 未达 _extract_query_tokens 的 3 字切分门槛 → tokens 为空 → 通道2 整段跳过 → 返回 []。
+        # 此处用「整句 + 2-gram + 3-gram」回退，只在 _degraded 时启用，正常模式行为逐字不变。
+        if not tokens and _degraded:
+            _raw_q = (query or "").strip()
+            if _raw_q:
+                _fb = [_raw_q]
+                for _n in (2, 3):
+                    for _i in range(len(_raw_q) - _n + 1):
+                        _seg = _raw_q[_i:_i + _n]
+                        # isalnum() 对中文同样返回 True，可顺带滤掉标点与空格
+                        if _seg.isalnum():
+                            _fb.append(_seg)
+                _seen_fb = set()
+                tokens = []
+                for _t in _fb:
+                    if _t not in _seen_fb:
+                        _seen_fb.add(_t)
+                        tokens.append(_t)
         if tokens:
             hits = {}
             for key, item in self.meta.items():

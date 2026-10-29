@@ -165,6 +165,12 @@ set CHECK_FAILED=0
     echo ❌ Transformers 安装失败
     set CHECK_FAILED=1
 )
+:: 语音识别依赖校验（AUDIO-READ-001 阶段2·外置轨，约 18MB）
+:: sherpa-onnx 自带 ONNX Runtime 静态库，无需额外安装 onnxruntime
+%PYTHON_EXE% -c "import sherpa_onnx; print(f'✅ sherpa-onnx {sherpa_onnx.__version__} 安装成功')" 2>nul || (
+    echo ❌ sherpa-onnx 安装失败
+    set CHECK_FAILED=1
+)
 echo.
 
 if !CHECK_FAILED! equ 1 (

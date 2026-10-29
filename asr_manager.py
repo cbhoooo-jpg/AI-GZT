@@ -13,27 +13,63 @@
     - 本模块只做「模型文件管理」，不 import funasr / onnxruntime 等重型依赖（阶段 2 才需要）
     - 与 media_reader 的循环导入规避:所有 media_reader 引用都在函数内部延迟导入
 """
-import hashlib
-import json
 import os
 import shutil
 import sys
+import time
 import urllib.error
 import urllib.request
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from download_manager import download_one as _download_one, sha256_of_file as _sha256_of_file
+# 下载超时/分块默认值统一引用 download_manager 常量（禁止硬编码:原 60s/4MB 在 68KB/s 慢网下
+# 单块 4MB 需约 60.2s 必然超时，导致 228MB 主模型反复回退重置；配置中心仍可覆盖）
+from download_manager import DEFAULT_DOWNLOAD_TIMEOUT, DEFAULT_CHUNK_BYTES
 
 # ==================== 模块常量（非用户可配置，仅内部约定） ====================
-# 模型主文件名:ModelScope SenseVoiceSmall 官方仓库固定为 model.pt
-MODEL_FILENAME = "model.pt"
-# VAD 配套模型目录名:fsmn_vad 语音端点检测（防静音段幻觉，必装）
-VAD_DIRNAME = "fsmn_vad"
-# 断点续传临时文件后缀:下载中写 <model>.part，校验通过后 os.replace 原子落盘
+# 主模型文件名:SenseVoiceSmall int8 量化 ONNX（阶段2B-2 从 model.pt 切换为 ONNX 运行时）
+MODEL_FILENAME = "model.int8.onnx"
+# 词表文件名:tokenizer 必需，与主模型同目录（阶段2B-2 新增）
+TOKENS_FILENAME = "tokens.txt"
+# VAD 模型文件名:SileroVAD int8 ONNX 端点检测
+# 说明:安装版由 setup.iss 随包内置（212,860 字节），源码版已落盘，**不纳入下载清单**
+VAD_FILENAME = "silero_vad.int8.onnx"
+# 断点续传临时文件后缀:下载中写 <file>.part，校验通过后 os.replace 原子落盘
 PART_SUFFIX = ".part"
 # 版本文件名（可选；模型仓库未提供时 status 返回 "unknown"）
 VERSION_FILENAME = "version.txt"
-# 方案第五节标注的参考体积（MB），仅用于 status 展示对比，不作为校验依据
-EXPECTED_MODEL_MB = 892.9
-EXPECTED_VAD_MB = 1.6
+# 参考体积（仅用于 status 展示对比，不作为校验依据）
+EXPECTED_MODEL_MB = 228.2
+EXPECTED_TOKENS_BYTES = 315894
+EXPECTED_VAD_BYTES = 212860
+
+# ==================== 下载清单（阶段 2B-2 多文件清单） ====================
+# 铁律:
+#   1. 只列「需要用户下载」的文件；VAD 已随安装包内置，**绝不出现在此清单**
+#   2. 228MB 主模型 + 0.3MB 词表 = 用户点下载的全部流量
+#   3. URL 优先取配置中心（url_cfg_key），配置缺失时回落 fallback_url，保证首次可用
+#   4. expected_size 为实测字节数（2A-2 已核实），用于字节校验与进度百分比
+ASR_FILES: List[Dict[str, Any]] = [
+    {
+        "filename": MODEL_FILENAME,
+        "url_cfg_key": "asr_model_url",
+        "expected_size": 239233841,
+        "fallback_url": "https://modelscope.cn/models/pengzhendong/sherpa-onnx-sense-voice-zh-en-ja-ko-yue/resolve/master/model.int8.onnx",
+        "description": "主模型 SenseVoiceSmall int8 ONNX（约 228 MB）",
+    },
+    {
+        "filename": TOKENS_FILENAME,
+        "url_cfg_key": "asr_tokens_url",
+        "expected_size": EXPECTED_TOKENS_BYTES,
+        "fallback_url": "https://modelscope.cn/models/pengzhendong/sherpa-onnx-sense-voice-zh-en-ja-ko-yue/resolve/master/tokens.txt",
+        "description": "词表 tokens.txt（约 0.3 MB）",
+    },
+]
+
+# 下载重试策略:3 次尝试，指数退避 1s / 2s / 4s（2A-1 实测 GitHub 首连常断、ModelScope 也可能抖）
+DOWNLOAD_RETRY_TIMES = 3
+DOWNLOAD_RETRY_BACKOFF = [1, 2, 4]
+# 字节校验容差:实际字节 < 期望 × 0.99 判失败（2A-1 教训，禁止用 != 严格相等）
+SIZE_TOLERANCE_RATIO = 0.99
 
 
 def _cfg() -> Dict[str, Any]:
@@ -68,22 +104,6 @@ def _resolve_model_dir(cfg: Optional[Dict[str, Any]] = None) -> str:
     return os.path.join(base, "models", "asr", "sensevoice-small")
 
 
-def _sha256_of_file(path: str, block_bytes: int = 1024 * 1024) -> str:
-    """
-    计算文件 sha256（分块读，避免大文件一次性载入内存）
-
-    :param path: 文件绝对路径
-    :param block_bytes: 每次读取字节数（默认 1MB）
-    :return: 小写十六进制哈希串
-    """
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while True:
-            block = f.read(block_bytes)
-            if not block:
-                break
-            h.update(block)
-    return h.hexdigest()
 
 
 def _safe_remove(path: str) -> bool:
@@ -99,18 +119,57 @@ def _safe_remove(path: str) -> bool:
         return False
 
 
+def _expected_size(filename: str) -> int:
+    """
+    按下载清单查某文件的期望字节数
+
+    :param filename: 文件名（如 model.int8.onnx / tokens.txt）
+    :return: 期望字节数；不在清单中返回 0（表示不校验大小，仅判存在）
+    """
+    for spec in ASR_FILES:
+        if str(spec.get("filename") or "") == filename:
+            return int(spec.get("expected_size", 0) or 0)
+    return 0
+
+
+def _check_file(path: str, expected_size: int) -> Tuple[bool, int]:
+    """
+    校验单文件是否「存在且字节达标」（阶段 2B-2 新增）
+
+    判定:存在 且（expected_size<=0 或 实际字节 >= 期望 × 0.99）
+    容差而非严格相等:2A-1 实测实际字节与期望常有几字节偏移，用 != 会误判失败。
+
+    :param path: 文件绝对路径
+    :param expected_size: 期望字节数（<=0 表示不校验大小，仅判存在）
+    :return: (是否达标, 实际字节数)
+    """
+    if not os.path.isfile(path):
+        return False, 0
+    try:
+        size = os.path.getsize(path)
+    except Exception:
+        return False, 0
+    if expected_size > 0 and size < int(expected_size * SIZE_TOLERANCE_RATIO):
+        return False, size
+    return True, size
+
+
 def status() -> Dict[str, Any]:
     """
     查询模型状态（模型不存在是正常情况，绝不抛异常）
 
     :return: {
-        "installed": bool,            # 主模型 model.pt 是否存在
+        "installed": bool,            # 主模型 model.int8.onnx + tokens.txt 是否都在且字节达标
         "model_dir": str,             # 模型目录绝对路径
-        "model_file": str,            # model.pt 绝对路径
-        "size_mb": float,             # 实际大小（MB，1 位小数）
-        "expected_mb": float,         # 方案标注参考大小（MB）
-        "vad_installed": bool,        # fsmn_vad 配套模型是否就位
-        "part_mb": float,             # 未完成下载的 .part 大小（MB，0 表示无）
+        "model_file": str,            # 主模型 model.int8.onnx 绝对路径
+        "size_mb": float,             # 主模型实际大小（MB，1 位小数）
+        "expected_mb": float,         # 参考大小（MB）
+        "vad_installed": bool,        # silero_vad.int8.onnx 是否存在（内置文件，不参与 installed 判定）
+        "part_mb": float,             # 未完成下载的 .part 总大小（MB，含主模型与词表；0=全部已落盘）
+        "downloading": bool,          # 是否有任一 .part 存在（前端可直接读该字段判下载态）
+        "downloaded_bytes": int,      # 已下载字节（已落盘文件大小 + 全部 .part 字节）
+        "total_bytes": int,           # 清单总字节（各 expected_size 之和，进度基数）
+        "progress_percent": float,    # 进度百分比（0~100 钳制，防除零；全部就位自然为 100）
         "version": str,               # 版本（无版本文件时为 "unknown"）
         "sha256_ok": Optional[bool],  # None=未配置哈希（跳过校验）/ True / False
         "message": str                # 人类可读状态说明
@@ -120,29 +179,51 @@ def status() -> Dict[str, Any]:
     model_dir = _resolve_model_dir(cfg)
     model_file = os.path.join(model_dir, MODEL_FILENAME)
     part_file = model_file + PART_SUFFIX
-    vad_dir = os.path.join(model_dir, VAD_DIRNAME)
+    tokens_file = os.path.join(model_dir, TOKENS_FILENAME)
+    vad_file = os.path.join(model_dir, VAD_FILENAME)
 
-    installed = os.path.isfile(model_file)
-    size_mb = 0.0
-    if installed:
-        try:
-            size_mb = round(os.path.getsize(model_file) / (1024.0 * 1024.0), 1)
-        except Exception as e:
-            print(f"⚠️ [asr_manager] 读取模型大小失败: {e}")
+    # 阶段 2B-2:installed = 主模型 + 词表都存在且字节达标（VAD 不再参与 installed 判定）
+    model_ok, model_size = _check_file(model_file, _expected_size(MODEL_FILENAME))
+    tokens_ok, tokens_size = _check_file(tokens_file, EXPECTED_TOKENS_BYTES)
+    installed = bool(model_ok and tokens_ok)
+    size_mb = round(model_size / (1024.0 * 1024.0), 1) if model_size > 0 else 0.0
 
-    part_mb = 0.0
-    if os.path.isfile(part_file):
-        try:
-            part_mb = round(os.path.getsize(part_file) / (1024.0 * 1024.0), 1)
-        except Exception:
-            part_mb = 0.0
+    # 阶段 2B-2 补丁:part_mb 汇总「清单全部文件的 .part」，不再只算主模型。
+    # 修复「主模型落盘后 part_mb 归 0、installed 仍 False（tokens 未完成）
+    # → 前端 downloading 判定为 False → 停止轮询 → UI 卡在未下载」的实际缺陷。
+    part_bytes_total = 0
+    for _spec in ASR_FILES:
+        _part_path = os.path.join(model_dir, str(_spec.get("filename") or "") + PART_SUFFIX)
+        if os.path.isfile(_part_path):
+            try:
+                part_bytes_total += os.path.getsize(_part_path)
+            except Exception:
+                pass
+    part_mb = round(part_bytes_total / (1024.0 * 1024.0), 1)
 
-    vad_installed = False
-    if os.path.isdir(vad_dir):
-        try:
-            vad_installed = bool(os.listdir(vad_dir))
-        except Exception:
-            vad_installed = False
+    # 全局进度（阶段 2B-2 补丁新增）:
+    #   downloaded_bytes = 已落盘文件字节 + 全部 .part 字节
+    #   total_bytes     = 清单各 expected_size 之和（下载进度基数）
+    #   progress_percent= downloaded_bytes / total_bytes * 100，防除零 + 钳制 0~100
+    #   downloading     = 任一 .part 存在（让前端不必靠 part_mb 猜下载态）
+    total_bytes = sum(int(_s.get("expected_size") or 0) for _s in ASR_FILES)
+    downloaded_bytes = part_bytes_total
+    for _spec in ASR_FILES:
+        _done_path = os.path.join(model_dir, str(_spec.get("filename") or ""))
+        if os.path.isfile(_done_path):
+            try:
+                downloaded_bytes += os.path.getsize(_done_path)
+            except Exception:
+                pass
+    if total_bytes > 0:
+        progress_percent = round(min(100.0, max(0.0, downloaded_bytes * 100.0 / total_bytes)), 2)
+    else:
+        progress_percent = 0.0
+    downloading = part_bytes_total > 0
+
+    # 阶段 2B-2:VAD 为随包内置的独立文件，存在且字节达标即 True，不再阻塞 installed
+    vad_ok, vad_size = _check_file(vad_file, EXPECTED_VAD_BYTES)
+    vad_installed = bool(vad_ok)
 
     version = "unknown"
     ver_file = os.path.join(model_dir, VERSION_FILENAME)
@@ -164,16 +245,41 @@ def status() -> Dict[str, Any]:
             sha256_ok = False
 
     if installed:
-        message = f"模型已就位:{model_file}（{size_mb} MB / 参考 {EXPECTED_MODEL_MB} MB）"
+        message = f"模型已就位:{model_dir}（主模型 {size_mb} MB，词表 {tokens_size} 字节）"
         if not vad_installed:
-            message += f"；⚠️ 缺少 {VAD_DIRNAME} 配套模型（防静音幻觉必装）"
+            message += f"；⚠️ 缺少 {VAD_FILENAME}（端点检测），可降级为整段识别，不影响基本可用性"
         if sha256_ok is False:
             message += "；⚠️ 哈希校验不通过（文件可能损坏，建议删除后重新下载）"
     else:
-        dir_state = "目录存在但缺少 model.pt" if os.path.isdir(model_dir) else "目录不存在"
+        if not os.path.isdir(model_dir):
+            dir_state = "目录不存在"
+        else:
+            _missing = []
+            if not model_ok:
+                _missing.append(MODEL_FILENAME)
+            if not tokens_ok:
+                _missing.append(TOKENS_FILENAME)
+            dir_state = "目录存在但缺少 " + "、".join(_missing)
         message = f"未找到语音模型:{dir_state}（{model_dir}）"
         if part_mb > 0:
             message += f"；检测到未完成下载 {part_mb} MB，可续传"
+
+    # 阶段 2B-5:依赖可用性探测（供前端卡片显示「语音识别组件已就绪 / 未就绪」）
+    # 说明:
+    #   1. import 放在函数体内而非模块顶部——status() 被前端每 1 秒轮询一次，但 Python 的
+    #      sys.modules 缓存使后续调用降为微秒级字典查找，不会重复加载约 17MB 的原生 DLL；
+    #   2. 必须捕获 Exception 而非只捕 ImportError:sherpa_onnx 的 C 扩展在依赖 .dll 缺失时
+    #      抛的是 OSError（不在 ImportError 继承链上），只捕 ImportError 会让 status() 整体崩溃，
+    #      前端连卡片都渲染不出来；
+    #   3. 探测失败绝不阻断其它字段返回——installed / model_dir / 进度等仍照常可用。
+    dep_installed = False
+    dep_version = ""
+    try:
+        import sherpa_onnx as _sherpa_probe
+        dep_installed = True
+        dep_version = str(getattr(_sherpa_probe, "__version__", "") or "")
+    except Exception as _dep_err:
+        print(f"⚠️ [asr_manager] 语音识别依赖探测失败（不影响状态查询）: {_dep_err}")
 
     return {
         # ok 表示"查询动作本身成功"，与 installed 无关:未安装也是正常状态，不是失败。
@@ -186,287 +292,27 @@ def status() -> Dict[str, Any]:
         "size_mb": size_mb,
         "expected_mb": EXPECTED_MODEL_MB,
         "vad_installed": vad_installed,
+        "vad_file": vad_file,
+        "vad_size": vad_size,
+        "tokens_file": tokens_file,
+        "tokens_size": tokens_size,
         "part_mb": part_mb,
+        "downloading": downloading,
+        "downloaded_bytes": downloaded_bytes,
+        "total_bytes": total_bytes,
+        "progress_percent": progress_percent,
+        # 阶段 2B-5:依赖检测（前端据此显示「语音识别组件已就绪 / 未就绪」；
+        # 旧后端无这两个字段时前端按 undefined 处理，整块不渲染，零影响）
+        "dep_installed": dep_installed,
+        "dep_version": dep_version,
         "version": version,
         "sha256_ok": sha256_ok,
         "message": message,
     }
-def _probe_remote_size(url: str, timeout: int) -> int:
-    """
-    探测远端文件总大小（HEAD 优先，失败退化 GET Range: bytes=0-0）
-
-    :param url: 下载地址
-    :param timeout: 超时（秒）
-    :return: 总字节数；无法确定时返回 -1（不阻断下载，按流式一次性写完）
-    """
-    try:
-        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "AI-GZT/asr_manager"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            length = resp.headers.get("Content-Length")
-            if length and str(length).isdigit() and int(length) > 0:
-                return int(length)
-    except Exception as e:
-        print(f"⚠️ [asr_manager] HEAD 探测总大小失败，尝试 Range 探测: {e}")
-    try:
-        req = urllib.request.Request(
-            url,
-            headers={"Range": "bytes=0-0", "User-Agent": "AI-GZT/asr_manager"},
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            content_range = resp.headers.get("Content-Range") or ""
-            # 形如:bytes 0-0/123456789
-            if "/" in content_range:
-                tail = content_range.rsplit("/", 1)[-1].strip()
-                if tail.isdigit() and int(tail) > 0:
-                    return int(tail)
-    except Exception as e:
-        print(f"⚠️ [asr_manager] Range 探测总大小失败，按未知大小处理: {e}")
-    return -1
 
 
-def download(progress_cb: Optional[Callable[[int, int], None]] = None) -> Dict[str, Any]:
-    """
-    分块下载模型（断点续传 + 哈希校验 + 进度回调）
 
-    实现要点:
-        1. 断点续传:先写 <model>.part，每块 flush + fsync；重启时从 .part 现有大小续传
-        2. 服务器不支持 Range（返回 200 而非 206）时自动清空 .part 从头下载
-        3. 流式写盘（每次 1MB 读响应），即使全量响应也不爆内存
-        4. 校验通过后 os.replace 原子落盘；校验失败删除 .part，绝不留脏文件
-        5. 任何失败都返回中文原因，禁止静默
 
-    :param progress_cb: 进度回调 cb(已下载字节数, 总字节数)；总大小未知时第二参数为 -1
-    :return: {"ok": bool, "message": str, "error_type": str, "model_file": str, "size_mb": float}
-    """
-    cfg = _cfg()
-    model_dir = _resolve_model_dir(cfg)
-    model_file = os.path.join(model_dir, MODEL_FILENAME)
-    part_file = model_file + PART_SUFFIX
-
-    url = str(cfg.get("asr_model_url") or "").strip()
-    if not url:
-        return {
-            "ok": False,
-            "error_type": "config",
-            "message": "未配置模型下载地址（asr_model_url 为空），请先在配置中心填写下载源 URL",
-            "model_file": model_file,
-            "size_mb": 0.0,
-        }
-
-    # 已存在且哈希校验通过 → 不重复下载
-    if os.path.isfile(model_file):
-        sha_expected = str(cfg.get("asr_model_sha256") or "").strip().lower()
-        if not sha_expected or _sha256_of_file(model_file).lower() == sha_expected:
-            size_mb = round(os.path.getsize(model_file) / (1024.0 * 1024.0), 1)
-            return {
-                "ok": True,
-                "error_type": "",
-                "message": f"模型已存在，无需重复下载（{size_mb} MB）",
-                "model_file": model_file,
-                "size_mb": size_mb,
-            }
-
-    try:
-        os.makedirs(model_dir, exist_ok=True)
-    except Exception as e:
-        return {
-            "ok": False,
-            "error_type": "mkdir",
-            "message": f"创建模型目录失败:{model_dir}，原因:{e}",
-            "model_file": model_file,
-            "size_mb": 0.0,
-        }
-
-    # 兜底值与 media_reader.MEDIA_DEFAULTS["asr_chunk_size_mb"] 保持一致（4），避免配置缺键时两处口径不一
-    chunk_mb = max(1, int(cfg.get("asr_chunk_size_mb", 4) or 4))
-    chunk_bytes = chunk_mb * 1024 * 1024
-    timeout = max(5, int(cfg.get("asr_download_timeout", 60) or 60))
-    total_bytes = _probe_remote_size(url, timeout)
-
-    guard = 0
-    while True:
-        guard += 1
-        if guard > 200000:
-            return {
-                "ok": False,
-                "error_type": "loop",
-                "message": "下载循环异常中止（分块次数超上限），请检查下载源是否持续返回异常响应",
-                "model_file": model_file,
-                "size_mb": 0.0,
-            }
-        downloaded = os.path.getsize(part_file) if os.path.isfile(part_file) else 0
-        if total_bytes > 0 and downloaded >= total_bytes:
-            break
-        if total_bytes > 0:
-            end = downloaded + chunk_bytes - 1
-            if end > total_bytes - 1:
-                end = total_bytes - 1
-            req = urllib.request.Request(
-                url,
-                headers={
-                    "Range": f"bytes={downloaded}-{end}",
-                    "User-Agent": "AI-GZT/asr_manager",
-                },
-            )
-        else:
-            # 总大小未知（服务器既不给 Content-Length 也不给 Content-Range）时必须不带 Range:
-            # chunk_bytes 有上限，带 Range 只会拿回一块（如 8MB），拼出来必然是残缺文件，
-            # 且未配置 asr_model_sha256 时无哈希兜底，会把坏文件当成完整模型落盘。
-            # 改为不带 Range 直接要全量，响应仍按 1MB 流式写盘，不会爆内存。
-            req = urllib.request.Request(
-                url,
-                headers={"User-Agent": "AI-GZT/asr_manager"},
-            )
-        try:
-            resp = urllib.request.urlopen(req, timeout=timeout)
-        except urllib.error.HTTPError as e:
-            return {
-                "ok": False,
-                "error_type": "http",
-                "message": f"下载请求被拒绝（HTTP {e.code}）:{e.reason}；已下载 {round(downloaded / 1048576.0, 1)} MB 已保留，可稍后重试续传",
-                "model_file": model_file,
-                "size_mb": round(downloaded / 1048576.0, 1),
-            }
-        except urllib.error.URLError as e:
-            return {
-                "ok": False,
-                "error_type": "network",
-                "message": f"网络连接失败:{e.reason}；已下载 {round(downloaded / 1048576.0, 1)} MB 已保留，可稍后重试续传",
-                "model_file": model_file,
-                "size_mb": round(downloaded / 1048576.0, 1),
-            }
-        except Exception as e:
-            return {
-                "ok": False,
-                "error_type": "network",
-                "message": f"下载异常:{e}；已下载 {round(downloaded / 1048576.0, 1)} MB 已保留，可稍后重试续传",
-                "model_file": model_file,
-                "size_mb": round(downloaded / 1048576.0, 1),
-            }
-
-        try:
-            with resp:
-                code = resp.getcode()
-                # 服务器忽略 Range 直接回全量:清空 .part 从头写，避免拼接出损坏文件
-                if code == 200 and downloaded > 0:
-                    print("⚠️ [asr_manager] 服务器不支持断点续传（返回 200），清空临时文件后从头下载")
-                    _safe_remove(part_file)
-                    continue
-                mode = "ab" if downloaded > 0 else "wb"
-                written = downloaded
-                with open(part_file, mode) as f:
-                    while True:
-                        block = resp.read(1024 * 1024)
-                        if not block:
-                            break
-                        f.write(block)
-                        written += len(block)
-                        if progress_cb:
-                            try:
-                                progress_cb(written, total_bytes)
-                            except Exception as cb_err:
-                                print(f"⚠️ [asr_manager] 进度回调异常（已忽略，不影响下载）: {cb_err}")
-                    f.flush()
-                    os.fsync(f.fileno())
-        except OSError as e:
-            return {
-                "ok": False,
-                "error_type": "disk",
-                "message": f"写入磁盘失败:{e}（常见原因为磁盘空间不足或无写入权限）",
-                "model_file": model_file,
-                "size_mb": round(downloaded / 1048576.0, 1),
-            }
-        except Exception as e:
-            return {
-                "ok": False,
-                "error_type": "write",
-                "message": f"下载写入异常:{e}；已下载 {round(downloaded / 1048576.0, 1)} MB 已保留，可稍后重试续传",
-                "model_file": model_file,
-                "size_mb": round(downloaded / 1048576.0, 1),
-            }
-
-        # 总大小未知:上面已改为不带 Range 的全量请求，本轮响应写完即文件完整，
-        # 此时 break 不会落残缺文件（若 .part 有残留，上面的 code==200 分支会先清空重下）。
-        if total_bytes <= 0:
-            break
-
-    part_size = os.path.getsize(part_file) if os.path.isfile(part_file) else 0
-    if part_size <= 0:
-        return {
-            "ok": False,
-            "error_type": "empty",
-            "message": "下载完成但文件为空，请检查下载源是否为有效的模型文件地址",
-            "model_file": model_file,
-            "size_mb": 0.0,
-        }
-    if total_bytes > 0 and part_size != total_bytes:
-        return {
-            "ok": False,
-            "error_type": "incomplete",
-            "message": f"下载不完整:已获取 {part_size} 字节，期望 {total_bytes} 字节；临时文件已保留，可重试续传",
-            "model_file": model_file,
-            "size_mb": round(part_size / 1048576.0, 1),
-        }
-
-    # 哈希校验（配置了期望哈希才校验；未配置则计算实际值写入 version 文件并提示回填）
-    sha_expected = str(cfg.get("asr_model_sha256") or "").strip().lower()
-    try:
-        sha_actual = _sha256_of_file(part_file).lower()
-    except Exception as e:
-        _safe_remove(part_file)
-        return {
-            "ok": False,
-            "error_type": "checksum",
-            "message": f"计算文件哈希失败:{e}；已删除临时文件，请重试",
-            "model_file": model_file,
-            "size_mb": 0.0,
-        }
-    sha_note = ""
-    if sha_expected:
-        if sha_actual != sha_expected:
-            _safe_remove(part_file)
-            return {
-                "ok": False,
-                "error_type": "checksum",
-                "message": f"哈希校验不通过:期望 {sha_expected[:16]}…，实际 {sha_actual[:16]}…；已删除损坏文件，请重新下载（若下载源稳定仍失败，请核对 asr_model_sha256 配置）",
-                "model_file": model_file,
-                "size_mb": 0.0,
-            }
-    else:
-        sha_note = f"未配置校验哈希，已计算实际值 {sha_actual}，建议回填 asr_model_sha256"
-
-    # 原子落盘:.part → model.pt
-    try:
-        os.replace(part_file, model_file)
-    except Exception as e:
-        return {
-            "ok": False,
-            "error_type": "rename",
-            "message": f"重命名模型文件失败:{e}（临时文件 {part_file} 已保留）",
-            "model_file": model_file,
-            "size_mb": 0.0,
-        }
-
-    # 写入 version 文件（记录实际 sha256，供 status() 展示，也便于回填 asr_model_sha256）
-    try:
-        _ver_path = os.path.join(os.path.dirname(model_file), VERSION_FILENAME)
-        with open(_ver_path, "w", encoding="utf-8") as vf:
-            vf.write(sha_actual)
-    except Exception as e:
-        print(f"⚠️ [asr_manager] 写入版本文件失败（不影响模型可用）: {e}")
-
-    size_mb = round(os.path.getsize(model_file) / (1024.0 * 1024.0), 1)
-    _done_msg = f"模型下载完成:{model_file}（{size_mb} MB）"
-    if sha_note:
-        _done_msg = f"{_done_msg}；{sha_note}"
-    return {
-        "ok": True,
-        "error_type": "",
-        "message": _done_msg,
-        "model_file": model_file,
-        "size_mb": size_mb,
-        "sha256_actual": sha_actual,
-    }
 
 
 def remove() -> Dict[str, Any]:
@@ -478,10 +324,13 @@ def remove() -> Dict[str, Any]:
     cfg = _cfg()
     model_dir = _resolve_model_dir(cfg)
     model_file = os.path.join(model_dir, MODEL_FILENAME)
+    tokens_file = os.path.join(model_dir, TOKENS_FILENAME)
+    vad_file = os.path.join(model_dir, VAD_FILENAME)
     part_file = model_file + PART_SUFFIX
-    vad_dir = os.path.join(model_dir, VAD_DIRNAME)
+    tokens_part = tokens_file + PART_SUFFIX
 
-    targets = [model_file, part_file, vad_dir]
+    # 阶段 2B-2:三件套全删（主模型 + 词表 + VAD），.part 残留一并清理
+    targets = [model_file, tokens_file, vad_file, part_file, tokens_part]
     existing = [p for p in targets if os.path.exists(p)]
     if not existing:
         return {
@@ -515,4 +364,101 @@ def remove() -> Dict[str, Any]:
         "removed": removed,
         "failed": [],
         "message": f"已删除模型文件 {len(removed)} 项（{model_dir}）",
+    }
+
+
+def download(progress_cb: Optional[Callable[[int, int], None]] = None) -> Dict[str, Any]:
+    """
+    多文件下载调度器（阶段 2B-2 重写）
+
+    清单来源:ASR_FILES（主模型 + 词表；VAD 已随安装包内置，不在此列，用户点下载只下 228MB + 0.3MB）
+    每个文件:
+        1. 最多尝试 DOWNLOAD_RETRY_TIMES(3) 次，指数退避 1s / 2s / 4s（2A-1 实测首连常断）
+        2. 下载完按「实际字节 >= 期望字节 × 0.99」校验（2A-1 教训，不用 != 严格相等）
+        3. 失败只清理该文件的 .part；已成功的正式文件保留，可重试续传
+    全部成功 → ok=True；任一失败 → ok=False，message 汇总失败文件与各自原因
+
+    :param progress_cb: 进度回调 cb(全局已下载字节, 全部文件总字节)；跨文件连续，前端百分比不跳回 0
+    :return: {"ok": bool, "message": str, "error_type": str, "files": list, "model_file": str, "size_mb": float}
+    """
+    cfg = _cfg()
+    model_dir = _resolve_model_dir(cfg)
+    try:
+        os.makedirs(model_dir, exist_ok=True)
+    except Exception as e:
+        return {
+            "ok": False,
+            "error_type": "mkdir",
+            "message": f"创建模型目录失败:{model_dir}，原因:{e}",
+            "files": [],
+            "model_file": "",
+            "size_mb": 0.0,
+        }
+
+    # 默认值引用 download_manager 常量（禁止硬编码）；配置中心 asr_download_timeout / asr_chunk_size_mb 仍可覆盖
+    _def_chunk_mb = max(1, DEFAULT_CHUNK_BYTES // (1024 * 1024))
+    timeout = max(5, int(cfg.get("asr_download_timeout", DEFAULT_DOWNLOAD_TIMEOUT) or DEFAULT_DOWNLOAD_TIMEOUT))
+    chunk_bytes = max(1, int(cfg.get("asr_chunk_size_mb", _def_chunk_mb) or _def_chunk_mb)) * 1024 * 1024
+    total_all = sum(int(f.get("expected_size", 0) or 0) for f in ASR_FILES)
+
+    results: List[Dict[str, Any]] = []
+    done_bytes = 0
+    for spec in ASR_FILES:
+        filename = str(spec.get("filename") or "")
+        expected = int(spec.get("expected_size", 0) or 0)
+        desc = str(spec.get("description") or filename)
+        dest = os.path.join(model_dir, filename)
+        # URL 优先取配置中心（url_cfg_key），缺省回落清单内置 fallback_url，保证首次可用
+        url = str(cfg.get(str(spec.get("url_cfg_key") or "")) or "").strip() \
+            or str(spec.get("fallback_url") or "")
+
+        last_err = ""
+        ok_one = False
+        for attempt in range(DOWNLOAD_RETRY_TIMES):
+            if attempt > 0:
+                wait_s = DOWNLOAD_RETRY_BACKOFF[min(attempt - 1, len(DOWNLOAD_RETRY_BACKOFF) - 1)]
+                print(f"⚠️ [asr_manager] {desc} 第 {attempt} 次重试前等待 {wait_s}s")
+                time.sleep(wait_s)
+            r = _download_one(dest, url, expected, timeout, chunk_bytes,
+                              progress_cb, done_bytes, total_all)
+            if r.get("ok"):
+                ok_one = True
+                break
+            last_err = str(r.get("message") or "未知原因")
+            # 配置类错误重试无意义，直接跳出重试循环（交给下方失败汇总）
+            if r.get("error_type") == "config":
+                break
+
+        try:
+            done_bytes += os.path.getsize(dest) if os.path.isfile(dest) else 0
+        except Exception:
+            pass
+        results.append({"filename": filename, "ok": ok_one,
+                        "expected_size": expected,
+                        "message": "下载成功" if ok_one else last_err})
+        if not ok_one:
+            failed_txt = "；".join([f"{x['filename']}（{x['message']}）"
+                                   for x in results if not x.get("ok")])
+            return {
+                "ok": False,
+                "error_type": "partial",
+                "message": f"模型下载未完成:{failed_txt}",
+                "files": results,
+                "model_file": "",
+                "size_mb": round(done_bytes / (1024.0 * 1024.0), 1),
+            }
+
+    model_file = os.path.join(model_dir, MODEL_FILENAME)
+    size_mb = 0.0
+    try:
+        size_mb = round(os.path.getsize(model_file) / (1024.0 * 1024.0), 1)
+    except Exception:
+        size_mb = 0.0
+    return {
+        "ok": True,
+        "error_type": "",
+        "message": f"模型下载完成:{model_dir}（主模型 {size_mb} MB，共 {len(ASR_FILES)} 个文件）",
+        "files": results,
+        "model_file": model_file,
+        "size_mb": size_mb,
     }

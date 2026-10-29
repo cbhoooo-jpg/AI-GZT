@@ -79,17 +79,24 @@ MEDIA_DEFAULTS: Dict[str, Any] = {
     #      设为 1.0 退化为旧行为；设为 <=0 表示不特殊处理，跟随 video_frames_per_second。
     #      全新键，用户 config.json 无旧值，故**不纳入 _LEGACY_MEDIA_MIGRATION**（加了会误迁移自定义值）。
     "audio_static_frame_interval": 2.0,             # 静止+有声段抽帧间隔（秒）
-    # ===== 语音识别（ASR）模型管理参数（AUDIO-READ-001 阶段 3B 新增）=====
-    # 说明:以下 6 项均为全新键，用户 config.json 里不存在旧值，故不纳入 _LEGACY_MEDIA_MIGRATION。
-    #      模型文件不随安装包分发，由 asr_manager 按需下载（主包体积不涨）。
-    # ⚠️ 风险提示:asr_model_url 采用 ModelScope 官方 resolve 地址，尚未验证 302 跳转 CDN 是否可直连；
-    #    首次真实下载前请人工确认可访问性（见阶段3B执行步骤文件风险表第 1 条）。
+    # ===== 语音识别（ASR）模型管理参数（AUDIO-READ-001 阶段 3B 新增 / 阶段 2B-2 切换 ONNX）=====
+    # 说明:以下各项均为全新键，用户 config.json 里不存在旧值，故不纳入 _LEGACY_MEDIA_MIGRATION。
+    #      模型文件不随安装包分发，由 asr_manager 按需下载（主包体积不涨）；VAD 小文件已随安装包内置。
+    # ✅ 可达性已实测（阶段 2B-2，Range: bytes=0-0 探测）:
+    #      model.int8.onnx → HTTP 206，Content-Range: bytes 0-0/239233841
+    #      tokens.txt      → HTTP 200，Content-Range: bytes 0-0/315894
+    #    两源均能拿到总大小，断点续传与总量探测（HEAD → Range 降级）均可用，无需人工再确认。
     "asr_model_dir": "",                            # 模型目录（留空=自动解析；安装版<EXE目录>/models/asr/sensevoice-small，源码版<项目根>/models/asr/sensevoice-small）
-    "asr_model_url": "https://modelscope.cn/models/iic/SenseVoiceSmall/resolve/master/model.pt",  # 模型下载地址（官方 ModelScope，302 跳转未验证）
-    "asr_model_sha256": "",                         # 期望的模型 SHA256（留空=跳过校验；首次真实下载后 download() 会回传实际值，建议回填）
+    "asr_model_url": "https://modelscope.cn/models/pengzhendong/sherpa-onnx-sense-voice-zh-en-ja-ko-yue/resolve/master/model.int8.onnx",  # 主模型下载地址（int8 ONNX，实测 206 / 239,233,841 字节）
+    "asr_tokens_url": "https://modelscope.cn/models/pengzhendong/sherpa-onnx-sense-voice-zh-en-ja-ko-yue/resolve/master/tokens.txt",  # 词表下载地址（实测 200 / 315,894 字节）
+    "asr_model_sha256": "",                         # 期望的主模型 SHA256（留空=跳过校验；仅对主模型生效，词表不参与比对）
     "asr_chunk_size_mb": 4,                         # 分块下载大小（MB，每块 flush+fsync，断点续传以块为粒度）
     "asr_download_timeout": 60,                     # 单块下载超时（秒）
     "asr_auto_download": False,                     # 模型缺失时是否自动下载（默认关，由用户显式确认后再下）
+    # 识别线程数（AUDIO-READ-001 阶段 2D 新增）
+    # 说明:asr_engine.DEFAULT_NUM_THREADS 当前硬编码为 2，**尚不支持外部传参**；
+    #      本轮先落配置键，待阶段 2E 给 asr_engine 加 num_threads 形参后接入，避免配置与实现脱节。
+    "asr_num_threads": 2,
 }
 
 
@@ -1281,7 +1288,14 @@ def _build_asr_hint(cfg: Dict[str, Any]) -> str:
     文案严格对齐实施方案第三节「引导式降级」原文，不做自由发挥。
     返回空串的情形（不污染正常报告）:
         - audio_enabled=false（用户主动关闭音轨读取，不该提示下载）
-        - 主模型 model.pt 与 fsmn_vad 配套模型均已就位
+        - 主模型 model.int8.onnx + 词表 tokens.txt 已就位，且 silero_vad.int8.onnx 也在位
+
+    阶段 2B-2 补丁口径（VAD 不阻塞，修口径矛盾）:
+        - installed=True 且 VAD 在位 → 返回空串
+        - installed=True 但 VAD 缺失 → 返回一句轻提示（可整段识别，绝不说「未启用/无法识别」）
+        - installed=False → 返回完整下载引导（「未启用」文案只在此情形出现）
+
+    依据:2A-1 已实测无 VAD 能整段识别，原文案把 VAD 缺失也说成「未启用/无法识别」是误解导。
 
     :param cfg: 媒体配置字典（来自 get_media_config）
     :return: 多行引导文案；无需提示时为空串
@@ -1294,21 +1308,39 @@ def _build_asr_hint(cfg: Dict[str, Any]) -> str:
         st = asr_manager.status()
     except Exception as e:
         return f"语音识别: ⚠️ 模型状态检查失败（{e}），请到设置页查看"
-    if st.get("installed") and st.get("vad_installed"):
+
+    installed = bool(st.get("installed"))
+    vad_ok = bool(st.get("vad_installed"))
+    if installed and vad_ok:
         return ""
 
     model_dir = str(st.get("model_dir") or "")
-    if not st.get("installed"):
-        cur_state = "目录不存在" if not os.path.isdir(model_dir) else "目录存在但缺少 model.pt"
+    if installed:
+        # 主模型 + 词表已就位，仅 VAD 缺失:轻提示，不阻断，不说「未启用/无法识别」
+        return "\n".join([
+            "语音识别: ✅ 主模型与词表已就位，可正常识别音频内容",
+            "  ⚠️ 端点检测 silero_vad.int8.onnx 缺失:将采用整段识别（无自动分段，长音频处理稍慢），不影响基本可用性",
+            f"  安装位置: {model_dir}",
+            "  → 安装版已随包内置该文件；源码版可从 models/asr/sensevoice-small/ 复制，或忽略此提示",
+        ])
+    # 主模型或词表缺失 → 如实列出缺哪个（不再笼统说缺 model.pt）
+    _miss = []
+    if not os.path.isfile(str(st.get("model_file") or "")):
+        _miss.append("model.int8.onnx")
+    if not os.path.isfile(str(st.get("tokens_file") or "")):
+        _miss.append("tokens.txt")
+    if not os.path.isdir(model_dir):
+        cur_state = "目录不存在"
     else:
-        cur_state = "主模型已就位，但缺少 fsmn_vad 配套模型"
+        cur_state = "目录存在但缺少 " + ("、".join(_miss) if _miss else "模型文件")
     # 下载链接:优先取配置中心 asr_model_url；未配置时给出明确占位说明（不静默留空）
     download_url = str(cfg.get("asr_model_url") or "").strip() or "（未配置下载地址，请在配置中心填写 asr_model_url）"
     lines = [
         "语音识别: ⚠️ 未启用 — 请向用户说明:当前未安装音频模型，无法识别音频内容",
-        "  模型名: SenseVoiceSmall（约 892.9 MB，中文优化，比 whisper 快约 15 倍）",
-        "  配套模型: fsmn_vad 语音端点检测（1.6 MB，防静音段幻觉，必装）",
-        "  依赖包: funasr / onnxruntime / av / soundfile / kaldiio（合计约 44.3 MB）",
+        "  模型名: SenseVoiceSmall int8 ONNX（约 228 MB，中文优化）",
+        "  配套文件: tokens.txt 词表（约 0.3 MB，与主模型同目录，缺一不可）",
+        "  端点检测: silero_vad.int8.onnx（0.2 MB，安装版已随包内置，无需下载）",
+        "  依赖包: sherpa-onnx（已含 ONNX Runtime 静态库，无需另装 onnxruntime）",
         f"  下载链接: {download_url}",
         f"  安装位置: {model_dir}",
         f"  当前状态: {cur_state}",
@@ -1316,6 +1348,102 @@ def _build_asr_hint(cfg: Dict[str, Any]) -> str:
         "本次仅提供画面帧，未包含语音内容。",
     ]
     return "\n".join(lines)
+
+
+def _format_asr_lines(tr: Dict[str, Any]) -> str:
+    """
+    把 asr_engine.transcribe 的成功返回体渲染成「报告用文字块」（阶段 2E 抽取的公共渲染）
+
+    调用方（两处共用，保证输出逐字一致，避免双份维护漂移）:
+        - _transcribe_audio   → 写进 report 的报告行
+        - render_asr_block    → 工具结果兜底块
+
+    :param tr: transcribe 成功返回体（ok=True，含 segments/full_text/duration/elapsed）
+    :return: 多行文本；首行为 🎤 标题，其后每段一行 [i] 起 ~ 止 : 文本
+    """
+    segments = list(tr.get("segments") or [])
+    try:
+        elapsed = float(tr.get("elapsed") or 0.0)
+        duration = float(tr.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        elapsed = duration = 0.0
+
+    if not str(tr.get("full_text") or ""):
+        # 静音/纯音乐是正常现象，不是失败；如实说明，不伪造内容
+        return "语音转写: 完成，但未识别到语音内容（可能是纯音乐/静音）"
+
+    lines = [f"🎤 语音转写（共 {len(segments)} 段，{duration:.2f}s，耗时 {elapsed:.2f}s）"]
+    for i, seg in enumerate(segments, 1):
+        try:
+            s = float(seg.get("start", 0.0))
+            e = float(seg.get("end", 0.0))
+        except (TypeError, ValueError):
+            s = e = 0.0
+        lines.append(f"[{i}] {s:.2f}s ~ {e:.2f}s : {str(seg.get('text') or '')}")
+    # 首次慢提示（阈值 2 秒）:模型加载约 2.4 秒，命中即提示，避免用户误判卡死
+    if elapsed > 2.0:
+        lines.append("  （首次转写较慢:含 239MB 模型加载，后续会明显加快）")
+    return "\n".join(lines)
+
+
+def _transcribe_audio(wav_path: str, num_threads: Optional[int] = None) -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    语音转写调度（AUDIO-READ-001 阶段 2D 唯一接入点）
+
+    铁律（审查明确提醒）:
+        1. 任何异常都在本函数内吞掉并转成文字说明，绝不向上抛 —— 画面帧必须照常返回；
+        2. 禁止静默 —— 只要调用了本函数，必返回一行说明（成功 / 未就绪 / 失败）；
+        3. 未就绪只查文件（asr_engine.is_ready 不加载模型，2C 实测 2.151ms/次）；
+        4. 首次慢提示 —— elapsed > 2 秒时追加说明，避免用户误判卡死。
+
+    :param wav_path: 已提取的 16k 单声道 wav 临时文件路径
+    :param num_threads: 识别线程数（阶段 2E 接通 asr_num_threads 配置）；
+                        None / 非法值 → 由 asr_engine 回落 DEFAULT_NUM_THREADS，
+                        绝不因配置问题导致转写失败。
+    :return: (transcript 快照 或 None, 报告用文字;文字永不为空串)
+    """
+    # 延迟导入:asr_engine 内部只在函数体 import sherpa_onnx，此处 import 很轻；
+    # 但放模块顶层会让「只读图片」也背上 ASR 依赖链，违背按需加载原则。
+    try:
+        import asr_engine
+    except Exception as e:
+        return None, f"语音转写: 未执行（推理模块不可用:{type(e).__name__}: {e}）"
+
+    # ---- 1) 就绪判定:只查文件字节，不加载 239MB 模型 ----
+    try:
+        ready = bool(asr_engine.is_ready())
+    except Exception as e:
+        return None, f"语音转写: 未执行（模型状态检查失败:{type(e).__name__}: {e}）"
+    if not ready:
+        return None, (
+            "语音转写: 未执行（语音识别模型未就绪，音轨已探测但未转写；"
+            "请到设置页「语音识别模型」卡片点击下载）"
+        )
+
+    # ---- 2) 真正转写（asr_engine 内部已全程 try/except，此处再兜一层防未来变更破坏契约）----
+    # 线程数:配置非法（None / 非数字 / <=0）一律传 None，交由 asr_engine 回落默认值，
+    # 绝不因配置错误把异常带进转写链路（配置问题不应导致功能不可用）。
+    try:
+        _nt = int(num_threads) if num_threads is not None else 0
+        if _nt < 1:
+            _nt = None
+    except (TypeError, ValueError):
+        _nt = None
+    try:
+        tr = asr_engine.transcribe(wav_path, num_threads=_nt)
+    except Exception as e:
+        return None, f"语音转写: 失败（{type(e).__name__}: {e}）"
+    if not isinstance(tr, dict):
+        return None, f"语音转写: 失败（返回体类型异常:{type(tr).__name__}）"
+
+    # ---- 3) 失败分支:如实回显原因，交给报告行（画面帧不受影响）----
+    if not tr.get("ok"):
+        return tr, f"语音转写: 失败 — {str(tr.get('message') or '未知原因')}"
+
+    # ---- 4) 成功分支:渲染段级时间戳 + 文本 ----
+    # 阶段 2E:渲染逻辑统一到 _format_asr_lines，与 render_asr_block 共用同一实现，
+    # 保证「报告行」与「工具结果兜底块」两处输出逐字一致。
+    return tr, _format_asr_lines(tr)
 
 
 def _analyze_audio_route(ffmpeg_path: str, ffprobe_path: str, video_path: str,
@@ -1353,6 +1481,11 @@ def _analyze_audio_route(ffmpeg_path: str, ffprobe_path: str, video_path: str,
         "duration": 0.0,
         # 语音识别缺失引导文案（AUDIO-READ-001 阶段 3B）:模型就位时为空串，不污染报告
         "asr_hint": "",
+        # 语音转写结果快照 + 报告行（AUDIO-READ-001 阶段 2D）:
+        # 未转写（开关关闭 / 无音轨 / 模型未就绪）时 transcript=None，
+        # 但 asr_lines 一定有说明文字（禁止静默，见执行步骤文件第六章降级矩阵）
+        "asr_transcript": None,
+        "asr_lines": "",
     }
 
     # 总开关关闭 → 直接返回（不探测、不提取、不检测），画面抽帧行为与改造前完全一致
@@ -1361,6 +1494,8 @@ def _analyze_audio_route(ffmpeg_path: str, ffprobe_path: str, video_path: str,
     if not bool(cfg.get("audio_enabled", True)):
         result["disabled"] = True
         result["audio_line"] = _format_audio_line(result)
+        # 禁止静默:开关关闭时也要有一句说明，避免用户以为做了转写只是没结果
+        result["asr_lines"] = "语音转写: 未执行（音轨分析已关闭，audio_enabled=false）"
         return result
 
     # ---- 步骤 1:探测有无音轨 ----
@@ -1372,6 +1507,8 @@ def _analyze_audio_route(ffmpeg_path: str, ffprobe_path: str, video_path: str,
         # 无音轨是正常情况:不报错、不留 error（除非探测本身失败）
         result["error"] = str(info.get("message") or "")
         result["audio_line"] = "音轨: 无"
+        # 禁止静默:无音轨时明说没得转，不让人猜是不是模型问题
+        result["asr_lines"] = "语音转写: 未执行（视频无音轨）"
         return result
 
     # ---- 步骤 2:填充音轨基础信息（声道/采样率用「提取后」的配置值） ----
@@ -1387,6 +1524,14 @@ def _analyze_audio_route(ffmpeg_path: str, ffprobe_path: str, video_path: str,
 
     # ---- 步骤 3:提取窗口内音轨 ----
     keep_temp = bool(cfg.get("audio_keep_temp", False))
+    # 阶段 2E:识别线程数（配置缺失/非法 → None，由 asr_engine 回落 DEFAULT_NUM_THREADS）
+    # 读取失败绝不影响转写可用性，只影响线程数取值。
+    try:
+        _asr_nt = int(cfg.get("asr_num_threads")) if cfg.get("asr_num_threads") is not None else None
+        if _asr_nt is not None and _asr_nt < 1:
+            _asr_nt = None
+    except (TypeError, ValueError):
+        _asr_nt = None
     tmp_wav = ""
     try:
         tmp_wav, err = _extract_audio_wav(
@@ -1395,6 +1540,8 @@ def _analyze_audio_route(ffmpeg_path: str, ffprobe_path: str, video_path: str,
         )
         if not tmp_wav:
             result["error"] = err or "音轨提取失败"
+            # 禁止静默:提取失败与「模型未就绪」是两回事，必须区分开，否则用户会被引向错误方向
+            result["asr_lines"] = "语音转写: 未执行（音轨提取失败，无法转写）"
             return result
         result["extract_ok"] = True
         # 步骤 3.5:语音识别模型状态（AUDIO-READ-001 阶段 3B 收尾补丁）
@@ -1416,6 +1563,19 @@ def _analyze_audio_route(ffmpeg_path: str, ffprobe_path: str, video_path: str,
             result["speech_segments"] = _speech_from_silence(result["silence_segments"], window_sec)
         else:
             result["error"] = str(sil.get("message") or "静音检测失败")
+
+        # ---- 步骤 5:语音转写（AUDIO-READ-001 阶段 2D）----
+        # 位置约束:必须在 finally 删除 tmp_wav 之前完成，否则临时音频已不存在。
+        # 铁律:转写任何失败都由 _transcribe_audio 内部吞掉并转成文字说明，
+        #      绝不让异常溢出到这里（审查明确提醒:转写失败绝不阻塞画面帧返回）。
+        try:
+            # 阶段 2E:透传 asr_num_threads（配置缺失/非法时由 _transcribe_audio 回落默认，不影响转写）
+            tr_obj, tr_text = _transcribe_audio(tmp_wav, _asr_nt)
+        except Exception as e:
+            # 双保险:即使 _transcribe_audio 的内部契约被未来改动破坏，也不让异常逃逸
+            tr_obj, tr_text = None, f"语音转写: 失败（{type(e).__name__}: {e}）"
+        result["asr_transcript"] = tr_obj
+        result["asr_lines"] = tr_text
     finally:
         # 临时音频兜底清理:默认删除；audio_keep_temp=true 时保留并回传路径（便于用户排查）
         if tmp_wav and os.path.exists(tmp_wav):
@@ -1424,6 +1584,41 @@ def _analyze_audio_route(ffmpeg_path: str, ffprobe_path: str, video_path: str,
             else:
                 _safe_remove(tmp_wav)
     return result
+
+
+def render_asr_block(vres: Dict[str, Any]) -> str:
+    """
+    生成「语音转写透出块」供工具结果拼接（AUDIO-READ-001 阶段 2E 公共入口）
+
+    背景（本轮核实结论）:
+        extract_video_frames 的 report 已内嵌完整转写文字（含段落实体），
+        正常路径下调用方直接拼 report 即可 → 本函数返回空串，绝不重复拼接，
+        否则同一段转写会在工具结果里出现两遍。
+
+    兜底:
+        若 report 生成逻辑将来变更导致转写文字未进 report（例如只给标题行），
+        本函数按 _format_asr_lines 同一格式就地补齐，保证
+        「只要转写了，模型一定能读到段落实体」这条底线不被破坏。
+
+    调用方（阶段 2E，三条链路）:
+        - api_server.py   read_media 视频分支
+        - orchestrator.py read_media 视频分支（tool_name 分支）
+
+    :param vres: extract_video_frames 返回体
+    :return: 待追加到工具结果的文本块；无需追加时返回空串
+    """
+    if not isinstance(vres, dict):
+        return ""
+    report = vres.get("report") or vres.get("message") or ""
+    # 成功/失败/未就绪任一状态都会带「语音转写」字样 → 说明已透出，不重复拼
+    if isinstance(report, str) and "语音转写" in report:
+        return ""
+    tr = vres.get("asr_transcript")
+    if isinstance(tr, dict):
+        if tr.get("ok"):
+            return _format_asr_lines(tr)
+        return f"语音转写: 失败 — {str(tr.get('message') or '未知原因')}"
+    return ""
 
 
 def probe_video(video_path: str) -> Dict[str, Any]:
@@ -1557,6 +1752,8 @@ def extract_video_frames(
         "kept_temp": str(audio_info.get("kept_temp") or ""),
         # 语音识别缺失引导文案（阶段 3B）:模型就位时为空串，调用方可据此判断是否需要提示用户
         "asr_hint": str(audio_info.get("asr_hint") or ""),
+        # 语音转写结果（阶段 2D）:未转写为 None，结构照 asr_engine.transcribe() 契约
+        "asr_transcript": audio_info.get("asr_transcript"),
     }
 
     # 3. 停滞段扫描（失败不阻断，退化全窗口活动）
@@ -1716,7 +1913,8 @@ def extract_video_frames(
             msg += f"；跳过帧共 {len(skipped)} 帧: {_detail}"
             if len(skipped) > 5:
                 msg += f"…等共 {len(skipped)} 条"
-        return {"ok": False, "message": msg, "frames": [], "report": "", "audio": audio_public}
+        return {"ok": False, "message": msg, "frames": [], "report": "",
+                "audio": audio_public, "asr_transcript": audio_public.get("asr_transcript")}
 
     # 6. 登记为「视频帧」类型（供消息构造层补插 user 多模态消息）
     for fr in frames:
@@ -1746,6 +1944,9 @@ def extract_video_frames(
         # 语音识别引导（AUDIO-READ-001 阶段 3B）:仅在「有音轨且模型未就位」时非空，
         # 模型已安装或音轨关闭时不输出，避免污染正常报告。
         *([str(audio_info.get("asr_hint"))] if audio_info.get("asr_hint") else []),
+        # 语音转写行（AUDIO-READ-001 阶段 2D）:禁止静默 —— 只要音轨路走过，
+        # 无论成功 / 未就绪 / 失败 / 开关关闭 / 无音轨，都有明确一行说明。
+        *([str(audio_info.get("asr_lines"))] if audio_info.get("asr_lines") else []),
         ("坏帧检测: " + ("发现 %d 处黑帧（时间点: %s）" % (
             len(black_segs), "；".join([f"{b['start']}-{b['end']}s" for b in black_segs]))
         ) if black_segs else ("坏帧检测: 无" if black_res.get("ok") else
@@ -1786,7 +1987,7 @@ def extract_video_frames(
     report = "\n".join(lines)
 
     return {"ok": True, "message": report, "frames": frames, "report": report,
-            "audio": audio_public}
+            "audio": audio_public, "asr_transcript": audio_public.get("asr_transcript")}
 
 
 # 模块对外导出清单（供 api_server / orchestrator 统一引用）
@@ -1802,4 +2003,5 @@ __all__ = [
     "find_ffmpeg",
     "VIDEO_EXTENSIONS",
     "MEDIA_DEFAULTS",
+    "render_asr_block",
 ]

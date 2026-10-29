@@ -49,6 +49,10 @@ Source: "dist\AI_GZT\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs c
 Source: "THIRD_PARTY_LICENSES.md"; DestDir: "{app}"; Flags: ignoreversion
 ; 项目自身 Apache 2.0 许可证（二次分发须保留版权声明与 LICENSE，合规要求）
 Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+; 语音识别 VAD 端点检测模型（212,860 字节 ≈ 0.2MB，随安装包内置，避免国内用户从 GitHub 下载失败）
+; 严格只打 VAD 单文件；主模型 model.int8.onnx（228MB）与 tokens.txt 仍由用户在配置页按需下载
+Source: "models\asr\sensevoice-small\silero_vad.int8.onnx"; DestDir: "{app}\models\asr\sensevoice-small"; Flags: ignoreversion
+
 
 [Icons]
 ; 开始菜单快捷方式（自动使用exe内嵌图标，无需外部ico文件）
