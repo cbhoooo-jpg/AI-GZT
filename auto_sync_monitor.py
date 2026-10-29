@@ -19,6 +19,7 @@ import logging
 import sys
 import ctypes
 import threading
+import file_filter_config
 
 # Windows COM初始化常量（仅Windows系统生效，解决watchdog打包环境COM线程冲突）
 COINIT_MULTITHREADED = 0x0
@@ -52,6 +53,29 @@ def get_repository_path() -> str:
 # 全局仓库路径（启动时动态获取，避免硬编码）
 REPOSITORY_PATH = get_repository_path()
 
+# 【PERF-CARD-001 收尾】repo_root 缓存:get_repository_path() 每次调用都会 open(config.json)
+# + os.makedirs(exist_ok=True)，而 _path_has_noise_dir 是 watch 事件级高频调用，
+# 逐个事件读盘会形成新的 IO 瓶颈（配置未变却反复读）。
+# 策略:首次取一次并缓存；返回空/异常时不缓存（下次自动重试）；
+# 配置热更新时由 update_repository_path() 主动刷新缓存，保证用户改配置立即生效。
+_REPO_ROOT_CACHE = {"path": None}
+
+
+def _get_repo_root_cached() -> str:
+    """取仓库根路径（进程内缓存，避免事件级高频读 config.json + makedirs）"""
+    cached = _REPO_ROOT_CACHE.get("path")
+    if cached:
+        return cached
+    try:
+        repo_root = get_repository_path()
+    except Exception:
+        # 取失败不缓存，留给下次重试
+        return ""
+    if repo_root:
+        _REPO_ROOT_CACHE["path"] = repo_root
+    return repo_root or ""
+
+
 def update_repository_path(new_path: str) -> None:
     """PERF-003:热更新本模块内存态仓库路径（由 api_server.apply_repository_path_change 统一广播调用）
 
@@ -60,6 +84,8 @@ def update_repository_path(new_path: str) -> None:
     """
     global REPOSITORY_PATH
     REPOSITORY_PATH = os.path.normpath(new_path).replace("\\", "/")
+    # 【PERF-CARD-001 收尾】同步刷新 repo_root 缓存，确保配置热更新立刻生效（无需等 TTL）
+    _REPO_ROOT_CACHE["path"] = REPOSITORY_PATH if REPOSITORY_PATH else None
 
 # 日志配置:同时输出到控制台和持久化文件
 os.makedirs("logs", exist_ok=True)
@@ -76,8 +102,11 @@ logging.basicConfig(
 CONFIG = {
     "debounce_time": 2,  # 防抖时间：2秒内多次变动仅执行一次
     "trace_window": 2,  # 溯源时间窗口：2秒内的操作链才会判定为关联
-    "ignore_dirs": {".git", ".idea", "__pycache__", "logs", "temp", "dist", ".vscode", "code_rag", "backup"},  # 忽略的目录:新增RAG目录过滤+编辑器备份目录（备份文件创建/清理不再触发手册重写）
-    "ignore_exts": {".tmp", ".log", ".swp", ".~lock", ".crdownload", ".index", ".db", ".DS_Store", ".zip", ".rar", ".7z", ".exe"},  # 忽略的文件后缀：新增RAG索引文件过滤
+    "ignore_dirs": {".git", ".idea", "__pycache__", "logs", "temp", "dist", ".vscode", "code_rag", "backup",
+                    ".venv", "venv", "env", "node_modules", "models", "build"},  # 【P1-4】保留原 9 项兜底并补 venv/node_modules/models/build，与 file_filter_config 双保险
+    "ignore_exts": {".tmp", ".log", ".swp", ".~lock", ".crdownload", ".index", ".db", ".DS_Store", ".zip", ".rar", ".7z", ".exe",
+                    ".mp4", ".mkv", ".avi", ".mov", ".png", ".jpg", ".jpeg", ".webp", ".gif",
+                    ".bin", ".pt", ".pth", ".onnx", ".safetensors", ".ckpt"},  # 【P1-4】只追加不删:补媒体/模型后缀，杜绝视频与权重每次写入触发手册全扫
     "manual_suffix": "项目手册.md",  # 项目手册文件名后缀
     "max_parse_fail_count": 3 # 单个文件最大解析失败次数，超过后24小时内不再重试
 }
@@ -164,7 +193,10 @@ class FileChangeHandler(FileSystemEventHandler):
     def _find_nearest_manual(self, file_path: str) -> Optional[str]:
         """向上递归查找最近一级的项目手册，修复目录不存在报错"""
         current_dir = os.path.normpath(os.path.dirname(file_path)).replace("\\", "/")
-        repo_root = get_repository_path()
+        # 【PERF-CARD-001 收尾】改走缓存版，避免每次事件都读 config.json + makedirs
+        repo_root = _get_repo_root_cached()
+        if not repo_root:
+            return None
         while current_dir.startswith(repo_root):
             # 修复：目录不存在直接终止
             try:
@@ -182,12 +214,51 @@ class FileChangeHandler(FileSystemEventHandler):
             current_dir = parent_dir
         return None
 
+    def _path_has_noise_dir(self, src_path: str) -> bool:
+        """【P1-4】路径中任一目录段命中统一噪音规则（含 venv 变体名字前缀+内容指纹双校验）
+
+        复用 file_filter_config.is_noise_dir，杜绝本模块自成一套 9 项黑名单的分叉问题，
+        确保 venv310/node_modules/models 等目录内的写入不再触发手册 AST 全扫。
+        """
+        try:
+            # 【PERF-CARD-001 收尾】改走缓存版:本方法是事件级高频入口，
+            # 原实现每个事件都要 open(config.json)+makedirs，构成新 IO 瓶颈
+            repo_root = os.path.normpath(_get_repo_root_cached())
+            if not repo_root or repo_root == ".":
+                return False
+            target = os.path.normpath(src_path)
+            # 仅处理仓库根内路径；用分隔符精确匹配，避免 D:\\repos 与 D:\\repos_bak 前缀误命中
+            if target != repo_root and not target.startswith(repo_root + os.sep):
+                return False
+            rel = os.path.relpath(target, repo_root)
+            if rel.startswith(".."):
+                return False
+            parts = rel.replace("\\", "/").split("/")
+            # 末段若为文件，不参与目录黑名单判定（交给后缀/文件名规则处理）
+            if not os.path.isdir(target):
+                parts = parts[:-1]
+            cur = repo_root
+            for part in parts:
+                if not part:
+                    continue
+                cur = os.path.join(cur, part)
+                if file_filter_config.is_noise_dir(part, cur):
+                    return True
+            return False
+        except Exception:
+            # 任何异常都不阻断监听主流程，退化为不忽略
+            return False
+
     def _should_ignore(self, event) -> bool:
         """判断是否需要忽略该变动"""
         # 仅忽略非新增的目录变动，目录新增需要处理（自动创建项目手册）
         if event.is_directory and event.event_type != 'created':
             return True
-        # 忽略指定目录
+        # 【P1-4】统一排除:复用 file_filter_config 规则（含 venv 变体指纹校验），
+        # 覆盖 models/node_modules/venv310 等 30 项噪音目录，杜绝事件风暴
+        if self._path_has_noise_dir(str(event.src_path)):
+            return True
+        # 忽略指定目录（保留原有精确名兜底，与上方统一规则双保险）
         for ignore_dir in CONFIG["ignore_dirs"]:
             if f"{os.sep}{ignore_dir}{os.sep}" in event.src_path or event.src_path.endswith(f"{os.sep}{ignore_dir}"):
                 return True

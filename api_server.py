@@ -27,6 +27,42 @@ from pydantic import BaseModel, field_validator
 import uvicorn
 import re
 import platform
+# 【FIX-SSE-KEEPALIVE-002】uvicorn 的 H11Protocol.timeout_keep_alive_handler 无「响应是否完成」判断:
+# keep-alive 空闲定时器若在 SSE 长响应期间触发（此时 h11 处于 SEND_BODY），会向状态机发 ConnectionClosed，
+# h11 直接抛 LocalProtocolError 刷屏；更严重的是随后的 transport.close() 会切断正在下发的 SSE。
+# 实测 0.24.0 与 0.29.0 该 handler 代码逐字相同（均无判断），故不通过升级依赖解决，改为此处打补丁:
+# 检测到「响应未完成 / h11 仍在发响应」时放弃本次空闲超时判断（不发关闭事件、也不关传输层），
+# 其余情况保持 uvicorn 原逻辑（发 ConnectionClosed + 关传输层），行为不变。
+try:
+    import h11
+
+    def _patched_timeout_keep_alive_handler(self):
+        """替换 H11Protocol.timeout_keep_alive_handler，规避 SSE 长响应期间的空闲定时器抢跑。"""
+        try:
+            if self.transport.is_closing():
+                return
+            _conn = getattr(self, "conn", None)
+            _our_state = getattr(_conn, "our_state", None)
+            _cycle = getattr(self, "cycle", None)
+            # 正在发送响应头/响应体，或该 cycle 明确未完成 → 属于 SSE 等长响应，跳过本次超时处理
+            if _our_state in (h11.SEND_BODY, h11.SEND_RESPONSE) or (
+                _cycle is not None and not getattr(_cycle, "response_complete", False)
+            ):
+                return
+            _conn.send(h11.ConnectionClosed())
+            self.transport.close()
+        except Exception:
+            # 兜底:任何异常都只做安全关闭，绝不让异常冒泡成 CMD 刷屏
+            try:
+                self.transport.close()
+            except Exception:
+                pass
+
+    from uvicorn.protocols.http.h11_impl import H11Protocol
+    H11Protocol.timeout_keep_alive_handler = _patched_timeout_keep_alive_handler
+    print("✅ [FIX-SSE-KEEPALIVE-002] uvicorn H11Protocol keep-alive 定时器补丁已生效")
+except Exception as _kp_err:
+    print(f"⚠️ [FIX-SSE-KEEPALIVE-002] keep-alive 补丁未生效（不影响主流程）: {type(_kp_err).__name__}: {_kp_err}")
 from pypinyin import pinyin, Style
 # 文件扫描噪音过滤统一配置（虚拟环境/打包产物/.git/缓存目录等），所有扫盘链路复用同一黑名单
 import file_filter_config
@@ -1181,7 +1217,9 @@ def build_simple_tree(root_path, current_rel_path="", tag="current_project"):
         if file_filter_config.is_isolated_path(item_full_path):
             continue
         if os.path.isdir(item_full_path):
-            if file_filter_config.is_noise_dir(item):
+            # 传入完整路径:供 is_noise_dir 做虚拟环境内容指纹校验（venv310/venv39/.venv-prod 等变体），
+            # 仅名字前缀 + 内容指纹双命中才剪枝，避免误杀 venv_demo/ 这类正常业务目录（PERF-CARD-001 P0-6）
+            if file_filter_config.is_noise_dir(item, item_full_path):
                 continue
         else:
             if file_filter_config.is_noise_file(item):
@@ -2583,13 +2621,21 @@ async def chat(req: ChatRequest):
                                 if _vres.get("ok"):
                                     _vframes = _vres.get("frames") or []
                                     _vstamps = [f.get("timestamp") for f in _vframes if isinstance(f, dict)]
+                                    # 阶段 2E:语音转写透出兜底
+                                    # report 已内嵌转写文字时 render_asr_block 返回空串 → 绝不重复拼接；
+                                    # 仅在 report 缺失转写时按同一格式补齐，保证「转写了模型一定读得到」。
+                                    _asr_extra = _mr.render_asr_block(_vres)
+                                    _asr_line = (_asr_extra + "\n") if _asr_extra else ""
                                     media_log_msg = (
                                         f"✅ 读取视频文件成功:{media_path}（绝对路径:{media_abs_path}）\n"
                                         f"{_vres.get('report') or _vres.get('message')}\n"
+                                        f"{_asr_line}"
                                         f"💡 已抽取 {len(_vframes)} 帧（时间戳(s): {_vstamps}），帧像素已随本消息传入，可直接识别画面内容，无需再次读取。"
                                     )
                                 else:
-                                    media_log_msg = f"⚠️ 视频读取暂不可用:{media_path}\n{_vres.get('message')}"
+                                    # 阶段 2E:失败分支同样透出转写状态，禁止静默
+                                    _asr_extra = _mr.render_asr_block(_vres)
+                                    media_log_msg = f"⚠️ 视频读取暂不可用:{media_path}\n{_vres.get('message')}" + (f"\n{_asr_extra}" if _asr_extra else "")
                                 add_operation_log("文件操作", media_log_msg)
                                 all_exec_results.append(media_log_msg)
                                 continue
@@ -3450,7 +3496,8 @@ async def chat(req: ChatRequest):
     return {"response": response, "recalled_memory_count": len(recall_result["memory_recall"]), "session_id": req.session_id}
 
 @app.get("/api/chat/stream/{session_id}")
-async def chat_stream(session_id: str, fast: bool = False):
+async def chat_stream(session_id: str, request: Request, fast: bool = False):
+    # 【FIX-SSE-DISCONNECT-001·B】request 由 FastAPI 自动注入，不进查询串，前端调用方式零影响
     """SSE流式推送AI输出通道，完全独立于推理逻辑，实现显示与推理100%解耦
 
     【方案A·回放提速】fast 参数（query: ?fast=1）:
@@ -3563,6 +3610,10 @@ async def chat_stream(session_id: str, fast: bool = False):
                 print(f"[SSE] 次级快照重放失败（已忽略，不影响实时流）: {_re}")
         try:
             while True:
+                # 【FIX-SSE-DISCONNECT-001·B】主动断连检测:前端关闭/切页后立即退出，
+                # 避免继续向已关闭连接 yield 触发 h11 LocalProtocolError 刷屏
+                if await request.is_disconnected():
+                    return
                 # 等待消息或30秒超时（心跳间隔）
                 get_task = asyncio.create_task(queue.get())
                 done, pending = await asyncio.wait(
@@ -3590,8 +3641,17 @@ async def chat_stream(session_id: str, fast: bool = False):
             # 正常取消，忽略
             pass
         except Exception as e:
-            # 捕获所有其他异常（如客户端断开连接），避免连接残留
+            # 【FIX-SSE-DISCONNECT-001·C】客户端断连的协议级异常兜底:
+            # h11.LocalProtocolError / h11.ConnectionClosed 均继承自 Exception（非 ConnectionError 子类），
+            # 必须按「类名 + 模块名前缀」白名单识别；循环外 except 不能用 break，return 等价安全退出。
+            _ename = type(e).__name__
+            _emod = type(e).__module__ or ""
+            if _ename in ("LocalProtocolError", "ConnectionClosed", "ClientDisconnected", "ClientDisconnect") \
+                    or _emod.startswith("h11") or _emod.startswith("uvicorn"):
+                return
+            # 非断连类真错误:打印上下文后上抛，绝不静默吞掉
             print(f"⚠️ SSE连接异常断开: session_id={session_id}, 错误: {str(e)}")
+            raise
         finally:
             # 无论正常还是异常，都清理本连接，避免残留无效队列导致消息丢失
             # 订阅池模式:仅移除本连接队列，不影响同会话其他窗口
@@ -3969,8 +4029,9 @@ async def common_upload(
     })
 
 @app.get("/api/file/change/sse")
-async def file_change_sse():
+async def file_change_sse(request: Request):
     """文件变动SSE推送接口，前端监听实现自动刷新"""
+    # 【FIX-SSE-DISCONNECT-001·B】request 由 FastAPI 自动注入，前端调用方式零影响
     import asyncio
     queue = asyncio.Queue()
     FILE_CHANGE_CONNECTIONS.add(queue)
@@ -3978,15 +4039,31 @@ async def file_change_sse():
     async def event_generator():
         try:
             while True:
-                data = await queue.get()
+                # 【FIX-SSE-DISCONNECT-001·B】主动断连检测，前端断开立即退出
+                if await request.is_disconnected():
+                    return
+                try:
+                    # 【FIX-SSE-DISCONNECT-001·B】15 秒无文件变动即下发心跳，避免长空闲被判死连接
+                    data = await asyncio.wait_for(queue.get(), timeout=15)
+                except asyncio.TimeoutError:
+                    # 心跳超时:下发心跳包后 continue（严禁 break，否则该接口 15 秒必断）
+                    yield 'data: {"type": "heartbeat"}\n\n'
+                    continue
                 json_str = json.dumps(data, ensure_ascii=False).replace('\n', '\\n').replace('\r', '\\r')
                 yield f"data: {json_str}\n\n"
         except asyncio.CancelledError:
             # 正常取消，忽略
             pass
         except Exception as e:
-            # 捕获所有其他异常（如客户端断开连接），避免连接残留
+            # 【FIX-SSE-DISCONNECT-001·C】客户端断连的协议级异常兜底（类名/模块名白名单）
+            _ename = type(e).__name__
+            _emod = type(e).__module__ or ""
+            if _ename in ("LocalProtocolError", "ConnectionClosed", "ClientDisconnected", "ClientDisconnect") \
+                    or _emod.startswith("h11") or _emod.startswith("uvicorn"):
+                return
+            # 非断连类真错误:打印上下文后上抛，绝不静默吞掉
             print(f"⚠️ 文件变动SSE连接异常断开，错误: {str(e)}")
+            raise
         finally:
             # 无论正常还是异常，都清理连接，避免残留无效队列导致内存泄漏
             if queue in FILE_CHANGE_CONNECTIONS:
@@ -4430,7 +4507,8 @@ async def add_isolation(req: IsolationPathReq):
         raise HTTPException(status_code=400, detail="不允许隔离仓库根目录")
     data = isolation_manager.add_path(rel_path)
     add_operation_log("文件操作", f"✅ 已加入项目信息隔离:{rel_path}")
-    _trigger_manual_resync(rel_path)
+    # P0-2 同源补丁:手册同步内部含 AST 全扫，改线程池执行，避免阻塞事件循环
+    await asyncio.to_thread(_trigger_manual_resync, rel_path)
     # 顺序铁律:先刷手册（上一行）→ 再重建 file_list，确保 AI 上下文实时不含被隔离文件
     update_current_project_file_list()
     return {"code": 200, "data": data, "msg": "已加入项目信息隔离"}
@@ -4444,7 +4522,8 @@ async def remove_isolation(req: IsolationPathReq):
         raise HTTPException(status_code=400, detail="路径不能为空")
     data = isolation_manager.remove_path(rel_path)
     add_operation_log("文件操作", f"✅ 已解除项目信息隔离:{rel_path}")
-    _trigger_manual_resync(rel_path)
+    # P0-2 同源补丁:手册同步内部含 AST 全扫，改线程池执行，避免阻塞事件循环
+    await asyncio.to_thread(_trigger_manual_resync, rel_path)
     # 顺序铁律:先刷手册（上一行）→ 再重建 file_list，确保 AI 上下文实时不含被隔离文件
     update_current_project_file_list()
     return {"code": 200, "data": data, "msg": "已解除项目信息隔离"}
@@ -4765,10 +4844,10 @@ async def write_file(request: FileWriteRequest):
                             break
                         current_dir = parent_dir
                     if manual_path:
-                        project_manual_manager.update_manual_detail_table(manual_path)
+                        await asyncio.to_thread(project_manual_manager.update_manual_detail_table, manual_path)
             except Exception as e:
                 # 同步异常直接忽略，不影响主流程
-                print(f"自动同步手册异常：{str(e)}")
+                print(f"自动同步手册异常:{str(e)}")
                 pass
         asyncio.create_task(auto_sync_manual())
         # 自动更新当前项目文件清单缓存
@@ -4824,9 +4903,9 @@ async def create_file(request: FileCreateRequest):
                         break
                     current_dir = parent_dir
                 if manual_path:
-                    project_manual_manager.update_manual_detail_table(manual_path)
+                    await asyncio.to_thread(project_manual_manager.update_manual_detail_table, manual_path)
             except Exception as e:
-                print(f"自动同步手册异常：{str(e)}")
+                print(f"自动同步手册异常:{str(e)}")
                 pass
         asyncio.create_task(auto_sync_manual())
         # 自动更新当前项目文件清单缓存
@@ -4875,9 +4954,9 @@ async def delete_file(request: FileDeleteRequest):
                         break
                     current_dir = parent_dir
                 if manual_path:
-                    project_manual_manager.update_manual_detail_table(manual_path)
+                    await asyncio.to_thread(project_manual_manager.update_manual_detail_table, manual_path)
             except Exception as e:
-                print(f"自动同步手册异常：{str(e)}")
+                print(f"自动同步手册异常:{str(e)}")
                 pass
         asyncio.create_task(auto_sync_manual())
         # 自动更新当前项目文件清单缓存
@@ -4928,7 +5007,7 @@ async def rename_file(request: FileRenameRequest):
                         break
                     current_dir = parent_dir
                 if manual_path:
-                    project_manual_manager.update_manual_detail_table(manual_path)
+                    await asyncio.to_thread(project_manual_manager.update_manual_detail_table, manual_path)
             except Exception as e:
                 print(f"自动同步手册异常：{str(e)}")
                 pass
@@ -5002,7 +5081,7 @@ async def copy_file(request: FileCopyRequest):
                         break
                     current_dir = parent_dir
                 if manual_path:
-                    project_manual_manager.update_manual_detail_table(manual_path)
+                    await asyncio.to_thread(project_manual_manager.update_manual_detail_table, manual_path)
             except Exception as e:
                 print(f"自动同步手册异常:{str(e)}")
                 pass
@@ -5163,13 +5242,220 @@ async def asr_model_action(req: AsrModelActionRequest):
             return {"code": 400, "msg": f"不支持的操作:{req.action}（仅支持 status / download / remove）", "data": None}
         _ok = bool(_data.get("ok"))
         _msg = _data.get("message") or ("操作成功" if _ok else "操作失败")
-        add_operation_log("模型管理", f"语音识别模型{_action}:{_msg}", "info" if _ok else "warning")
+        # 阶段 2B-4:status 是只读轮询（前端每次切页 / 下载中每秒都会调一次），
+        # 不能写操作日志——否则日志被"模型已就位"刷屏，用户就看不到真实的下载/删除动作。
+        # 仅 download / remove 这两种真实用户操作才记录；异常分支（下方 except）保留，因为异常是真问题。
+        if _action != "status":
+            add_operation_log("模型管理", f"语音识别模型{_action}:{_msg}", "info" if _ok else "warning")
         return {"code": 200 if _ok else 500, "msg": _msg, "data": _data}
     except Exception as e:
         add_operation_log("模型管理", f"语音识别模型操作异常:{str(e)}", "error")
         return {"code": 500, "msg": f"语音识别模型操作异常: {str(e)}", "data": None}
+# ==================== 工具按需下载接口（PACK-SLIM-001 阶段 C-2） ====================
+# 设计原则:
+#   1. 本层只做「触发 + 查询」，不做任何下载进度状态管理——进度全部实时读盘推算，
+#      避免「接口自维护状态」与真实文件出现双份真相；
+#   2. 字段完全复刻 asr_manager.status()（installed / expected_size / downloaded_bytes /
+#      total_bytes / progress_percent / downloading / message），前端两张卡片可复用同一套渲染；
+#   3. 落盘目录复用既有探测口径（media_reader.find_ffmpeg / rag_manager.EMB_MODEL_NAME），
+#      保证「下载完必定被探测到」，不另造路径规则。
+def _tools_target_dir(name: str) -> str:
+    """解析工具落盘目录（与 media_reader.find_ffmpeg 探测口径严格同源，禁止硬编码盘符）
+
+    ffmpeg:
+        打包环境（PyInstaller onedir）→ sys._MEIPASS/bin，即 <EXE目录>/_internal/bin
+            —— 与 find_ffmpeg 候选 1 完全一致，保证「下载完必被探测到」。
+               旧实现只返回 EXE 同级 bin，而 onedir 实际把 bin 打进 _internal，
+               导致下载能成功、状态检测却永远查不到真实文件（PACK-SLIM-001 阶段 F-1 根因）。
+        打包环境（onefile，无 _MEIPASS）→ EXE 同级 bin（find_ffmpeg 候选 2/3 可命中）
+        源码环境 → media_reader.BASE_DIR/bin（find_ffmpeg 候选 4 必然命中，零改动）
+    gte-small-zh:直接复用 rag_manager.EMB_MODEL_NAME（已实现 frozen/源码双分支口径）
+    """
+    if name == "gte-small-zh":
+        import rag_manager as _rag
+        return _rag.EMB_MODEL_NAME
+    import media_reader as _mr
+    if getattr(_sys, "frozen", False):
+        # 候选 1 优先:onedir 下 _MEIPASS 指向 _internal，与 find_ffmpeg 首个候选同源
+        _meipass = getattr(_sys, "_MEIPASS", None)
+        if _meipass:
+            return os.path.join(_meipass, "bin")
+        return os.path.join(os.path.dirname(os.path.abspath(_sys.executable)), "bin")
+    return os.path.join(_mr.BASE_DIR, "bin")
 
 
+def _tool_status_one(name: str, item: Dict[str, Any]) -> Dict[str, Any]:
+    """单个工具的就绪/进度状态（只读文件系统；任何异常降级为未安装，绝不抛）"""
+    target_dir = _tools_target_dir(name)
+    mode = str(item.get("mode") or "").strip().lower()
+    expected = int(item.get("expected_size") or 0)
+    targets: List[str] = []
+    try:
+        if mode == "archive":
+            for m in (item.get("members") or []):
+                targets.append(os.path.join(target_dir, str(m.get("dest") or "")))
+        else:
+            targets.append(os.path.join(target_dir, str(item.get("filename") or "")))
+    except Exception:
+        targets = []
+
+    installed = bool(targets)
+    for p in targets:
+        try:
+            if not (os.path.isfile(p) and os.path.getsize(p) > 0):
+                installed = False
+                break
+        except Exception:
+            installed = False
+            break
+
+    # 探测兜底（PACK-SLIM-001 阶段 F-1）:
+    # 为何需要:target_dir 只是「下载落盘目录」，而真实文件可能位于 find_ffmpeg 的其它候选
+    #   （旧版本包把 bin 打进 _internal、或用户手动放到 EXE 同级 bin）。仅按 target_dir 直查会误判「未下载」。
+    # 做法:复用 media_reader.find_ffmpeg 的 5 级探测做二次确认，全部成员都命中才算已安装，
+    #   并把真实目录回填到 target_dir / files，保证页面显示的路径与实际位置一致。
+    # 注意:本兜底只做「存在性确认」，不做执行校验，不引入任何外部命令调用（检测接口必须只读且轻量）。
+    if not installed and mode == "archive" and targets:
+        try:
+            import media_reader as _mr
+            _found_dir = ""
+            for _p in targets:
+                _stem = os.path.splitext(os.path.basename(_p))[0]
+                if not _stem:
+                    _found_dir = ""
+                    break
+                _hit = _mr.find_ffmpeg(_stem)
+                if not _hit:
+                    _found_dir = ""
+                    break
+                if not _found_dir:
+                    _found_dir = os.path.dirname(_hit)
+            if _found_dir:
+                installed = True
+                target_dir = _found_dir
+                targets = [os.path.join(_found_dir, os.path.basename(x)) for x in targets]
+        except Exception:
+            pass
+
+    downloaded = 0
+    if installed:
+        downloaded = expected if expected > 0 else 0
+    else:
+        # 未完成:统计临时包 .part 字节（archive 为 _tmp_<name>.zip.part；file 为 <filename>.part）
+        if mode == "archive":
+            _part_names = ["_tmp_%s.zip.part" % name]
+        else:
+            _part_names = [str(item.get("filename") or "") + ".part"]
+        for pn in _part_names:
+            pp = os.path.join(target_dir, pn)
+            try:
+                if os.path.isfile(pp):
+                    downloaded = max(downloaded, os.path.getsize(pp))
+            except Exception:
+                pass
+
+    total_bytes = expected if expected > 0 else 0
+    if total_bytes > 0:
+        progress_percent = round(min(100.0, max(0.0, downloaded * 100.0 / total_bytes)), 2)
+    else:
+        progress_percent = 100.0 if installed else 0.0
+    downloading = (not installed) and downloaded > 0
+    if installed:
+        message = "已就位"
+    elif downloading:
+        message = "下载中（%s MB）" % round(downloaded / 1048576.0, 1)
+    else:
+        message = "未下载"
+    return {
+        "name": name,
+        "mode": mode,
+        "installed": installed,
+        "target_dir": target_dir,
+        "files": targets,
+        "expected_size": expected,
+        "downloaded_bytes": downloaded,
+        "total_bytes": total_bytes,
+        "progress_percent": progress_percent,
+        "downloading": downloading,
+        "message": message,
+    }
+
+
+@app.get("/api/tools/status")
+async def tools_status():
+    """查询全部按需下载工具的就绪状态与进度（只读轮询接口，不写操作日志）"""
+    try:
+        import download_manager as _dm
+        items = []
+        for _name, _item in (_dm.TOOL_MANIFESTS or {}).items():
+            try:
+                items.append(_tool_status_one(_name, _item))
+            except Exception as _e:
+                items.append({"name": _name, "installed": False,
+                              "downloading": False, "progress_percent": 0.0,
+                              "message": "状态查询异常:%s" % _e})
+        return {"code": 200, "msg": "ok", "data": {"tools": items}}
+    except Exception as e:
+        return {"code": 500, "msg": "工具状态查询失败: %s" % str(e), "data": None}
+
+
+class ToolDownloadRequest(BaseModel):
+    name: str = ""
+
+
+def _tool_download_bg(name: str) -> None:
+    """后台线程池里真正执行下载（异常必须内部兜住，否则 task 异常无人回收）"""
+    try:
+        import download_manager as _dm
+        item = (_dm.TOOL_MANIFESTS or {}).get(name)
+        if not isinstance(item, dict):
+            add_operation_log("工具下载", "%s:清单中不存在该工具" % name, "error")
+            return
+        r = _dm.download_item(item, _tools_target_dir(name))
+        _ok = bool(r.get("ok"))
+        _msg = r.get("message") or ("下载完成" if _ok else "下载失败")
+        add_operation_log("工具下载", "%s:%s" % (name, _msg), "info" if _ok else "warning")
+    except Exception as e:
+        add_operation_log("工具下载", "%s:下载异常 %s" % (name, str(e)), "error")
+
+
+@app.post("/api/tools/download")
+async def tools_download(req: ToolDownloadRequest):
+    """触发按需下载:丢线程池后立即返回「已开始」，进度由 /api/tools/status 轮询"""
+    _name = str(req.name or "").strip()
+    try:
+        import download_manager as _dm
+        _manifests = _dm.TOOL_MANIFESTS or {}
+        if _name not in _manifests:
+            return {"code": 400,
+                    "msg": "未知工具:%s（仅支持 %s）" % (_name or "(空)", "/".join(_manifests.keys())),
+                    "data": None}
+        # 已就位就不重复下（114MB 外网包重复下载毫无意义）
+        _st = _tool_status_one(_name, _manifests[_name])
+        if _st.get("installed"):
+            return {"code": 200, "msg": "%s:已就位，无需重复下载" % _name, "data": _st}
+        # create_task 而非 await:await 会把请求挂到整包下载完（114MB 可能几十分钟）
+        asyncio.create_task(asyncio.to_thread(_tool_download_bg, _name))
+        add_operation_log("工具下载", "%s:开始下载" % _name, "info")
+        # 阶段 D 建议 1 修复:create_task 只是把任务投递给线程池，此刻后台线程尚未创建 .part，
+        # 若直接返回上面取到的 _st，downloading 仍为 False、progress_percent 为 0，
+        # 与 msg「已开始下载」语义错位 → 前端点「下载」第一帧显示「未下载」= 体感「点了没反应」。
+        # 故这里显式构造「已开始」态返回（进度 0），真实进度随后由 /api/tools/status 轮询刷新。
+        _started = dict(_st)
+        _started["downloading"] = True
+        _started["progress_percent"] = 0
+        _started["message"] = "%s:已开始下载" % _name
+        return {"code": 200,
+                "msg": "%s:已开始下载，请轮询 /api/tools/status 查看进度" % _name,
+                "data": _started}
+    except Exception as e:
+        add_operation_log("工具下载", "%s:触发下载异常 %s" % (_name, str(e)), "error")
+        return {"code": 500, "msg": "触发下载异常: %s" % str(e), "data": None}
+
+
+class RepositoryPathSetRequest(BaseModel):
+    new_path: str
+    migrate_files: bool = False # 是否迁移原有仓库文件到新路径
 class RepositoryPathSetRequest(BaseModel):
     new_path: str
     migrate_files: bool = False # 是否迁移原有仓库文件到新路径
@@ -5807,8 +6093,9 @@ async def recall_recent(limit: int = 50):
     return {"snapshots": result, "total": len(RECALL_LOG)}
 
 @app.get("/api/memory/recall/stream")
-async def recall_stream():
+async def recall_stream(request: Request):
     """召回观测台独立广播SSE:订阅池模式支持多页面同时连接，与对话SSE_CONNECTIONS完全隔离互不影响"""
+    # 【FIX-SSE-DISCONNECT-001·B】request 由 FastAPI 自动注入，前端调用方式零影响
     global global_event_loop
     import asyncio
     global_event_loop = asyncio.get_running_loop()
@@ -5821,6 +6108,9 @@ async def recall_stream():
             connected = json.dumps({"type": "connected", "time": time.strftime("%H:%M:%S")}, ensure_ascii=False)
             yield f"data: {connected}\n\n"
             while True:
+                # 【FIX-SSE-DISCONNECT-001·B】主动断连检测，前端断开立即退出
+                if await request.is_disconnected():
+                    return
                 get_task = asyncio.create_task(queue.get())
                 done, pending = await asyncio.wait(
                     [get_task], timeout=30, return_when=asyncio.FIRST_COMPLETED
@@ -5842,14 +6132,21 @@ async def recall_stream():
         except asyncio.CancelledError:
             pass
         except Exception as e:
+            # 【FIX-SSE-DISCONNECT-001·C】客户端断连的协议级异常兜底（类名/模块名白名单）
+            _ename = type(e).__name__
+            _emod = type(e).__module__ or ""
+            if _ename in ("LocalProtocolError", "ConnectionClosed", "ClientDisconnected", "ClientDisconnect") \
+                    or _emod.startswith("h11") or _emod.startswith("uvicorn"):
+                return
+            # 非断连类真错误:打印上下文后上抛，绝不静默吞掉
             print(f"⚠️ 召回观测SSE连接异常断开: {str(e)}")
+            raise
         finally:
             RECALL_SUBSCRIBERS.discard(queue)
 
     return EventSourceResponse(event_generator(), media_type="text/event-stream")
 
 # -------------------------- 样本/训练/记忆接口（兼容原有业务） --------------------------
-    return EventSourceResponse(event_generator(), media_type="text/event-stream")
 
 class RecallEvalRequest(BaseModel):
     snapshot_id: str
@@ -7083,7 +7380,7 @@ class ProjectManualSyncRequest(BaseModel):
 async def sync_manual_detail(req: ProjectManualSyncRequest):
     """同步更新手册的明细清单（手动入口:立即执行，不走监听防抖队列）"""
     try:
-        result = project_manual_manager.update_manual_detail_table(req.manual_path)
+        result = await asyncio.to_thread(project_manual_manager.update_manual_detail_table, req.manual_path)
         result_code = result.get("code", 200)
         # 乐观锁冲突:AST扫描期间手册被外部手写修改，本轮已放弃，提示前端稍后重试
         if result_code == 409:
@@ -7481,11 +7778,20 @@ def start_api_server(port=8000):
             # 端口已提前校验可用
             print(f"✅ API服务启动成功，访问地址:http://127.0.0.1:{use_port}")
             print(f"📖 接口调试文档：http://127.0.0.1:{use_port}/docs")
+            # 【FIX-SSE-DISCONNECT-001·A】timeout_keep_alive 仅影响「请求之间的空闲连接复用」，
+            # SSE 响应开始后（headers 已发、正在流式下发）此参数不生效，仅作辅助防线；
+            # 取 75 秒 > SSE 心跳 30 秒的 2.5 倍，避免空闲期被误判为死连接而清理。
+            # 【FIX-SSE-KEEPALIVE-002】显式锁定 h11 协议实现:
+            # 上面已给 uvicorn H11Protocol.timeout_keep_alive_handler 打过补丁，
+            # 若 uvicorn 走 httptools 实现（http="auto" 且装了 httptools），补丁将不生效。
+            # 报错栈实证本机原本就走 h11_impl，锁定它不改变现有行为，同时保证补丁 100% 命中。
             uvicorn.run(
                 app,
                 host="0.0.0.0", # 兼容localhost和127.0.0.1访问
                 port=use_port,
-                log_level="error"
+                log_level="error",
+                timeout_keep_alive=75,
+                http="h11"
             )
         except Exception as e:
             print(f"❌ API服务启动失败: {str(e)}")

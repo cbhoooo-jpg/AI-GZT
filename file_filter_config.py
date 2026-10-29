@@ -19,6 +19,9 @@
     2. 点（.）开头的文件一律保留（如 .gitignore/.gitattributes 是真实项目文件）；
     3. 目录名/文件名均采用【精确匹配】黑名单，不使用前缀/子串匹配，
        避免误杀 venv_demo.py、my_venv_tools/ 这类正常命名；
+       唯一例外是虚拟环境变体（venv310/venv39/env_py311）——名字前缀 + 内容指纹
+       双校验同时命中才剪枝（见 VENV_DIR_PREFIXES / _has_venv_markers），
+       且只剪虚拟环境根目录，Lib / Scripts 永不入黑名单（父目录剪掉后子目录自然不遍历）；
     4. 文件按后缀 + 文件名黑名单过滤。
 """
 
@@ -43,6 +46,21 @@ EXCLUDE_DIR_NAMES = frozenset({
     'logs', 'log', 'backup', '备份文件夹', 'code_rag',
     'temp', 'tmp', 'models', '.cache', 'gte-small-zh',
 })
+# ==================== 虚拟环境变体识别（名字前缀 + 内容指纹双校验） ====================
+# 背景:EXCLUDE_DIR_NAMES 采用精确名字匹配（防误杀 venv_demo/ 这类正常命名），
+#       代价是 venv310 / venv39 / env_py311 这类带版本后缀的虚拟环境全部漏网。
+#       实测 venv310 单目录 6.4 万文件（Lib/site-packages 内全是 .py），
+#       会全量进入 RAG 索引与 watchdog 监听，是"入库 8 小时+"的主因。
+# 方案:仅"名字前缀命中"还不够，必须叠加"内容指纹命中"才判定为虚拟环境，
+#       两者同时成立才剪枝，从根上杜绝误杀 environment/、envelope/ 等业务目录。
+VENV_DIR_PREFIXES = ('venv', '.venv', 'env')   # 名字前缀候选（小写比较）
+VENV_MARKER_FILES = (                           # 内容指纹:必须存在其中之一的文件（相对 venv 根）
+    'pyvenv.cfg',           # venv / virtualenv 标准标记，最可靠
+    'Scripts/python.exe',   # Windows 虚拟环境解释器
+)
+VENV_MARKER_DIRS = (                            # 内容指纹:必须存在其中之一的目录（相对 venv 根）
+    'Lib/site-packages',    # 带依赖的 venv 包目录
+)
 
 # 点开头目录中的"真实项目目录"白名单:不参与"点开头目录默认排除"约定
 KEEP_DIR_NAMES = frozenset({
@@ -71,14 +89,43 @@ EXCLUDE_FILE_NAMES = frozenset({
 EXCLUDE_FILE_SUFFIXES = frozenset({
     '.min.js', '.min.css',   # 前端压缩库产物
 })
+
+
+def _has_venv_markers(dir_path):
+    """虚拟环境内容特征校验:命中任一指纹即判定为虚拟环境（防误杀的核心）
+
+    只做少量 os.path 探测（毫秒级以内），不遍历目录、不读文件内容。
+    兜底:任何异常一律返回 False（宁可漏剪一个虚拟环境，也不误杀业务目录）。
+    :param dir_path: 候选目录的完整绝对路径
+    返回 True 表示该目录确实是虚拟环境。
+    """
+    try:
+        if not dir_path or not os.path.isdir(dir_path):
+            return False
+        # 指纹一/二:标准标记文件（pyvenv.cfg / Scripts/python.exe）
+        for rel in VENV_MARKER_FILES:
+            if os.path.isfile(os.path.join(dir_path, *rel.split('/'))):
+                return True
+        # 指纹三:包目录 Lib/site-packages 存在
+        for rel in VENV_MARKER_DIRS:
+            if os.path.isdir(os.path.join(dir_path, *rel.split('/'))):
+                return True
+        return False
+    except Exception:
+        return False
+
+
 # ==================== 判断函数 ====================
-def is_noise_dir(dir_name):
+def is_noise_dir(dir_name, dir_path=None):
     """判断目录名是否为应排除的噪音目录（精确匹配，不做前缀/子串匹配）
 
     规则:
       1. 白名单目录（KEEP_DIR_NAMES，如 .github）一律保留；
       2. 点（.）开头目录默认排除（工具生成约定，如 .git/.venv/.idea）；
-      3. 命中 EXCLUDE_DIR_NAMES 黑名单的目录排除。
+      3. 命中 EXCLUDE_DIR_NAMES 黑名单的目录排除；
+      4. 传入 dir_path 且目录名以虚拟环境前缀（venv / .venv / env）开头时，
+         再校验内容指纹（pyvenv.cfg / Scripts/python.exe / Lib/site-packages），
+         命中才排除，避免误杀 environment/、venv_demo/ 这类正常业务目录。
     返回 True 表示应排除。
     """
     if not dir_name:
@@ -89,8 +136,16 @@ def is_noise_dir(dir_name):
     # 点开头目录默认排除（工具生成目录的通用约定）
     if dir_name.startswith('.'):
         return True
-    # 黑名单精确匹配
-    return dir_name in EXCLUDE_DIR_NAMES
+    # 黑名单精确匹配（dir_path 未传时，行为与历史版本完全一致，向后兼容）
+    if dir_name in EXCLUDE_DIR_NAMES:
+        return True
+    # 新增:虚拟环境变体（venv310 / venv39 / env_py311 等）
+    # 名字前缀命中还不够，必须叠加内容指纹命中，避免误杀 environment/、venv_demo/
+    if dir_path:
+        low = dir_name.lower()
+        if any(low.startswith(p) for p in VENV_DIR_PREFIXES):
+            return _has_venv_markers(dir_path)
+    return False
 
 
 def is_noise_file(file_name):
@@ -133,8 +188,8 @@ def prune_walk_dirs(dirs, root=None):
     removed = []
     kept = []
     for d in dirs:
-        # 静态噪音目录黑名单（精确匹配）
-        if is_noise_dir(d):
+        # 静态噪音目录黑名单（精确匹配 + 虚拟环境变体双校验，需传完整路径供指纹校验）
+        if is_noise_dir(d, os.path.join(root, d) if root else None):
             removed.append(d)
             continue
         # 动态隔离路径:命中隔离目录时整棵子树跳过（前缀匹配）
