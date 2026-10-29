@@ -136,3 +136,5 @@ gh_asr.json
 tools/_test_speech.wav
 tools/_tts_text.txt
 tools/_gen_tts.ps1
+# ASR 模型下载后生成的运行时版本标记，不入库
+version.txt
