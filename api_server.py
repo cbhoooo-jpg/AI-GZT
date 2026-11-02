@@ -2005,7 +2005,9 @@ async def chat(req: ChatRequest):
                 # 双保险口径:方舟（doubao-seed 系）认 thinking；OpenAI 系认 reasoning_effort；互不认均为无害透传
                 _slot_call_kwargs["extra_body"] = {"thinking": {"type": "enabled"}, "reasoning_effort": "high"}
             try:
-                output_stream = _slot_client.chat.completions.create(**_slot_call_kwargs)
+                # 【FRONTEND-PERF-001 阶段一-改动2】原同步 httpx.Client 建连+等首包在事件循环内阻塞全站，
+                #   只把「建连拿 stream 对象」这一步丢线程池；后续 for chunk in output_stream 已由 _produce_chunks 后台线程接管，禁止再包。
+                output_stream = await asyncio.to_thread(lambda: _slot_client.chat.completions.create(**_slot_call_kwargs))
             except TypeError as _reason_err:
                 # 兜底:客户端不认 thinking/reasoning_effort/extra_body → 去掉后原样重试一次（保证任何客户端都不再报错中断）
                 if _reasoning_on and ("reasoning_effort" in str(_reason_err) or "extra_body" in str(_reason_err) or "thinking" in str(_reason_err)):
@@ -2829,7 +2831,9 @@ async def chat(req: ChatRequest):
                                 _tmp_task_id = "tmp_%s_%06d" % (time.strftime("%Y%m%d%H%M%S"),
                                                                  int.from_bytes(os.urandom(3), "big") % 1000000)
                                 _handle = command_runner.start_command(cmd, cwd=None, task_id=_tmp_task_id)
-                                _wait_r = command_runner.wait_or_promote(_handle, _exec_timeout)
+                                # 【FRONTEND-PERF-001 阶段一-改动1】原同步死等会独占 uvicorn 唯一事件循环（最长 60 秒），
+                                #   wait_or_promote 内部仅 proc.poll() 轮询 + 本地文件 IO，无跨线程独占资源，安全丢线程池执行。
+                                _wait_r = await asyncio.to_thread(command_runner.wait_or_promote, _handle, _exec_timeout)
                                 if _wait_r.get("finished"):
                                     # 窗口内结束:读完整日志（runner内部双解码），继续走下方truncate_tool_output统一截断+完整落盘
                                     _output = command_runner.read_tail(_handle, lines=100000)
