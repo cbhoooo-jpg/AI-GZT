@@ -27,6 +27,15 @@ except ImportError:
 # 全局文件更新缓存:key=文件绝对路径，value=最后修改时间戳，用于增量校验
 LAST_UPDATE_CACHE = {}
 
+# 【FRONTEND-PERF-002 阶段一】RAG 专用线程池，与 asyncio 默认线程池物理隔离
+# 根因:add_file / delete_file / delete_project / build_full_index 四个写操作共用 self._write_lock 串行，
+#      但"串行等锁"的线程照样占着默认池槽位。一次任务连续编辑 20+ 文件即投递 20+ 个写任务，
+#      全部堆在 asyncio 默认池（本机 20 核 → min(32, 24) = 24 槽）里排队，仅 1 个真正在跑，
+#      导致 FRONTEND-PERF-001 阶段一那两处 await asyncio.to_thread(...) 拿不到空槽 → 等同于未修。
+# max_workers=2 足够:写操作已由 _write_lock 串行化，2 槽即"1 跑 1 等"；槽位再多也不能并发，
+#      反而会拖长解释器退出时的线程等待时间。
+RAG_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="rag_io")
+
 # 全局配置
 # 兼容PyInstaller打包环境:打包后使用sys.executable所在目录，开发环境使用__file__所在目录
 import sys
