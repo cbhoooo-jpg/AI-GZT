@@ -19,10 +19,14 @@ import os
 import sys
 import re
 import time
+import threading
 from typing import List, Dict
 
 class MemoryCache:
     def __init__(self, meta_path: str = "./memory_meta.json", config_path: str = "./memory_config.json"):
+        # 【PERF-002 阶段二】线程锁必须在 __init__ 最开头创建:
+        # __init__ 末尾会调用 self._save()，而 _save 已加锁，若锁创建晚于 _save 会抛 AttributeError
+        self._lock = threading.RLock()
         # 加载配置文件
         self.config_path = config_path
         self.load_config()
@@ -210,6 +214,13 @@ class MemoryCache:
         cleaned = self._clean_recall_content(content)
         return cleaned if cleaned else content
     def add_memory(self, content: str, tags: List[str] = None, session_id: str = None) -> int:
+        """【PERF-002 阶段二】粗粒度加锁包装:FAISS 索引非线程安全，写入与重建必须互斥。
+        RLock 可重入，内部 _add_memory_impl 调用已加锁的 _save 不会自死锁。
+        """
+        with self._lock:
+            return self._add_memory_impl(content, tags, session_id)
+
+    def _add_memory_impl(self, content: str, tags: List[str] = None, session_id: str = None) -> int:
         """新增记忆到缓存，支持绑定会话ID，自动加毫秒级时间戳"""
         # 超长记忆自动压缩工具调用冗余内容
         content = self._compress_tool_content(content)
@@ -258,7 +269,14 @@ class MemoryCache:
         return session_memories[:rounds]
 
     def recall_memory(self, query: str, top_k: int = None, threshold: float = None, **kwargs) -> Dict:
-        """召回相关记忆：返回固定召回+向量召回两部分内容，互相独立不干扰"""
+        """【PERF-002 阶段二】粗粒度加锁包装:FAISS index.search 与 build_full_vector_index 的 index.reset 必须互斥，
+        否则重建索引瞬间会读到半截索引或崩溃。RLock 可重入，内部调用已加锁的 _save 不会自死锁。
+        """
+        with self._lock:
+            return self._recall_memory_impl(query, top_k, threshold, **kwargs)
+
+    def _recall_memory_impl(self, query: str, top_k: int = None, threshold: float = None, **kwargs) -> Dict:
+        """召回相关记忆:返回固定召回+向量召回两部分内容，互相独立不干扰"""
         # 优先使用传入参数，没有则用配置文件参数
         top_k = top_k if top_k is not None else self.config["recall_top_k"]
         threshold = threshold if threshold is not None else self.config["similarity_threshold"]
@@ -518,12 +536,22 @@ class MemoryCache:
         return ready
 
     def mark_synced(self, memory_ids: List[int]) -> None:
+        """【PERF-002 阶段二】粗粒度加锁包装，保护 self.meta 写与 _save"""
+        with self._lock:
+            return self._mark_synced_impl(memory_ids)
+
+    def _mark_synced_impl(self, memory_ids: List[int]) -> None:
         """标记记忆已同步到LoRA，后续不再召回"""
         for mid in memory_ids:
             if str(mid) in self.meta:
                 self.meta[str(mid)]["synced_to_lora"] = True
         self._save()
     def clear_project_memory(self, project_name: str = "default") -> int:
+        """【PERF-002 阶段二】粗粒度加锁包装，保护 self.meta 整体替换与索引重建"""
+        with self._lock:
+            return self._clear_project_memory_impl(project_name)
+
+    def _clear_project_memory_impl(self, project_name: str = "default") -> int:
         """清空指定项目的所有记忆，project_name传"default"清空全局主记忆库，传项目名清空对应项目记忆
         返回实际删除的记忆条数
         """
@@ -553,6 +581,11 @@ class MemoryCache:
         print(f"🗑️ 已清空项目【{project_name}】的记忆，共删除{deleted_count}条，剩余{len(self.meta)}条")
         return deleted_count
     def build_full_vector_index(self):
+        """【PERF-002 阶段二】粗粒度加锁包装:index.reset()+重灌期间其他线程不得 search"""
+        with self._lock:
+            return self._build_full_vector_index_impl()
+
+    def _build_full_vector_index_impl(self):
         """全量重建记忆向量索引，和当前meta中的记忆完全对齐，清除所有残留向量，同步重置ID为连续值避免错位"""
         if self.index is None or self.encoder is None:
             print("⚠️ 向量模型或索引未加载，跳过全量重建")
@@ -580,6 +613,11 @@ class MemoryCache:
         print("✅ 记忆向量索引全量重建完成，ID已重置为连续值，无错位问题")
 
     def _save(self) -> None:
+        """【PERF-002 阶段二】粗粒度加锁包装:index 序列化与 meta json 落盘不得并发写同一文件"""
+        with self._lock:
+            return self._save_impl()
+
+    def _save_impl(self) -> None:
         """持久化数据"""
         if self.index is not None:
             # faiss 底层用 C++ fopen 打开文件，Windows 下不认中文路径（Illegal byte sequence），
