@@ -7,6 +7,8 @@
 import os
 import re
 import shutil
+import time
+import threading
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 from typing import Tuple, Optional, Literal
@@ -17,7 +19,7 @@ from .file_editor_config import (
     MATCH_THRESHOLD, BASE_LINE_THRESHOLD, SHORT_BASE_SCORE_THRESHOLD,
     MAX_RETRY_TIMES, RETRY_ADD_CONTEXT_LINES,
     BACKUP_DIR, SUPPORTED_FILE_TYPES, PROJECT_ROOT, REPOSITORY_PATH,
-    BACKUP_RETENTION_DAYS, BACKUP_MAX_COUNT
+    BACKUP_RETENTION_DAYS, BACKUP_MAX_COUNT, BACKUP_DEDUP_WINDOW_SECONDS
 )
 
 class ContentMatcher:
@@ -181,6 +183,10 @@ class IntelligentFileEditor:
         self.matcher = ContentMatcher()
         # 会话级备份缓存，存储已备份的(会话ID, 文件绝对路径)元组
         self.session_backup_cache = set()
+        # 【PERF-004 第5批】时间窗口去重记录:{规范绝对路径小写: 上次备份时间戳}
+        # 进程内存储，重启重置；接受随编辑文件数自然增长，不持久化
+        self._last_backup_ts = {}
+        self._backup_ts_lock = threading.Lock()
         # 自动创建备份目录
         if ENABLE_BACKUP and not os.path.exists(BACKUP_DIR):
             os.makedirs(BACKUP_DIR, exist_ok=True)
@@ -191,10 +197,25 @@ class IntelligentFileEditor:
             return file_path
         return os.path.join(PROJECT_ROOT, file_path)
 
-    def _backup_file(self, file_path: str) -> bool:
-        """修改前自动备份原文件"""
+    def _backup_file(self, file_path: str, force: bool = False) -> bool:
+        """修改前自动备份原文件
+
+        force=True:跳过时间窗口去重（全量备份 / 恢复前保护 / 写入失败回滚必须强制留底）
+        force=False:同一文件在 BACKUP_DEDUP_WINDOW_SECONDS 窗口内只备份第一次
+                     窗口配置为 0 表示禁用去重（退回「每次修改都备份」旧行为）
+        """
         if not ENABLE_BACKUP:
             return True
+        # 【PERF-004 第5批】时间窗口去重:AI 一轮对话连续改 N 处（几秒内）只留 1 份原始版本
+        abs_path_key = os.path.normpath(file_path).lower()
+        if not force and BACKUP_DEDUP_WINDOW_SECONDS > 0:
+            now_ts = time.time()
+            with self._backup_ts_lock:
+                last_ts = self._last_backup_ts.get(abs_path_key)
+            if last_ts is not None and (now_ts - last_ts) < BACKUP_DEDUP_WINDOW_SECONDS:
+                if DEBUG:
+                    print(f"【备份去重】{BACKUP_DEDUP_WINDOW_SECONDS}秒窗口内已备份，跳过本次备份")
+                return True
         try:
             file_name = os.path.basename(file_path)
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -212,6 +233,9 @@ class IntelligentFileEditor:
             encoded_path = rel_path.replace('/', '@').replace('.', '-')
             backup_path = os.path.join(BACKUP_DIR, f"{timestamp}_{encoded_path}#{file_name}")
             shutil.copy2(file_path, backup_path)
+            # 【PERF-004 第5批】备份成功才记录时间戳，失败不记录（下次仍会尝试）
+            with self._backup_ts_lock:
+                self._last_backup_ts[abs_path_key] = time.time()
             if DEBUG:
                 print(f"【文件备份】已备份到:{backup_path}")
             return True
@@ -229,7 +253,8 @@ class IntelligentFileEditor:
         if not os.path.isfile(file_path):
             return False, f"路径不是文件:{file_path}"
         try:
-            backup_success = self._backup_file(file_path)
+            # 全量备份:每个文件都必须备份，跳过窗口去重
+            backup_success = self._backup_file(file_path, force=True)
             if backup_success:
                 return True, f"文件备份成功:{os.path.basename(file_path)}"
             else:
@@ -350,7 +375,8 @@ class IntelligentFileEditor:
                 os.makedirs(parent_dir, exist_ok=True)
             if os.path.exists(original_abs_path):
                 # 文件仍存在:恢复前先备份当前最新版本，双重保险
-                self._backup_file(original_abs_path)
+                # 恢复前保护性留底:必须强制备份，不受窗口去重影响
+                self._backup_file(original_abs_path, force=True)
                 # 覆盖原文件
                 shutil.copy2(backup_path, original_abs_path)
                 return True, f"恢复成功，已自动备份恢复前的最新版本"
@@ -527,7 +553,8 @@ class IntelligentFileEditor:
         except Exception as e:
             # 写入失败自动回滚
             if ENABLE_BACKUP:
-                self._backup_file(abs_file_path)
+                # 写入失败回滚前必须强制留底:回滚紧接上一次成功备份，必落在窗口内
+                self._backup_file(abs_file_path, force=True)
                 with open(abs_file_path, 'w', encoding='utf-8') as f:
                     f.write(original_content)
             return False, f"写入文件失败，已回滚：{str(e)}"

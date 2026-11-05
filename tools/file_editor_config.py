@@ -59,3 +59,7 @@ SUPPORTED_FILE_TYPES: tuple = (
 # 备份保留策略
 BACKUP_RETENTION_DAYS: int = 30  # 备份文件默认保留天数，超过自动清理
 BACKUP_MAX_COUNT: int = 1000  # 最大备份文件数量，超过自动清理最早的备份
+# 【PERF-004 第5批】备份粒度去重窗口:同一文件在该时间窗口内只备份第一次
+# 背景:AI 一轮对话连续改 N 处通常几秒内完成，窗口可合并为 1 份（改之前的原始版本）
+# 特殊值:配置为 0 表示禁用去重，退回「每次修改都备份」的旧行为
+BACKUP_DEDUP_WINDOW_SECONDS: int = 300  # 默认 300 秒（5 分钟），建议可调区间 60~3600
