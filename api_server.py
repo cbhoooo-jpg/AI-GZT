@@ -1708,7 +1708,7 @@ system_prompt: str = """你是资深全栈开发工程师，一个严谨的分�
 @app.post("/api/chat")
 async def chat(req: ChatRequest):
     global CURRENT_PROJECT
-    import asyncio
+    # 【PERF-002 阶段二·返工】原此处局部 import asyncio 冗余（全局 L15 已导入），已删除，避免 symtable 误报 is_local=True
     # ⚠️ 工具清单同步提醒（新增工具必须同步，缺一处即故障）
     # 新增工具后，必须同步到 orchestrator.py 的 _execute_tool_sync（次级执行器），
     # 否则次级模型调用会报「❌ 未识别的工具:xxx」
@@ -1796,7 +1796,10 @@ async def chat(req: ChatRequest):
     # 新增：记录AI接收用户提问日志
     # 2. 召回记忆:历史会话不足触发轮数时不做向量召回，触发轮数页面可改
     current_project_name = CURRENT_PROJECT.get("project_name", "default") if CURRENT_PROJECT else "default"
-    recall_result = memory_cache.recall_memory(req.query, project_name=current_project_name)
+    # 【PERF-002 阶段二】recall_memory 改线程池异步:内部含 FAISS 检索 + 全量 meta 写盘，同步直调会阻塞事件循环。
+    # 必须用 asyncio.to_thread（默认线程池），禁止用 _run_rag（RAG 池仅 2 槽，专供 RAG 写操作，不可占用）。
+    # chat 函数内 import asyncio 在 L1711，早于本行，无 UnboundLocalError 风险。
+    recall_result = await asyncio.to_thread(memory_cache.recall_memory, req.query, project_name=current_project_name)
     trigger_rounds = memory_cache.config["recall_trigger_rounds"]
     # 会话轮数不足时自动跳过向量召回，避免资源浪费（current_session长度是轮数*2，除以2得到实际轮数）
     if len(current_session) // 2 < trigger_rounds:
@@ -2564,8 +2567,7 @@ async def chat(req: ChatRequest):
                                     op_abs_path = get_real_physical_path(file_name) if os.path.isabs(file_name) else get_real_physical_path(os.path.relpath(op_path, CURRENT_PROJECT["project_root"] if CURRENT_PROJECT["project_root"] else REPOSITORY_PATH))
                                     exec_result = f"✅ {operation}操作成功:{file_name}\n{msg}\n📂 文件绝对路径:{op_abs_path}\n操作完成后读取文件确认修改状态"
                                     add_operation_log("文件操作", f"✅ {operation}操作成功:{file_name}，绝对路径:{op_abs_path}")
-                                    # 异步更新RAG索引
-                                    import asyncio
+                                    # 异步更新RAG索引（局部 import asyncio 已删，改用全局 L15）
                                     asyncio.create_task(_run_rag(rag_manager.add_file, op_path))
                                     # 自动更新当前项目文件清单缓存
                                     update_current_project_file_list()
@@ -2942,8 +2944,7 @@ async def chat(req: ChatRequest):
                                 write_abs_path = get_real_physical_path(write_path)
                                 exec_result = f"✅ 写入文件成功:{file_name}（绝对路径:{write_abs_path}）"
                                 add_operation_log("文件操作", f"✅ 写入文件成功:{file_name}，绝对路径:{write_abs_path}")
-                                # 异步更新RAG
-                                import asyncio
+                                # 异步更新RAG（局部 import asyncio 已删，改用全局 L15）
                                 asyncio.create_task(_run_rag(rag_manager.add_file, write_path))
                                 # 如果路径在当前项目目录下，自动更新项目清单和手册
                                 if CURRENT_PROJECT["project_root"] and write_path.startswith(os.path.normpath(CURRENT_PROJECT["project_root"]).replace("\\", "/")):
@@ -3011,8 +3012,7 @@ async def chat(req: ChatRequest):
                                     else:
                                         exec_result = f"✅ 空文件创建成功:{path}（绝对路径:{create_abs_path}）"
                                         add_operation_log("文件操作", f"✅ 空文件创建成功:{path}，绝对路径:{create_abs_path}")
-                                # 异步更新RAG索引
-                                import asyncio
+                                # 异步更新RAG索引（局部 import asyncio 已删，改用全局 L15）
                                 asyncio.create_task(_run_rag(rag_manager.add_file, create_path))
                                 # 如果路径在当前项目目录下，自动更新项目清单和手册
                                 if CURRENT_PROJECT["project_root"] and create_path.startswith(os.path.normpath(CURRENT_PROJECT["project_root"]).replace("\\", "/")):
@@ -3058,8 +3058,7 @@ async def chat(req: ChatRequest):
                                 delete_abs_path = get_real_physical_path(delete_path)
                                 exec_result = f"✅ 删除成功:{file_name}（绝对路径:{delete_abs_path}）"
                                 add_operation_log("文件操作", f"✅ 删除成功:{file_name}，绝对路径:{delete_abs_path}")
-                                # 异步更新RAG索引
-                                import asyncio
+                                # 异步更新RAG索引（局部 import asyncio 已删，改用全局 L15）
                                 asyncio.create_task(_run_rag(rag_manager.delete_file, delete_path))
                                 # 如果路径在当前项目目录下，自动更新项目清单和手册
                                 if CURRENT_PROJECT["project_root"] and delete_path.startswith(os.path.normpath(CURRENT_PROJECT["project_root"]).replace("\\", "/")):
@@ -3120,8 +3119,7 @@ async def chat(req: ChatRequest):
                                 new_abs_path_std = get_real_physical_path(new_abs_path)
                                 exec_result = f"✅ 重命名成功:{old_path} → {new_name}（新路径绝对路径:{new_abs_path_std}）"
                                 add_operation_log("文件操作", f"✅ 重命名成功:{old_path} → {new_name}，新路径:{new_abs_path_std}")
-                                # 异步更新RAG索引（删除旧路径，添加新路径）
-                                import asyncio
+                                # 异步更新RAG索引（删除旧路径，添加新路径，局部 import asyncio 已删，改用全局 L15）
                                 asyncio.create_task(_run_rag(rag_manager.delete_file, old_abs_path))
                                 asyncio.create_task(_run_rag(rag_manager.add_file, new_abs_path))
                                 # 如果路径在当前项目目录下，自动更新项目清单和手册
@@ -7475,9 +7473,12 @@ class BackupCleanRequest(BaseModel):
 
 @app.get("/api/backup/list")
 async def get_backup_list():
-    """获取所有文件备份列表（返回平铺格式，前端自行分组，100%兼容原有逻辑）"""
+    """获取所有文件备份列表（返回平铺格式，前端自行分组，100%兼容原有逻辑）
+
+    【PERF-003 P1】同步磁盘 IO 投递默认线程池，避免阻塞事件循环。
+    """
     try:
-        success, backup_list = intelligent_file_editor.get_backup_list()
+        success, backup_list = await asyncio.to_thread(intelligent_file_editor.get_backup_list)
         if not success:
             raise HTTPException(status_code=500, detail="获取备份列表失败")
         return {"code": 200, "data": backup_list}
@@ -7486,9 +7487,12 @@ async def get_backup_list():
 
 @app.post("/api/backup/restore")
 async def restore_backup(req: BackupRestoreRequest):
-    """恢复指定备份文件到原路径"""
+    """恢复指定备份文件到原路径
+
+    【PERF-003 P1】同步磁盘 IO 投递默认线程池，避免阻塞事件循环。
+    """
     try:
-        success, msg = intelligent_file_editor.restore_backup(req.backup_file_name)
+        success, msg = await asyncio.to_thread(intelligent_file_editor.restore_backup, req.backup_file_name)
         if success:
             add_operation_log("备份管理", f"✅ 恢复备份成功:{req.backup_file_name}")
             # 触发文件变动广播
@@ -7503,9 +7507,12 @@ async def restore_backup(req: BackupRestoreRequest):
 
 @app.post("/api/backup/delete")
 async def delete_backup(req: BackupDeleteRequest):
-    """删除指定备份文件"""
+    """删除指定备份文件
+
+    【PERF-003 P1】同步磁盘 IO 投递默认线程池，避免阻塞事件循环。
+    """
     try:
-        success, msg = intelligent_file_editor.delete_backup(req.backup_file_name)
+        success, msg = await asyncio.to_thread(intelligent_file_editor.delete_backup, req.backup_file_name)
         if success:
             add_operation_log("备份管理", f"✅ 删除备份成功:{req.backup_file_name}")
             return {"code": 200, "msg": msg}
@@ -7520,7 +7527,9 @@ async def delete_backup(req: BackupDeleteRequest):
 async def clean_expired_backup(req: BackupCleanRequest):
     """清理过期备份，按保留天数/最大数量清理"""
     try:
-        success, msg, deleted_count = intelligent_file_editor.clean_expired_backup(
+        # 【PERF-003 P1】同步磁盘 IO 投递默认线程池；to_thread 支持关键字参数原样转发
+        success, msg, deleted_count = await asyncio.to_thread(
+            intelligent_file_editor.clean_expired_backup,
             retention_days=req.retention_days,
             max_count=req.max_count
         )
@@ -7534,9 +7543,85 @@ async def clean_expired_backup(req: BackupCleanRequest):
         add_operation_log("备份管理", f"❌ 清理过期备份异常:{str(e)}", "error")
         raise HTTPException(status_code=500, detail=f"清理备份失败: {str(e)}")
 
+def _full_backup_sync(root_path: str, backup_scope: str) -> tuple:
+    """【PERF-003 P1】全量备份同步实现:递归遍历磁盘 + 逐文件备份，属重 IO，必须经线程池调用。
+
+    参数:
+        root_path:    备份根目录（当前选中项目目录，或整个仓库目录）
+        backup_scope: 备份范围中文描述，仅用于写操作日志
+    返回:
+        (success_count, fail_count, skip_count) 三元组
+    说明:
+        · 本函数不抛 HTTPException（那是路由层职责），单文件异常按粒度吞掉并计入 fail_count；
+        · add_operation_log 纯同步（内部 _schedule_log_persist 用 threading.Timer 防抖，
+          不依赖事件循环），故可安全在线程池线程内调用，日志写入保留在此处。
+    """
+    # 过滤不需要备份的目录:复用统一剪枝器（点开头默认排除 + 虚拟环境变体指纹识别 + 动态隔离路径），
+    # 另加备份场景特有排除"上传文件夹"（用户上传的原始附件不纳入代码备份）；
+    # 剪枝后不再遍历 dist/.venv 等数万文件，备份速度大幅提升
+    # 二进制/大文件后缀黑名单（图片、视频、音频、压缩包、模型、临时文件）
+    blacklist_exts = {".tmp", ".log", ".pyc", ".zip", ".rar", ".7z", ".gz", ".tar", ".gguf", ".bin",
+                      ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".svg", ".ico",
+                      ".mp4", ".avi", ".mov", ".mkv", ".flv", ".wmv", ".webm",
+                      ".mp3", ".wav", ".flac", ".aac", ".ogg",
+                      ".exe", ".dll", ".so", ".dylib", ".iso", ".dmg", ".pkg",
+                      ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"}
+    MAX_BACKUP_FILE_SIZE = 20 * 1024 * 1024  # 单文件最大备份20MB，超过自动跳过
+
+    success_count = 0
+    fail_count = 0
+    skip_count = 0
+    # 递归遍历所有文件
+    for root, dirs, files in os.walk(root_path):
+        # 复用统一剪枝器:点开头默认排除 + 虚拟环境变体指纹识别 + 动态隔离路径
+        file_filter_config.prune_walk_dirs(dirs, root)
+        dirs[:] = [d for d in dirs if d not in {"上传文件夹"}]
+        for file in files:
+            ext = os.path.splitext(file)[1].lower()
+            file_path = os.path.join(root, file)
+            # 跳过文件夹
+            if not os.path.isfile(file_path):
+                continue
+            # 规则1:后缀在黑名单内直接跳过
+            if ext in blacklist_exts:
+                skip_count += 1
+                continue
+            # 规则2:仅备份支持编辑的文本/代码文件，彻底排除二进制文件
+            if ext not in SUPPORTED_FILE_TYPES:
+                skip_count += 1
+                continue
+            # 规则3:超过20MB的大文件自动跳过
+            try:
+                file_size = os.path.getsize(file_path)
+                if file_size > MAX_BACKUP_FILE_SIZE:
+                    skip_count += 1
+                    continue
+            except Exception:
+                skip_count += 1
+                continue
+            try:
+                # 调用智能文件编辑器的公开备份方法
+                success, _ = intelligent_file_editor.backup_single_file(file_path)
+                if success:
+                    success_count += 1
+                else:
+                    fail_count += 1
+            except Exception:
+                fail_count += 1
+                continue
+
+    log_content = f"✅ 全量备份完成，范围:{backup_scope}，成功备份{success_count}个文件，失败{fail_count}个，跳过{skip_count}个非文本/大文件"
+    add_operation_log("备份管理", log_content)
+    return success_count, fail_count, skip_count
+
+
 @app.post("/api/backup/full")
 async def full_backup():
-    """全量备份所有项目文件（当前选中项目/全仓库）"""
+    """全量备份所有项目文件（当前选中项目/全仓库）
+
+    【PERF-003 P1】原实现在事件循环内递归遍历 + 逐文件备份，同步阻塞导致整页卡死；
+    现抽成同步函数 _full_backup_sync 并投递默认线程池，事件循环全程可响应。
+    """
     try:
         # 判断备份范围:有选中项目则备份当前项目，否则备份整个仓库
         if CURRENT_PROJECT["project_root"]:
@@ -7545,63 +7630,12 @@ async def full_backup():
         else:
             root_path = REPOSITORY_PATH
             backup_scope = "整个仓库"
-        
-        # 过滤不需要备份的目录:复用统一噪音目录黑名单（.venv/venv/env/dist/build/.git/缓存等），
-        # 另加备份场景特有排除"上传文件夹"（用户上传的原始附件不纳入代码备份）；
-        # 剪枝后不再遍历 dist/.venv 等数万文件，备份速度大幅提升
-        filter_dirs = set(file_filter_config.EXCLUDE_DIR_NAMES) | {"上传文件夹"}
-        # 二进制/大文件后缀黑名单（图片、视频、音频、压缩包、模型、临时文件）
-        blacklist_exts = {".tmp", ".log", ".pyc", ".zip", ".rar", ".7z", ".gz", ".tar", ".gguf", ".bin",
-                          ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".svg", ".ico",
-                          ".mp4", ".avi", ".mov", ".mkv", ".flv", ".wmv", ".webm",
-                          ".mp3", ".wav", ".flac", ".aac", ".ogg",
-                          ".exe", ".dll", ".so", ".dylib", ".iso", ".dmg", ".pkg",
-                          ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"}
-        MAX_BACKUP_FILE_SIZE = 20 * 1024 * 1024  # 单文件最大备份20MB，超过自动跳过
-        
-        success_count = 0
-        fail_count = 0
-        skip_count = 0
-        # 递归遍历所有文件
-        for root, dirs, files in os.walk(root_path):
-            # 过滤排除目录（修改dirs本身实现剪枝，不遍历子目录）
-            dirs[:] = [d for d in dirs if d not in filter_dirs]
-            for file in files:
-                ext = os.path.splitext(file)[1].lower()
-                file_path = os.path.join(root, file)
-                # 跳过文件夹
-                if not os.path.isfile(file_path):
-                    continue
-                # 规则1:后缀在黑名单内直接跳过
-                if ext in blacklist_exts:
-                    skip_count +=1
-                    continue
-                # 规则2:仅备份支持编辑的文本/代码文件，彻底排除二进制文件
-                if ext not in SUPPORTED_FILE_TYPES:
-                    skip_count +=1
-                    continue
-                # 规则3:超过10MB的大文件自动跳过
-                try:
-                    file_size = os.path.getsize(file_path)
-                    if file_size > MAX_BACKUP_FILE_SIZE:
-                        skip_count +=1
-                        continue
-                except Exception:
-                    skip_count +=1
-                    continue
-                try:
-                    # 调用智能文件编辑器的公开备份方法
-                    success, _ = intelligent_file_editor.backup_single_file(file_path)
-                    if success:
-                        success_count += 1
-                    else:
-                        fail_count += 1
-                except Exception:
-                    fail_count += 1
-                    continue
-        
+
+        # 重 IO 投递线程池；操作日志已在同步函数内写入，此处不再重复写
+        success_count, fail_count, skip_count = await asyncio.to_thread(
+            _full_backup_sync, root_path, backup_scope
+        )
         log_content = f"✅ 全量备份完成，范围:{backup_scope}，成功备份{success_count}个文件，失败{fail_count}个，跳过{skip_count}个非文本/大文件"
-        add_operation_log("备份管理", log_content)
         return {
             "code": 200,
             "msg": log_content,
