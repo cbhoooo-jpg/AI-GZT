@@ -63,3 +63,71 @@ BACKUP_MAX_COUNT: int = 1000  # 最大备份文件数量，超过自动清理最
 # 背景:AI 一轮对话连续改 N 处通常几秒内完成，窗口可合并为 1 份（改之前的原始版本）
 # 特殊值:配置为 0 表示禁用去重，退回「每次修改都备份」的旧行为
 BACKUP_DEDUP_WINDOW_SECONDS: int = 300  # 默认 300 秒（5 分钟），建议可调区间 60~3600
+# 【PERF-004 第3批】两层淘汰改造配置
+# 第一层:每文件最多保留份数，备份成功后立即对本文件执行淘汰
+# 特殊值:0 表示禁用每文件淘汰（退回无限增长）
+BACKUP_MAX_PER_FILE: int = 10
+# 第二层:全库最多保留份数，仅在启动时后台跑一次 / 手动「清理过期」时触发
+# 安全底线:即使超上限，每文件也强制保留至少 1 份（宁可超上限，不可让某文件历史归零）
+# 特殊值:0 表示禁用全局兜底
+BACKUP_GLOBAL_MAX: int = 5000
+# 【PERF-004 第6批】备份配置段默认值:与 config.json 的 backup_config 段字段一一对应
+# 前端「文件备份管理」页保存时写入 config.json，后端运行时通过 read_backup_config() 读取
+# 字段说明:
+#   enable_backup  : 备份总开关（False 时 AI 改文件不生成任何备份，恢复/清旧仍可用）
+#   retention_days : 备份保留天数，超过后由「清理过期」删除
+#   max_per_file   : 每文件最多保留份数，每次备份后立即淘汰（0 表示禁用）
+#   global_max     : 全库最多保留份数，仅启动兜底与手动清理时生效（0 表示禁用）
+DEFAULT_BACKUP_CONFIG: Dict[str, Any] = {
+    "enable_backup": True,
+    "retention_days": 30,
+    "max_per_file": 10,
+    "global_max": 5000,
+}
+
+
+def read_backup_config() -> Dict[str, Any]:
+    """【PERF-004 第6批】读取 config.json 中的 backup_config 段，缺失字段用默认值补全
+
+    设计要点:
+        1. 每次调用都重新读盘，由调用方（intelligent_file_editor._sync_backup_config）
+           用 mtime 做缓存，避免高频 IO；
+        2. 任何异常（文件不存在/JSON 损坏/字段类型错误）都退回默认值，绝不阻断备份主流程；
+        3. 兼容旧字段 max_count:老配置只有 max_count 没有 global_max 时，自动映射过去。
+
+    :return: 含 enable_backup / retention_days / max_per_file / global_max 四个键的字典
+    """
+    cfg = dict(DEFAULT_BACKUP_CONFIG)
+    try:
+        if not os.path.exists(CONFIG_PATH):
+            return cfg
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            user_config = json.load(f) or {}
+        section = user_config.get("backup_config")
+        if not isinstance(section, dict):
+            return cfg
+        # 兼容旧字段:max_count → global_max（前端第6批已改用 global_max，老配置需平滑迁移）
+        if "global_max" not in section and "max_count" in section:
+            section = dict(section)
+            section["global_max"] = section.get("max_count")
+        for key in cfg.keys():
+            if key in section:
+                cfg[key] = section[key]
+        # 【PERF-004 第6批返工 M2】类型规整:布尔与整型统一，避免前端传 "false" 字符串等异常值污染逻辑
+        # 坑点:Python 的 bool("false") == True，直接用 bool() 会把字符串 "false" 误判为开启。
+        # 约定:字符串只认 true/1/yes/on（忽略大小写与空白）为 True，其余字符串（含 "false"/"0"/"no"）为 False；
+        #       数字/布尔等非字符串类型仍走 bool() 原生语义（0 → False，非 0 → True）。
+        raw_enable = cfg["enable_backup"]
+        if isinstance(raw_enable, str):
+            cfg["enable_backup"] = raw_enable.strip().lower() in ("true", "1", "yes", "on")
+        else:
+            cfg["enable_backup"] = bool(raw_enable)
+        for key in ("retention_days", "max_per_file", "global_max"):
+            try:
+                cfg[key] = int(cfg[key])
+            except (TypeError, ValueError):
+                cfg[key] = DEFAULT_BACKUP_CONFIG[key]
+    except Exception:
+        # 读配置失败一律退回默认值，保证备份功能可用
+        return dict(DEFAULT_BACKUP_CONFIG)
+    return cfg

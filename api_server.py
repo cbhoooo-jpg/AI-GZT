@@ -3456,12 +3456,20 @@ async def chat(req: ChatRequest):
         # 新增:自动注入当前项目名作为记忆标签
         project_name = CURRENT_PROJECT.get("project_name", "default") if CURRENT_PROJECT else "default"
         tags.append(f"project:{project_name}")
-        memory_cache.add_memory(content, tags=tags)
+        # 【PERF-004 卡顿修复·方案A】原为裸同步调用:add_memory 全程持 memory_cache._lock，
+        # 且内部做 FAISS 向量编码 + 全量 meta 落盘；直接在事件循环线程执行时，若次级任务
+        # （如 build_full_vector_index / 长文本写入）正持同一把锁，事件循环将同步死等 →
+        # SSE 推不出去 → 页面切不动。改用 asyncio.to_thread 丢默认线程池，
+        # 与 L1802 recall_memory 的既有写法保持一致（返回值未被使用，无需接住）。
+        await asyncio.to_thread(memory_cache.add_memory, content, tags=tags)
     # 同步更新全局持久化历史，自动按配置轮数轮动（取当前模型槽位 max_chat_rounds，缺失回退全局）
     from model_registry import get_slot_config as _get_slot_cfg_save
     _save_slot_cfg = _get_slot_cfg_save(int(getattr(req, "model_slot", 1) or 1)) or {}
     _save_hist_rounds = int(_save_slot_cfg.get("max_chat_rounds", 0) or 0) or memory_cache.config["history_context_rounds"]
-    save_global_history(req.query, final_structured, _save_hist_rounds)
+    # 【PERF-004 卡顿修复·方案A】原为裸同步调用:函数内部 load_global_history 读盘 +
+    # json.dump 全量写盘，在事件循环线程执行会阻塞 SSE 推送与页面切换。
+    # 改用 asyncio.to_thread 丢默认线程池（函数无返回值，无需接住）。
+    await asyncio.to_thread(save_global_history, req.query, final_structured, _save_hist_rounds)
 
     # 记忆落盘后推送"整轮真正结束"信号:前端收到memory_saved事件才熄灭能量条
     # add_memory在全部工具链完成后同步执行，是比ai_output/done更晚的业务终态；

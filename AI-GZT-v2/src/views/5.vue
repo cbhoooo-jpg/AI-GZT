@@ -20,14 +20,17 @@
           <p class="box-p-14eej">{{ backupConfig.enable_backup ? '已开启' : '已关闭' }}</p>
         </div>
         <div class="box-div-mqpx4">
-          <p class="box-p-ifj09">保留天数</p>
+          <p class="box-p-ifj09" title="超过该天数的历史备份会被清理（仅手动点「清理过期」时生效，启动自动清理不做过期处理）">保留天数</p>
           <input class="box-input-5cg01" type="number" min="1" max="365" v-model.number="backupConfig.retention_days" />
-          <p class="box-p-e2zre">最大备份数</p>
-          <input class="box-input-nwmld" type="number" min="10" max="10000" v-model.number="backupConfig.max_count" />
+          <p class="box-p-e2zre" title="同一文件最多保留几份历史备份（默认 10 份）">每文件保留份数</p>
+          <input class="box-input-nwmld" type="number" min="1" max="100" v-model.number="backupConfig.max_per_file" />
+          <p class="box-p-e2zre" title="全部备份总数软上限（默认 5000；每个文件至少保留 1 份，故总数可能略微超出）">全局上限</p>
+          <input class="box-input-nwmld" type="number" min="100" max="100000" v-model.number="backupConfig.global_max" />
         </div>
         <div class="box-div-cft2b">
           <p class="box-p-6ledg"></p>
           <button class="box-button-lijl7" type="button" :disabled="!backupConfig.enable_backup" @click="fullBackup">全量备份</button>
+          <span v-if="!backupConfig.enable_backup" style="font-size: 12px; color: #9298a0;">备份功能已关闭</span>
           <button class="box-button-csvis" type="button" @click="loadBackupList">刷新列表</button>
           <button class="box-button-hgigt" type="button" @click="cleanBackup">清理过期</button>
           <button class="box-button-rj6ho" type="button" @click="cleanAllBackup">清空备份</button>
@@ -87,11 +90,14 @@ interface BackupItem {
   restorable: boolean
 }
 
-/** 备份配置结构（与后端 config.backup_config 对齐） */
+/** 备份配置结构（与后端 config.backup_config 对齐，PERF-004 第6批） */
 interface BackupConfig {
   enable_backup: boolean
   retention_days: number
-  max_count: number
+  /** 同一文件最多保留几份历史备份（对应后端 BACKUP_MAX_PER_FILE） */
+  max_per_file: number
+  /** 全局备份总数软上限（对应后端 BACKUP_GLOBAL_MAX；每个文件至少保留1份，可能略微超出） */
+  global_max: number
 }
 
 /** 项目分组结构 */
@@ -105,7 +111,8 @@ const backupList = ref<BackupItem[]>([])
 const backupConfig = ref<BackupConfig>({
   enable_backup: true,
   retention_days: 30,
-  max_count: 1000,
+  max_per_file: 10,
+  global_max: 5000,
 })
 const activeCollapse = ref<string[]>([])
 const activeFileCollapse = ref<string[]>([])
@@ -139,11 +146,22 @@ const groupedBackupList = computed<ProjectGroup[]>(() => {
   )
 })
 
-/** 加载备份配置（回填开关 / 保留天数 / 最大备份数） */
+/** 加载备份配置（回填开关 / 保留天数 / 每文件份数 / 全局上限；兼容旧 max_count 字段） */
 async function loadBackupConfig() {
   try {
-    const data = await get<{ backup_config?: BackupConfig }>('/api/config/get')
-    if (data && data.backup_config) backupConfig.value = data.backup_config
+    // 旧版只存 {enable_backup, retention_days, max_count}，
+    // 这里逐字段兜底，避免旧数据导致新输入框空白（后端 read_backup_config 已同步兼容旧字段）
+    const data = await get<{ backup_config?: Partial<BackupConfig> & { max_count?: number } }>('/api/config/get')
+    if (data && data.backup_config) {
+      const c = data.backup_config
+      const legacyMaxCount = typeof c.max_count === 'number' ? c.max_count : undefined
+      backupConfig.value = {
+        enable_backup: typeof c.enable_backup === 'boolean' ? c.enable_backup : true,
+        retention_days: typeof c.retention_days === 'number' ? c.retention_days : 30,
+        max_per_file: typeof c.max_per_file === 'number' ? c.max_per_file : 10,
+        global_max: typeof c.global_max === 'number' ? c.global_max : (legacyMaxCount ?? 5000),
+      }
+    }
   } catch (e) {
     console.error('加载备份配置失败', e)
   }
@@ -209,13 +227,15 @@ async function deleteBackup(row: BackupItem) {
   }
 }
 
-/** 清理过期备份（按保留天数 + 最大备份数） */
+/** 清理过期备份（按保留天数 + 全局上限，PERF-004 第6批:前端 global_max 映射为后端 max_count 参数） */
 async function cleanBackup() {
-  if (!window.confirm(`确定要清理所有过期备份吗？将删除超过${backupConfig.value.retention_days}天或超过${backupConfig.value.max_count}个的最早备份`)) return
+  if (!window.confirm(`确定要清理所有过期备份吗？将删除超过${backupConfig.value.retention_days}天或超过${backupConfig.value.global_max}个的最早备份（每个文件至少保留 1 份）`)) return
   try {
+    // 后端 /api/backup/clean 契约参数名固定为 max_count（语义=全局总数上限），
+    // 前端统一用 global_max 表达，此处做一次显式映射，避免后端接口改动；数值受后端「每文件至少1份」保护
     await post('/api/backup/clean', {
       retention_days: backupConfig.value.retention_days,
-      max_count: backupConfig.value.max_count,
+      max_count: backupConfig.value.global_max,
     })
     window.alert('清理完成')
     loadBackupList()
