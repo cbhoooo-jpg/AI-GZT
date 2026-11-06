@@ -1535,6 +1535,21 @@ def _tool_parse_params(tool_name: str, params_str: str) -> Dict[str, Any]:
             params = {}
 
     # ---- 通用通道:顶格参数名切分,内容原样保留（含换行/缩进） ----
+    # 【P0-2 修复 2026-11-06】吞内容型参数（cmd/content）一旦开始收集，后续顶格行一律归入
+    # 该参数，不再识别为新参数起点。根因:命令/正文值内出现 "query:"/"content:" 等顶格
+    # 白名单行时，原逻辑会把当前参数提前切断（实测 29→4，且多出 query/content 错误参数）。
+    # 【返工 2026-11-06 · 审查 P1/X1】曾扩到 5 个（cmd/content/gzt_newtext/gzt_anchor/target_block）。
+    # 【再返工 2026-11-06 · X4 边界实测】实测发现 target_block 加入后会吞掉其后的 content:
+    #   X4 输入 target_block:'old' + content:'new' → 结果 keys=['operation','target_block']，
+    #   content 丢失。真实 edit_file 旧格式（target_block + content）同样会被吞。
+    # 按「X4 发现误吞即停手」铁律，回撤为 3 个（均为各自工具末位，不吞任何后续合法参数）:
+    #   cmd         → exec_cmd 唯一参数，末位
+    #   content     → create_file 末位（与 gzt_newtext 二选一）/ edit_file delete 时 setdefault
+    #   gzt_newtext → edit_file、create_file 末位（专用通道 (.*) 贪婪到块尾）
+    # gzt_anchor / target_block 的截断修复须改 edit_file 专用通道正则（加 target_block 前瞻解析），
+    # 超出本轮「只改 _BULK_PARAMS 一处」范围，已停手报玲珑拍板，未擅自扩改。
+    # 新增含长内容参数的工具时，必须同步加入此集合；加入前须确认该参数位于参数列表末尾。
+    _BULK_PARAMS = {"cmd", "content", "gzt_newtext"}
     names = _tool_param_names(tool_name)
     cur_name = None
     cur_val: List[str] = []
@@ -1544,7 +1559,8 @@ def _tool_parse_params(tool_name: str, params_str: str) -> Dict[str, Any]:
             if line.lstrip().startswith(pn + _FC):
                 check_line = line.replace(_FC, ":", 1)
                 break
-        if (not line.startswith((" ", "\t"))) and ":" in check_line.strip():
+        # 吞内容型参数生效中:跳过新参数识别,整行原样追加
+        if (cur_name not in _BULK_PARAMS) and (not line.startswith((" ", "\t"))) and ":" in check_line.strip():
             k = check_line.split(":", 1)[0].strip()
             if k in names and k not in params:
                 if cur_name is not None:
@@ -1578,9 +1594,29 @@ def _tool_parse_params(tool_name: str, params_str: str) -> Dict[str, Any]:
 
 
 def _tool_parse_blocks(text: str) -> List[Dict[str, Any]]:
-    """从模型输出文本解析工具调用块 -> [{name, params}, ...]（与主控检测口径一致）"""
+    """从模型输出文本解析工具调用块 -> [{name, params}, ...]
+    【P0-1 修复 2026-11-06】弃用 _TOOL_BLOCK_RE.findall 非贪婪匹配（cmd 值含结束标记字面量
+    即被腰斩，实测 13→5），改为与主控侧（api_server.py 逐行扫描）同口径:
+    仅当整行 strip 后与起止标记完全相等时才计为边界，正文内提及/示例引用不参与切分。
+    与主控侧注释「正则 .*? 会把相邻两个块跨块合并成一个大块」同一问题、同一修法。
+    """
     blocks: List[Dict[str, Any]] = []
-    for raw in _TOOL_BLOCK_RE.findall(str(text or "")):
+    raw_blocks: List[str] = []
+    in_block = False
+    buf: List[str] = []
+    for scan_line in str(text or "").splitlines():
+        s = scan_line.strip()
+        if s == _TC_OPEN:
+            in_block = True
+            buf = []
+        elif s == _TC_CLOSE:
+            if in_block:
+                raw_blocks.append("\n".join(buf))
+                in_block = False
+                buf = []
+        elif in_block:
+            buf.append(scan_line)
+    for raw in raw_blocks:
         body = raw.strip()
         m = re.search(r'工具名称' + _FC_SEP + r'\s*(\w+)', body)
         if not m:
