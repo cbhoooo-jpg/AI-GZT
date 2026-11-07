@@ -1,51 +1,55 @@
-# AI Workbench (AI智能助手)
+# AI Workbench
 
 [![License](https://img.shields.io/github/license/cbhoooo-jpg/AI-GZT)](LICENSE)
-[![GitHub Release](https://img.shields.io/github/v/release/cbhoooo-jpg/AI-GZT)](https://github.com/cbhoooo-jpg/AI-GZT/releases/latest)
-[![GitHub Downloads](https://img.shields.io/github/downloads/cbhoooo-jpg/AI-GZT/total)](https://github.com/cbhoooo-jpg/AI-GZT/releases)
+[![Gitee (primary)](https://img.shields.io/badge/Gitee-primary-c71d23)](https://gitee.com/chen-bohan3000/ai-gzt)
+[![GitHub (mirror)](https://img.shields.io/badge/GitHub-mirror-181717)](https://github.com/cbhoooo-jpg/AI-GZT)
 ![Python](https://img.shields.io/badge/Python-3.11-3776AB)
 ![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4)
 
 [简体中文](README.md) | **English**
 
-> A **local-first, auditable** Windows desktop AI workbench. Chat with LLMs in natural language, deploy local offline models, run a built-in RAG knowledge base with vector memory, and extend everything through a plugin system. **All data stays on your machine by default.** Cloud models are configurable in the settings UI and take effect immediately. A multimodal model is required for screenshots and image messages.
+> A **local-first, auditable** Windows desktop AI **multi-model collaboration workbench**: drive a "**1 main controller + 9 slots**" team of models with natural language to dispatch, orchestrate and close tasks. All data is stored locally by default and the source code is open and auditable.
 
-## The Story: Software "Argued Out" Between a Goalkeeper and AI
+---
 
-This project started in 2025 with a casual chat: a user **born in the 1970s with zero coding background** wondered whether AI could build him a personal AI workbench.
+## 1. Project Overview
 
-Multiple AIs (Doubao, Qwen, ERNIE Bot and others) took turns writing the code while the human provided requirements and pushed back on bad ideas — lots of rewrites, lots of arguments. By late 2025 the software had stabilized. **The codebase was written almost entirely by AI itself** — which makes this workbench its own proof of concept: it is especially good at safely writing and editing code.
+AI Workbench is a **desktop-grade AI multi-model collaboration workbench** for Windows. It organizes multiple large language models into a "**1 main controller + 9 slots**" team: you describe a task in natural language, the main controller identifies which role should take it on, dispatches it to the matching slot, and decides whether to continue or submit until the task is closed.
 
-Even beginners can use it: point the built-in file repository at a source folder and keep customizing the software by talking to the AI.
+It also ships with a private RAG knowledge base, vector memory, a plugin system, a file repository, scheduled tasks, backup management and audit logs. All chat history, knowledge base data and configuration are stored on your machine by default; requests go directly from your machine to the model providers, with no relay and no data collection.
 
-## Download
+> 🥅 **Background**: built by a 1970s-born "goalkeeper" with zero coding background, driving AI with natural language. 100% of the code was written by AI; the human supplied requirements and did acceptance. Beginners can start right away — drop the source into the workbench repository and keep iterating with AI.
 
-| File | Description | Link |
-| --- | --- | --- |
-| AI Workbench V2.0 Windows Installer | ~199 MB, Python runtime and all dependencies bundled, works out of the box | [GitHub Release](https://github.com/cbhoooo-jpg/AI-GZT/releases/download/v1.1/AI_GZT_Setup_v1.1.exe) · [123pan mirror (China, fast)](https://4004388641.share.123pan.cn/123pan/NFTTwh-GETfv) |
+## 2. Core Features
 
-- The installer is **not code-signed** (an open-source project without a signing budget). On the blue Windows SmartScreen dialog click **"More info" → "Run anyway"**, then approve the UAC prompt. This is normal for unsigned software and does not indicate risk.
-- A portable ZIP edition is available by emailing **602477958@qq.com** with the subject "AI智能助手 ZIP 免安装版".
-- Source code: `git clone https://github.com/cbhoooo-jpg/AI-GZT.git` (or the [Gitee mirror](https://gitee.com/chen-bohan3000/ai-gzt) for China).
-## Features
+### ⭐ Main Controller + 9-Slot Multi-Model Collaboration (the biggest highlight)
 
-- **Local & private first**: chat history, RAG index and config files are stored locally; the source code is open and auditable
-- **Plugin architecture**: a standardized tool-calling protocol with official plugins for image generation, video generation, web collection, file format conversion, process monitoring, screen recording, a WeCom remote channel and more
-- **Private RAG knowledge base**: vector retrieval (faiss + gte-small-zh, 512-dim Chinese embeddings) for codebase indexing and memory recall; degrades gracefully when ML dependencies are missing
-- **Desktop workbench**: PySide6 desktop app plus a web management UI with a built-in browser, file repository, scheduled tasks (Cron), backups and full audit logs
-- **Packaging**: one-click PyInstaller + Inno Setup build; the installer bundles the Python runtime and all dependencies
+- **9 independent slots**: each slot has its own model, prompt and chat-round settings, managed per-slot by a registry; config changes are hot-reloaded and take effect immediately without restarting.
+- **Natural-language routing**: the main controller recognizes the target from the `@role` mention in a reply and routes the task to the matching slot automatically.
+- **Task flow decided by the main controller**: the main controller dispatches tasks, judges execution state and decides whether to continue or submit; the code never judges business completion on the model's behalf, and task state is pushed to the frontend in real time.
+- **Exception fallback**: the code only marks a task "aborted" on exceptions (interruption / truncation / timeout), preventing tasks from hanging forever.
+- **Session isolation & context compression**: the main session and per-task secondary sessions are physically isolated; persisted files are never truncated, with round markers and a fixed round window to control context length.
 
-## Screenshots
+### Other Features
+
+- **Local & private first**: chat history, the RAG knowledge base, config files and keys are stored locally by default; the source code is open and auditable.
+- **Private RAG knowledge base + vector memory**: built-in Chinese vector retrieval for codebase indexing and chat-memory recall; degrades gracefully when dependencies are missing.
+- **Plugin architecture**: a standardized tool-calling protocol with plugin support; plugins are downloaded on demand from the plugin marketplace (not bundled with the installer), and the community can extend freely.
+- **Desktop workbench**: PySide6 desktop app plus a web management UI with a built-in browser, file repository, scheduled tasks, backup management and audit logs.
+- **Speech recognition (ASR)**: built-in speech recognition with on-demand model download and local inference.
+- **Download manager**: a general-purpose chunked download component with resume and hash verification.
+- **Packaging**: one-click PyInstaller + Inno Setup packaging; bundled-dependencies and fully-external-dependencies editions are provided.
+## 3. Screenshots
 
 **Full-screen workbench and mini floating window** — switch freely between deep work and a quick chat.
 
 ![Workbench and floating window](screenshots/05-workspace-and-float.png)
 
-**File repository** — manage project files with upload, categorization, online preview and a code editor. Everything stays local.
+**File repository** — project files in one place, with upload, categorization, online preview and a code editor.
 
 ![File repository](screenshots/06-repository.png)
 
-**Settings · Model configuration** — configure cloud model APIs or a local model visually; changes take effect immediately without restarting.
+**Settings · Model configuration** — configure cloud model APIs or local models for each slot; changes take effect immediately after saving.
 
 ![Settings - model configuration](screenshots/07-settings-model.png)
 
@@ -53,42 +57,96 @@ Even beginners can use it: point the built-in file repository at a source folder
 
 ![Operation logs](screenshots/08-operation-logs.png)
 
-## Quick Start (from source)
+**Scheduled tasks** — create scheduled tasks with Cron expressions so the AI can run scripts, collect information or back up files on time.
 
-Requires **Python 3.11 64-bit** on Windows 10/11.
+![Scheduled task](screenshots/09-scheduled-task.png)
+## 4. Quick Start
+
+> 📦 **First, check which distribution you have:**
+>
+> - **Installer users (`.exe`)**: the runtime (Python and all dependencies) is bundled, so it works out of the box — no commands to run and no environment scripts to download.
+> - **Source users (`git clone` or Release page → Source code)**: you need Python 3.11 set up on your machine first.
+
+**Option 1: One-click environment setup (recommended)**
+
+Double-click **`Python和依赖安装.bat`** in the project root. It will: detect and install Python 3.11.9 (Huawei Cloud mirror, silent install into the current user directory, no admin rights needed) → install the VC++ runtime → upgrade pip and configure a domestic mirror → install all dependencies from `requirements.txt` → verify core dependencies. Once you see the "environment configuration complete" message, run `python main.py` to start.
+
+**Option 2: Manual install (Python 3.11 already available)**
 
 ```bash
-git clone https://github.com/cbhoooo-jpg/AI-GZT.git
-cd AI-GZT
 pip install -r requirements.txt
 python main.py
 ```
 
-On first launch, open **Settings** and configure a model API key (any OpenAI-compatible endpoint works: Doubao/Volcengine Ark, DeepSeek, Qwen, OpenAI, etc.), then set a repository directory. Windows users can instead double-click `Python和依赖安装.bat` to install the full environment automatically.
+**Option 3: Source frontend (`AI-GZT-v2`)**
 
-**About the RAG vector model**: the `gte-small-zh/pytorch_model.bin` weights (~58 MB) are not included in Git to keep the repository small. Source users can download it from [ModelScope](https://modelscope.cn/models/iic/nlp_gte_sentence-embedding_chinese-small) and place it in the `gte-small-zh/` folder. If it is missing, RAG disables itself automatically while all other features keep working. The installer edition already bundles this file.
+```bash
+cd AI-GZT-v2
+npm install
+npm run build    # generates dist/ for distribution
+```
 
-## Privacy
+On first launch, open **Settings** to configure a model API (or choose a local model) and set the repository directory.
 
-- Cloud model and image/video generation calls go **directly from your machine to the provider** using your own API key. This project does not proxy or collect any data.
-- Local models and vector retrieval run fully offline with no network requests.
-- API keys are stored only in your local config.
+> 💡 On first run of an unsigned installer, Windows SmartScreen may appear — click **"More info" → "Run anyway"**. This is normal for unsigned software. Video editing and format conversion depend on `bin/ffmpeg.exe` / `ffprobe.exe`; source users must download the vector model files into `gte-small-zh/` — if missing, RAG degrades gracefully without affecting other features.
 
-## Plugins
+## 5. Project Structure
 
-Plugins live in the `plugins/` directory; each one contains `main.py` + `plugin.json`. Three starter templates (AIGC generation / information collection / local operation) are provided under `plugin_templates/`.
+```
+AI智能助手/
+├── main.py                  # Application entry point
+├── api_server.py            # Backend API hub (HTTP / SSE, OpenAI-compatible)
+├── orchestrator.py          # Task state recording (main-controller-driven flow + exception fallback)
+├── model_registry.py        # 9-slot model client registry
+├── llm_client.py            # Unified model calling client
+├── rag_manager.py           # Private RAG knowledge base
+├── memory_cache.py          # Vector memory store
+├── media_reader.py          # Media reading foundation
+├── asr_engine.py            # Speech recognition inference
+├── asr_manager.py           # ASR model file management
+├── download_manager.py      # General-purpose download component
+├── tools/                   # Editing utilities and more
+├── plugins/                 # Plugins (installed on demand from the marketplace)
+├── plugin_templates/        # Plugin templates (3 types)
+└── AI-GZT-v2/               # Vue3 frontend workbench
+```
+## 6. Configuration
 
-## Community
+Configuration files live in the project root and can all be edited visually on the **Settings** page:
 
-- Questions and feature requests: [GitHub Issues](https://github.com/cbhoooo-jpg/AI-GZT/issues) (users in China may prefer the [Gitee mirror](https://gitee.com/chen-bohan3000/ai-gzt/issues))
-- Read the [FAQ](FAQ.md) and [contributing guide](CONTRIBUTING.md) first; please follow the [code of conduct](CODE_OF_CONDUCT.md)
-- Security vulnerabilities: report privately via email to **cbhoooo@163.com**, see [SECURITY.md](.github/SECURITY.md)
-- Roadmap: see [ROADMAP.md](ROADMAP.md)
+| File | Description |
+|---|---|
+| `config.json` | Server port, repository path, chat rounds, theme, RAG parameters, forbidden directories, etc. |
+| `models_config.json` | Definitions and runtime parameters for the 9 model slots (generated by copying `models_config.example.json`) |
+| `memory_config.json` | Memory recall parameters (top_k / threshold / MMR, etc.) |
+| `system_prompt_config.json` | System prompt switches and content |
 
-## License
+> `*.example.json` are sample templates shipped with the package; user configs are copied from them.
 
-Licensed under the **Apache License 2.0**. See [LICENSE](LICENSE) for the full text. When redistributing, retain the copyright notice and LICENSE; mark changed files accordingly.
+## 7. FAQ
+
+- **SmartScreen blue prompt on first run**: normal for unsigned software — click **"More info" → "Run anyway"**.
+- **RAG / vector memory not working**: usually a missing vector dependency or vector model file; the installer bundles them, and source editions degrade gracefully without affecting other features.
+- **Video editing / format conversion unavailable**: they depend on `bin/ffmpeg.exe` / `ffprobe.exe`; the installer bundles them, and source editions require you to download and place them.
+
+## 8. Changelog Summary
+
+See [CHANGELOG.md](CHANGELOG.md) for the full change history.
+
+- **V2.0**: multi-model interaction architecture launched (main controller + 9-slot collaboration); the frontend was fully replaced with the Vue3 workbench; the model registry and media-reading capabilities were added.
+- **Later updates**: added a fully-external-dependencies packaging edition; fixed the dispatch window occasionally not showing and not closing after abnormal termination.
+## 9. License · Contributing · Disclaimer
+
+This project is open-sourced under the **Apache License 2.0**; see [LICENSE](LICENSE) for the full text. Redistributions must retain the copyright notice and the LICENSE file.
+
+- **Contributing**: see [CONTRIBUTING.md](CONTRIBUTING.md) — issues, documentation improvements and pull requests are welcome.
+- **Repositories**: Gitee (primary) <https://gitee.com/chen-bohan3000/ai-gzt> ｜ GitHub (mirror) <https://github.com/cbhoooo-jpg/AI-GZT>.
+- **Contact**: 602477958@qq.com.
+
+## Plugin Development
+
+Plugins are **installed on demand from the plugin marketplace** into the `plugins/` directory (not bundled with the installer); they can also be placed manually. Each plugin contains `main.py` + `plugin.json`. Three standard templates are provided under `plugin_templates/` (AIGC generation / information collection / local operation).
 
 ## Disclaimer
 
-This is a high-privilege local productivity tool (it can run shell commands and read/write files under AI-driven natural-language instructions). Use it only in trusted directories and with prompts you understand. The software is provided "as is"; see the Chinese [README](README.md) for the full disclaimer.
+The software is provided "as is", and the author is not liable for any direct or indirect loss caused by its use. Please comply with local laws and regulations, and do not use this tool for any illegal purpose.

@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""任务编排器（阶段4）—— 6 态状态机 + 自适应角色池 + 会话隔离 + 三条硬终止。
+"""任务编排器（阶段4）—— 任务状态记录 + 自适应角色池 + 会话隔离。
 
 设计口径（来自《前端重构与多模型交互改造方案》§4.4 / §9）:
-  1. 6 态:0 待派发 → 1 开发中 → 2 待审查 → 3 审查中 → 4 待裁决 → 5 已闭环/已驳回;
-  2. 三条硬终止:① 回炉 ≤2 次;② 单任务总超时 30 分钟;③ 审查不可用 → 主控降级自审(显式标注);
+  1. 3 态:0 待派发 → 1 开发中 → 5 已闭环/已驳回（6 态已瘦身，仅保留数值兼容）;
+  2. 任务流转由主控大模型判断:代码只在异常（中断/截断/超时）时兜底标「已中止」，不替模型判业务完成;
   3. 会话隔离:主会话 sessions/main.json 永久保留;一任务一次级会话 tasks/T-XXX/dev.json + review.json;
   4. 标记头:派发 [主控派发|目标:X|任务 #T-XXX|轮次 N/M];回报 [模型回报|来自:X|任务 #T-XXX|第 N 轮];
-  5. 三档压缩:L1 最近 3 条原文 / L2 第 4~10 条压单行 / L3 更早不注入;用户插话永不压缩;
+  5. 三档压缩:L1 最近 3 条原文 / L2 第 4~10 条压单行 / L3 更早不注入;用户插话永不压缩;（已按口径弃用，见 L1336；参数保留兼容）
   6. 落盘文件永不截断:裁剪只作用于「注入视图」,不改落盘文件。
 
 打包安全:顶层零重依赖导入（openai / httpx 由 model_registry 内部延迟导入）;
@@ -558,7 +558,7 @@ def build_main_context(session_id: str, task_id: str = "") -> List[dict]:
             continue
         view.append({"role": m.get("role", "assistant"), "content": str(m.get("content", ""))})
     return view
-# ============================ 状态机层（6 态 + 三条硬终止） ============================
+# ============================ 任务状态记录层（3 态 + 异常兜底） ============================
 
 def _task_meta_path(task_id: str) -> str:
     return task_file(task_id, "meta")
@@ -2979,7 +2979,7 @@ def abort_task(task_id: str) -> Dict[str, Any]:
     return request_abort(task_id)
 
 def get_state_machine_summary() -> Dict[str, Any]:
-    """状态机说明（供前端/配置页展示）"""
+    """任务状态说明（供前端/配置页展示）"""
     return {
         "states": [{"code": k, "name": v} for k, v in sorted(STATE_NAMES.items())],
         "terminal": list(TERMINAL_STATES),

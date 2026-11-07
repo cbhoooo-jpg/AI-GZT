@@ -4278,7 +4278,7 @@ async def get_task_status(task_id: str):
         raise HTTPException(status_code=404, detail="任务不存在")
     return {"code": 200, "data": TASK_STORAGE[task_id]}
 
-# ==================== 阶段4 任务编排器接口（6态状态机 + 三条硬终止）====================
+# ==================== 阶段4 任务编排器接口（任务状态记录 + 异常兜底）====================
 # 注意:与上方旧「工具任务」(/api/task/*) 路径严格分离,互不覆盖
 
 class OrchestratorSubmitRequest(BaseModel):

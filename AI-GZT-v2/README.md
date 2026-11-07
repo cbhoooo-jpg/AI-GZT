@@ -1,9 +1,21 @@
-# 未命名项目
+# AI智能助手工作台前端（AI-GZT-v2）
 
-> 本工程由「低代码前端开发平台」自动生成，导出时间:2026-10-06T15:46:36.906Z
-> 共 34 个页面 / 0 个片段组件。
+> AI智能助手桌面工作台的 Web 前端，基于 Vue3 + TypeScript + Vite 构建，共 36 个页面组件。
 
-## 一、快速开始
+## 一、项目说明
+
+本目录是 AI智能助手工作台的**前端工程**，提供对话主界面、9 槽位模型配置、文件仓库、插件市场、定时任务、备份管理、操作日志、系统设置等全部人机交互界面。构建产物打入桌面端安装包，由主程序内置的本地服务提供数据支持。
+
+## 二、技术栈
+
+| 层 | 技术 | 说明 |
+|---|---|---|
+| 框架 | Vue 3 | 组合式 API（`<script setup>`） |
+| 路由 | Vue Router 4 | 懒加载 + 404 通配兜底 |
+| 构建 | Vite 5 | 含 `@vitejs/plugin-vue` |
+| 语言 | TypeScript 5 | 类型检查（`vue-tsc --noEmit`） |
+
+## 三、快速开始
 
 ```bash
 npm install      # 安装依赖（首次运行前执行一次）
@@ -12,59 +24,28 @@ npm run build    # 类型检查 + 生产打包（输出 dist/）
 npm run preview  # 本地预览打包结果
 ```
 
-> 启动后默认进入首页 `/page-o0x2f`。
-
-## 二、目录结构
+## 四、目录结构
 
 | 路径 | 说明 |
-| --- | --- |
-| `src/views/` | 页面组件（每页一个 .vue，路由懒加载按需拉取） |
-| `src/components/` | 片段组件（可跨页面复用） |
-| `src/router/draft.ts` | 路由表（懒加载 + 404 通配兜底已内置） |
-| `src/api/draft.ts` | 接口函数桩（待补全真实请求） |
+|---|---|
+| `src/views/` | 页面组件（36 个 .vue，路由懒加载按需拉取） |
+| `src/layouts/` | 布局组件（6 个） |
+| `src/components/` | 可跨页面复用的片段组件 |
+| `src/api/` | 接口封装（`request.ts` / `orch.ts` / `model.ts` / `draft.ts`） |
+| `src/router/draft.ts` | 路由表（37 条路由，含懒加载与 404 兜底） |
 | `public/assets/` | 图片 / 图标等静态资源 |
 | `src/App.vue` | 根组件（挂 router-view + 全局盒模型复位） |
 
-## 三、附产物索引
+## 五、接口对接
 
-| 文件 | 面向 | 用途 |
-| --- | --- | --- |
-| `README.md`（本文件） | 人 | 怎么装 / 怎么跑 / 目录约定 / 接 AI 从哪下手 |
-| `schema-manifest.json` | AI | 页面与片段的统计清单（数量可交叉校验） |
-| `AI_FILL_GUIDE.md` | AI | 待补全项逐条清单（按类型分组） |
-| `PROJECT_STRUCTURE.md` | AI | 结构树 / 数据模型 / 接口清单 / 页面跳转图 |
-
-## 四、接 AI 开发
-
-本产物已按「面向 AI」口径生成，可直接交给 AI 补全业务逻辑:
-
-1. 在每个 .vue 文件中检索 `[AI-FILL]` 标记，按标记处 TODO 注释补全；
-2. 待补全项总清单见 `AI_FILL_GUIDE.md`（按事件 / 接口 / 字段 / 数据源 / 片段引用分组）；
-3. 接口函数桩见 `src/api/draft.ts`，按占位形参补真实请求库；
-4. 后端开发可直接读 `PROJECT_STRUCTURE.md`（结构树 / 数据模型 / 接口清单 / 跳转图）；
-5. 项目统计可看 `schema-manifest.json`，用于交叉校验是否漏项。
-
-## 五、已知约定
-
-- **路由地址来源**:在编辑器中配置的 `routePath`（如 `/1`），产物路由表逐字保留；
-- **页面文件命名**:由编辑器按页面名安全化生成（如 `1.vue` / `1-2.vue`）；
-- **资源引用语法**:在模板中用 `asset:<id>` 引用，产物自动替换为 `public/assets/` 下真实路径；
-- **盒模型**:全局已复位 `box-sizing: border-box`（与编辑器画布一致）；
+- 后端接口由主程序内置的本地服务提供（兼容 OpenAI 标准接口）；
+- 统一请求封装见 `src/api/request.ts`，编排 / 模型接口分别见 `orch.ts` / `model.ts`；
+- 开发环境下请在 `vite.config.ts` 中配置后端代理地址。
 
 ## 六、常见问题
 
 | 问题 | 处理方式 |
-| --- | --- |
+|---|---|
 | 改开发端口 | `vite.config.ts` 的 `server.port`（或 `npm run dev -- --port 3000`） |
-| 换后端地址 | 在 `src/api/draft.ts` 统一改 `baseURL`（或引入 axios 实例） |
-| 加依赖 | `npm install <包名>`，产物 `package.json` 随后可继续用 |
-| 页面不加载 | 检查 `src/router/draft.ts` 中 `path` 与 URL 是否完全一致 |
-
-## 七、技术栈
-
-| 层 | 版本 | 说明 |
-| --- | --- | --- |
-| Vue | ^3.4 | 组合式 API（`<script setup>`） |
-| Vue Router | ^4.3 | 路由（懒加载 + 404 通配兜底） |
-| Vite | ^5.2 | 构建工具（+ `@vitejs/plugin-vue`） |
-| TypeScript | ^5.4 | 类型检查（`vue-tsc --noEmit`） |
+| 换后端地址 | 在 `src/api/request.ts` 统一调整接口基地址 |
+| 页面不加载 | 检查 `src/router/draft.ts` 中 `path` 与 URL 是否一致 |
