@@ -111,11 +111,16 @@ bin/
 latest_chat_history_*.json
 latest_secondary_history_*.json
 # 浏览器收藏（个人数据，不进仓库）
+# 调试产生的临时 grep/检查产物（不进仓库）
+_ctx_grep*
+_chk_*
+_b_grep*.txt
+_grep*.txt
 browser_favorites.json
 # 定时任务运行时配置（本机数据，不进仓库）
 tasks_config.json
 
-# ===== 内部项目管理资料（整包忽略，仅放行 3 份对外开发者参考文档） =====
+# ===== 内部项目管理资料（整包忽略，仅放行 提示词设计 目录） =====
 # 内部方案/执行步骤/审查报告等管理资料，禁止同步到开源社区
 项目文档/*
 !项目文档/提示词设计/
