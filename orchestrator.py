@@ -1393,19 +1393,89 @@ def _build_secondary_history(slot: Optional[int] = None, project_name: str = "")
     # 1 轮 = user + assistant 两条，取尾部 rounds*2 条
     return norm[-(rounds * 2):]
 
-def _build_secondary_messages(slot: int, project_name: str, prompt: str) -> List[dict]:
-    """CTX-ORDER-001:system(head=项目) → 历史(正序) → user(prompt) → system(tail=人设+工具+规则)
+def _build_secondary_history_text(history: list) -> str:
+    """方案B:次级历史消息转文本块（倒序，最新在前），仅 new 时占用。
 
-    - 必须在「本轮 prompt 落盘之前」调用，避免本轮 prompt 在历史中重复出现。
-    - head 在前提供项目文件信息；tail 在后让工具调用格式规则紧邻生成位置。
-    - 提示词文本全部原样复用，只调整位置，不改任何内容。
+    - 输入:_build_secondary_history() 返回的 [{"role":..,"content":..}]（时间正序）；
+    - 输出:倒序文本块，user/assistant 成对压缩，空历史返回空串；
+    - 不落盘、不修改任何记忆文件；old 时不调用本函数。
+    """
+    if not history:
+        return ""
+    pairs = []
+    i = 0
+    n = len(history)
+    while i < n:
+        _m = history[i]
+        ask = ""
+        ans = ""
+        if isinstance(_m, dict) and _m.get("role") == "user":
+            ask = str(_m.get("content") or "").strip()
+            if i + 1 < n and isinstance(history[i + 1], dict) and history[i + 1].get("role") == "assistant":
+                ans = str(history[i + 1].get("content") or "").strip()
+                i += 2
+            else:
+                i += 1
+        else:
+            if isinstance(_m, dict):
+                ans = str(_m.get("content") or "").strip()
+            i += 1
+        if ask or ans:
+            pairs.append((ask, ans))
+    if not pairs:
+        return ""
+    lines = []
+    for ask, ans in reversed(pairs):
+        if ask:
+            lines.append(f"用户:{ask}")
+        if ans:
+            _ans_brief = ans
+            if len(ans) > 500:
+                half = 250
+                _ans_brief = f"{ans[:half]}\n……（中略，共{len(ans)}字）……\n{ans[-half:]}"
+            lines.append(f"助手:{_ans_brief}")
+        lines.append("---")
+    if lines and lines[-1] == "---":
+        lines.pop()
+    return "\n========== 历史记忆（倒序·最新在前，仅供背景参考）==========\n" + "\n".join(lines) + "\n==================================\n"
+def _build_secondary_messages(slot: int, project_name: str, prompt: str) -> List[dict]:
+    """CTX-ORDER-002:inject_order 开关控制 head/tail 拼接顺序
+
+    - old:head=项目上下文，tail=人设+工具+规则（改造前逐字一致）；
+    - new:head=人设+工具+规则，conv=历史正序，tail=项目上下文+规则锚；
+    - 必须在「本轮 prompt 落盘之前」调用，避免本轮 prompt 在历史中重复出现；
+    - 次级不注入角色清单、不注入记忆召回；提示词文本全部原样复用。
     """
     messages: List[dict] = []
-    head = _build_secondary_sys_head()
-    tail = _build_secondary_sys_tail(slot)
+    _rule_text = _build_secondary_sys_tail(slot)  # 人设 + fixed_1/2/3 + 插件清单
+    _proj_text = _build_project_context()
+    _order = "new"
+    try:
+        import api_server as _api_cfg
+        _orch_cfg = _api_cfg.load_config().get("orchestrator") or {}
+        _order = str(_orch_cfg.get("inject_order", "new") or "new")
+    except Exception:
+        _order = "new"
+
+    _hist_msgs = _build_secondary_history(slot, project_name)
+    if _order == "old":
+        head = _proj_text
+        tail = _rule_text
+        history_to_extend = _hist_msgs
+    else:
+        head = _rule_text
+        tail = ""
+        _hist_text = _build_secondary_history_text(_hist_msgs)
+        if _hist_text.strip():
+            tail += _hist_text + "\n"
+        if _proj_text.strip():
+            tail += _proj_text
+        tail += "\n以上规则已在开头完整给出，最后重申:禁正文写工具结果、禁自拼 JSON、禁 reasoning 里放调用。"
+        history_to_extend = []
+
     if head.strip():
         messages.append({"role": "system", "content": head})
-    messages.extend(_build_secondary_history(slot, project_name))
+    messages.extend(history_to_extend)
     messages.append({"role": "user", "content": str(prompt)})
     if tail.strip():
         messages.append({"role": "system", "content": tail})
