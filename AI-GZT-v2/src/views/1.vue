@@ -477,9 +477,8 @@ function flushDomUpdates() {
   rafId = 0
   if (pendingThink) { appendThink(pendingThink); pendingThink = '' }
   if (pendingStream) { appendAiOutput(pendingStream); pendingStream = '' }
-  // 【SEC-HOST-002·去 deep 配套】续写已有气泡只改 content（不换引用、不变长度）→ 浅层 watch 不触发，
-  // 故在此"流式落点唯一出口"显式补一次持久化调度，保证流式过程也实时落盘（与旧 deep:true 行为等价、零功能损失）。
-  schedulePersist()
+  // 【T-1443·步骤3 写入解耦】原此处显式调用 schedulePersist()，用于补「流式续写不触发浅层 watch」的落盘缺口；
+  // 去写后落盘权归 SecHost（主窗实例），本页 flushDomUpdates 只负责渲染，不再调度任何持久化。
 }
 
 /** 调度一次帧刷新:rAF 一帧内只跑一次（无 rAF 环境退化为 setTimeout 16ms） */
@@ -513,6 +512,11 @@ function handleCopyText(text: string) {
 }
 /** ===== 方案A:次级对话消息持久化（与主窗完全隔离:localStorage 键前缀 + 后端文件名前缀 secondary_）===== */
 const SEC_PERSIST_PREFIX = 'secondary_'
+/** 【T-1487】对账短路时间窗（毫秒）:仅当「上次对账项目＝本地口径」且未超窗时才跳过 GET。
+ *  为什么需要:悬浮窗是独立 profile 收不到 storage 事件，本地值会被永久固定，
+ *  无限期短路会把 focus / visibilitychange 的对账彻底挡死 → 超窗必须重新对账。
+ *  调窗口只改这一处，禁止在别处写魔法数字。 */
+const SEC_SYNC_SHORTCUT_WINDOW_MS = 60000
 
 /** 【T-1399·缺口②】本页「只读对账」得到的已跟随项目名（null = 未对账 / 以 localStorage 为准）。
  *  存在理由:悬浮窗是独立 profile，主窗切项目写的 localStorage 传不过来、storage 事件也收不到 →
@@ -552,7 +556,16 @@ function secCacheKey(): string {
  *  返回:true = 已发现项目变化并完成本页跟随切换；false = 无变化 / 对账不可用（调用方据此决定是否再补回读）。 */
 /** 【T-1400·低危2-1】对账 in-flight 标志:onopen 回读可能与对账回读并发，重入直接返回，不再落盘/重连/清消息。 */
 let syncing = false
+/** 【步骤3·GET 前短路】上次对账成功的项目名缓存（初值必须为 null，避免首次对账被误短路）。
+ *  写回点:GET 成功且 curName 非空、非 'default' 后立即写回（判空之后、同值 return 之前）；
+ *  不得放入「项目已变」分支内 —— 同值场景在该分支之前已 return，放进去短路将恒不生效。 */
+let lastSyncedProject: string | null = null
+/** 【T-1487】上次对账成功的时刻（ms），与 lastSyncedProject 配套:给短路加时间窗，超窗必须重新 GET 对账。 */
+let lastSyncAt = 0
 async function syncCurrentProjectFromServer(): Promise<boolean> {
+  // 【T-1487】上次对账成功的项目与本地口径一致「且仍在时间窗内」→ 才跳过 GET；
+  // 超窗仍要重新对账，防独立 profile 下本地值被永久固定、focus 对账被短路挡死。
+  if (lastSyncedProject !== null && secProjectName() === lastSyncedProject && Date.now() - lastSyncAt < SEC_SYNC_SHORTCUT_WINDOW_MS) return false
   // 进入即置真，finally 复位；重入直接 return false（不改动既有顺序）
   if (syncing) return false
   syncing = true
@@ -564,6 +577,9 @@ async function syncCurrentProjectFromServer(): Promise<boolean> {
     const curName = String(curJson.project_name || '').trim()
     // 空串 / 'default' → 视为「全局」或服务未就绪:按约定不写任何状态，直接返回
     if (!curName || curName === 'default') return false
+    // 【步骤3·GET 前短路】对账成功即写回缓存:必须放在同值 return 之前，否则同值路径永不写回、短路恒失效
+    lastSyncedProject = curName
+    lastSyncAt = Date.now()
     // 与本地口径比对:相同则什么都不做（最常见路径，避免无谓的重连 + 历史重载）
     if (curName === secProjectName()) return false
     // 切换前先按「旧项目」落盘（persistSecMessages 内部按当前 secProjectName() 求键，此处尚未改跟随值）
@@ -601,31 +617,21 @@ function onWindowFocus() {
   }, 800)
 }
 
-let secPersistTimer: any = null
-/** 落盘（localStorage + 后端，与 origin/端口解耦）；fire-and-forget，失败静默。
+/** 【T-1443·步骤3 写入解耦】本页已「去写」:次级镜像唯一写入口 = `SecHost`（主窗实例）。
  *
- *  【SEC-HOST-002·口径更正】本函数负责"写"，读取路径已于"方案C·完整根治"改为**读镜像**:
- *    · localStorage 键 `chat_secondary_{槽位}_{项目}` —— 仅作"首屏防白屏占位"（快速渲染）；
- *    · 后端 `sessions/chat_secondary_{槽位}_{项目}.json`（POST /api/chat/history/save）——
- *      **即次级页 loadSecMessages 的优先读取源**（`GET /api/chat/history/load`），与页面 messages 数组 100% 同口径；
- *    · 兜底真源 = `/api/orch/secondary_history`（轮粒度拼接，仅当镜像为空时回退，避免新项目白屏）。
- *  目的:镜像 = 事件粒度原样数组 → 刷新 / 切回 = 实时看到的，不再因"读轮粒度接口"丢中间正文段；
- *       且与常驻宿主 SecHost 写同一镜像文件，切换窗口期内容也能进镜像。
+ *  历史口径（方案A-3）保留备查:原 `persistSecMessages()` 负责两路全量写 ——
+ *    localStorage `chat_secondary_{项目}`（首屏占位）+ `POST /api/chat/history/save`（后端备份镜像）；
+ *    去写后两路全部移除，本函数只保留内存滚动窗口裁剪（不影响渲染）。
+ *  本页读路径不变（只读三件，禁改）:
+ *    · `loadSecMessages()` 可见性回读；
+ *    · `EventSource sec_{SEC_SLOT}_{项目}` 实时通道；
+ *    · `syncCurrentProjectFromServer()` 只读对账。
+ *  保留空壳的目的:调用点（切项目前一处）不动，diff 最小、易回滚。
  */
 function persistSecMessages() {
-  if (secPersistTimer) { clearTimeout(secPersistTimer); secPersistTimer = null }
-  // 【SEC-PERSIST-001·滚动窗口】落盘前先裁到最近 4 轮（先裁后写，保证镜像与内存一致；
-  //   trimRoundsToLimit 原地裁剪 messages.value，不改引用）
+  // 【SEC-PERSIST-001·滚动窗口】去写后仅保留内存裁剪（原"先裁后写"口径 → 现只裁内存）
+  //   trimRoundsToLimit 原地裁剪 messages.value，不改引用
   trimRoundsToLimit(messages.value, 4)
-  const data = messages.value
-  try { localStorage.setItem(secCacheKey(), JSON.stringify(data)) } catch {}
-  try {
-    fetch('/api/chat/history/save', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ project: SEC_PERSIST_PREFIX + SEC_SLOT + '_' + secProjectName(), messages: data }),
-    }).catch(() => {})
-  } catch {}
 }
 
 /** ===== 方案A-1/A-4:判重归一化 + 本轮定位（三个纯函数，只用于判重，绝不改动任何展示内容） =====
@@ -997,15 +1003,10 @@ function mergeSecMessages(fresh: SecMsg[]) {
   // 【显示优化】回读补齐完成 → 强制滚到底部（切回页面 / 切项目重载后立刻看到最新内容）
   scrollToBottom(true)
 }
-/** 【SEC-HOST-002·去 deep 治卡顿】防抖落盘（独立函数，供 watch 与 flushDomUpdates 共用）:
- *  原用 `deep: true` 深度遍历 messages 全字段（流式高频增改时 O(n×帧) 开销）；
- *  改为"浅层长度订阅 + 流式落点显式调用"等价口径 —— 落盘/折叠/滚底职责不变、观感等同，唯消除深度遍历开销。*/
-function schedulePersist() {
-  if (secPersistTimer) clearTimeout(secPersistTimer)
-  secPersistTimer = setTimeout(() => { persistSecMessages() }, 400)
-}
+/** 【T-1443·步骤3 写入解耦】原 `schedulePersist()`（400ms 防抖落盘）已删除:
+ *  写权归 SecHost（主窗实例），本页不再调度任何持久化；`secPersistTimer` 一并移除。
+ *  下方 watch 仅保留「折叠态 + 智能滚底」职责（原含落盘调度，与旧 deep:true 分工等价）。*/
 watch(() => messages.value.length, () => {
-  schedulePersist()
   // 【显示优化】任意"新增气泡"都同步折叠态 + 自动滚底（think / ai / report 的流式新增同样触发）:
   //  原实现只在 SSE「dispatch 到达」时折叠，think / ai / report 增量新增气泡不触发 → 历史气泡不折叠；
   //  现 updateFoldStates() 已跳过 userTouched 气泡，"用户点击被重置"的顾虑从根上消除，故放开触发条件。
@@ -1347,8 +1348,7 @@ onUnmounted(() => {
   // 【T-1399·缺口②】配对移除 focus 对账，并清掉尚未触发的防抖定时器（防卸载后仍回调）
   window.removeEventListener('focus', onWindowFocus)
   if (focusSyncTimer) { clearTimeout(focusSyncTimer); focusSyncTimer = null }
-  // 【T-1400·低危2-2】配对清理落盘防抖定时器（与上方 focus 定时器同段配对，防卸载后仍回调落盘）
-  if (secPersistTimer) { clearTimeout(secPersistTimer); secPersistTimer = null }
+  // 【T-1443·步骤3 写入解耦】原此处配对清理 secPersistTimer（落盘防抖定时器）；去写后该定时器与变量已删除，无需清理。
   if (es) {
     es.close()
     es = null

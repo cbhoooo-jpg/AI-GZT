@@ -3873,7 +3873,45 @@ async def _flush_history_later() -> None:
 # 【T-1391·B】用户消息广播去重表:project -> 最近一次已广播的 client_msg_id。
 # 前端每次落盘（防抖 400ms / AI 终态 / 切项目前落盘）都会调本接口，若每次都推会放大广播量；
 # 同一条用户消息只广播一次，重复调用直接跳过。
-_LAST_BROADCAST_USER_MSG: Dict[str, str] = {}
+# 【T-1431】原实现每 project 只记最近 1 条 id:乱序重试（先 A→再 B→重发 A）时 A 已被 B 顶掉，A 会二次广播。
+#   改为记最近 N 条（deque(maxlen=N) 自动淘汰最旧，进程长期运行不会无界增长）。
+#   N=8 的理由:前端落盘由防抖 400ms/终态/切项目前落盘触发，同一 project 在短窗口内真正并发的用户消息
+#   不会超过个位数，8 条足以覆盖乱序重试窗口，同时把判重集合压在常数规模（单次 in 至多 8 次比较，可忽略）。
+_BROADCAST_USER_MSG_KEEP = 8
+_LAST_BROADCAST_USER_MSG: Dict[str, deque] = {}
+
+
+# ===== 【批4-C2·T-1424】主窗输入投递中继（写权归悬浮窗）=====
+# 主窗（isFloat=false）不再直调 /api/chat，改为把用户输入投递到本端点；本端点纯转发，
+# 由悬浮窗实例落盘 + 调模型 + 广播，主窗靠 user_message_saved 回读 + pending 兜底。
+# 硬约束（与下方 user_message_saved 广播段同口径，逐条对齐）:
+#   ① 不改 SSE_CONNECTIONS、不入回放白名单（push_sse_message 内 _stype 白名单只列既有 6 类）；
+#   ② 零落盘、零模型调用、零 history/save 调用，纯转发；
+#   ③ client_msg_id 必须非空（前端 pending 与悬浮窗落盘 id 一致，是幂等去重的前提）。
+class RelayInputRequest(BaseModel):
+    project: str = "default"
+    session_id: str = "default"
+    client_msg_id: str = ""
+    content: str = ""
+    attachments: List[Dict[str, Any]] = []
+
+
+@app.post("/api/chat/relay_input")
+async def relay_chat_input(req: RelayInputRequest):
+    """主窗输入投递中继:经订阅池转给悬浮窗执行（本端点零写盘、零模型调用、不写 SSE_CONNECTIONS）"""
+    _mid = str(req.client_msg_id or "").strip()
+    if not _mid:
+        return JSONResponse(status_code=400, content={"code": 400, "msg": "client_msg_id 不能为空"})
+    _sid = str(req.session_id or "default")
+    push_sse_message(_sid, {
+        "type": "float_relay_input",
+        "project_name": str(req.project or "default"),
+        "session_id": _sid,
+        "msg_id": _mid,
+        "content": req.content,
+        "attachments": req.attachments or [],
+    })
+    return {"code": 200}
 
 
 @app.post("/api/chat/history/save")
@@ -3903,14 +3941,20 @@ async def save_chat_history(req: ChatHistorySaveRequest):
         _mid = str(req.last_user_msg_id or "").strip()
         if _mid:
             _proj_key = str(req.project or "default")
-            if _LAST_BROADCAST_USER_MSG.get(_proj_key) != _mid:
+            _seen_ids = _LAST_BROADCAST_USER_MSG.get(_proj_key)
+            if _seen_ids is None:
+                # 【T-1431】按 project 惰性建 deque，超 _BROADCAST_USER_MSG_KEEP 自动淘汰最旧
+                _seen_ids = deque(maxlen=_BROADCAST_USER_MSG_KEEP)
+                _LAST_BROADCAST_USER_MSG[_proj_key] = _seen_ids
+            if _mid not in _seen_ids:
                 _hit_msg = None
                 for _m in (req.messages or []):
                     if isinstance(_m, dict) and str(_m.get("client_msg_id") or "") == _mid:
                         _hit_msg = _m
                         break
                 if _hit_msg is not None:
-                    _LAST_BROADCAST_USER_MSG[_proj_key] = _mid
+                    # 【T-1431】记入小集合（deque 满自动淘汰最旧），后续乱序重发同 id 命中即跳过
+                    _seen_ids.append(_mid)
                     _sid = str(req.session_id or "default")
                     push_sse_message(_sid, {
                         "type": "user_message_saved",

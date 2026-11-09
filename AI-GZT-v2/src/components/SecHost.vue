@@ -244,6 +244,10 @@ function trimRoundsToLimit(list: any[], maxRounds = 4): any[] {
  *  镜像 = 宿主归并后的 SecMsg[] 原样落盘，与次级页 messages 逐字同构（方案 §5.4）。
  *  【SEC-PERSIST-003·方案C】落盘前先裁到最近 4 轮 —— 与次级页口径一致，即便被次级页覆盖也无害。 */
 function flushHost(h: Host): void {
+  // 【T-1420·批3】镜像写权归常驻主窗实例:悬浮窗实例（?mode=float）跳过写盘。
+  // 主窗常驻（关掉即退应用），次级页未打开时镜像仍不断更；悬浮窗关闭则 WebView 销毁、
+  // SSE 断，由它写会在关闭瞬间断更 → 退回「轮粒度接口丢中间正文段」旧病。
+  if (isFloatMode.value) return
   const data = trimRoundsToLimit(h.msgs, 4)
   try { localStorage.setItem('chat_secondary_' + h.slot + '_' + h.project, JSON.stringify(data)) } catch {}
   try {
@@ -453,6 +457,9 @@ onMounted(() => {
   window.addEventListener('beforeunload', onBeforeUnloadFlush)
 })
 onBeforeUnmount(() => {
+  // 【T-1487】SPA 路由切走时 visibilitychange / beforeunload 均不触发 → 卸载前先强制归并+落盘，
+  // 防 300ms 缓冲中的 pendingThink / pendingStream 随组件卸载丢失（必须放在关闭连接之前）
+  flushAllHosts()
   try { if (signalEs) signalEs.close() } catch {}
   for (const h of hosts.value) { try { if (h.es) h.es.close() } catch {} }
   window.removeEventListener('storage', onStorageChange)

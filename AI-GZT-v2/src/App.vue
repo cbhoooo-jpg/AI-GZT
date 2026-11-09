@@ -61,14 +61,10 @@ function measureContent(): void {
   if (typeof document === 'undefined') return
   const el = document.querySelector('.lc-scale') as HTMLElement | null
   if (!el) return
-  // 暂存当前行内样式（宽窗下为 null;窄窗下为 scaleStyle 写下的那一串）
-  const savedStyle = el.getAttribute('style')
-  // 置为「未缩放 + 按内容最小宽排布」的临时态（量内容固有尺寸，而不是量被挤压后的尺寸）
-  el.style.transform = 'none'
-  el.style.position = 'static'
-  el.style.width = 'min-content'
-  el.style.height = 'auto'
-  el.style.overflow = 'visible'
+  // 置为「未缩放 + 按内容最小宽排布」的临时态（量内容固有尺寸，而不是量被挤压后的尺寸）——
+  // 第 74 批（切页占位治理）:改由 .lc-measure 临时类承载（该规则以 !important 压过 :style 行内值），
+  // 不再「写行内样式 → 读 scrollWidth → 还原行内样式」，去掉写读串行。
+  el.classList.add('lc-measure')
   // 同步读取（读取即强制布局，量到的就是本刻真实值 —— 同一同步块内量完即恢复，无可见中间态）
   // 点2（治根）:候选尺寸钳制到视口可用上限 ——
   //   长不可断 token（长路径/长函数名）在单文件 layout 阶段仍可能把 min-content 撑大，
@@ -76,18 +72,19 @@ function measureContent(): void {
   //   任何页面的长 token 假象都不再污染 needW，内容宽超视口时改由内部滚动（.lc-scale overflow:auto）承载。
   const candidateW = Math.min(el.scrollWidth, resolveViewportWidth())
   const candidateH = Math.min(el.scrollHeight, resolveViewportHeight())
-  // 恢复原行内样式（有则还原、无则清空）
-  if (savedStyle === null) el.removeAttribute('style')
-  else el.setAttribute('style', savedStyle)
+  // 移除临时测量类（行内 :style 全程未被触碰，无需还原）
+  el.classList.remove('lc-measure')
   // 兜底:异常值（0 / NaN / 负数）不入账，避免把系数算崩;合法值才累进全局最大（只增不减）
   if (Number.isFinite(candidateW) && candidateW > 0) needW.value = Math.max(needW.value, candidateW)
   if (Number.isFinite(candidateH) && candidateH > 0) needH.value = Math.max(needH.value, candidateH)
 }
 
-/** 下一帧测量（挂载 / 路由切换 / 字体就绪三处统一入口 —— 等浏览器完成布局后再量，量到的是稳定值） */
+/** 下一帧测量（挂载 / 路由切换 / 字体就绪三处统一入口 —— 等浏览器完成布局后再量，量到的是稳定值）
+ *  第 74 批（切页占位治理）:单层 rAF 改双层 rAF —— 把强制布局推出路由切换的同一任务队列，
+ *  等路由切换后的首帧渲染完成再量，避免测量与切页同帧争主线程、把 SecHost 的 300ms 归并挤后。 */
 function scheduleMeasure(): void {
   if (typeof window === 'undefined') return
-  window.requestAnimationFrame(() => measureContent())
+  window.requestAnimationFrame(() => window.requestAnimationFrame(() => measureContent()))
 }
 
 /** 窗口尺寸变化:只更新可用宽高，重算交给 computed（**不测量、不碰布局** —— 零重排、零抖动） */
@@ -173,6 +170,17 @@ body,
 .lc-scale {
   width: 100%;
   height: 100%;
+}
+/* 第 74 批（切页占位治理）:measureContent 的临时测量态由行内样式改为本类承载 ——
+ *  以 !important 压过 :style 行内值（窄窗下 scaleStyle 会写 position/transform/width/height/overflow），
+ *  使测量只需 classList.add/remove，不再「写行内 → 读 scrollWidth → 还原行内」的写读串行。
+ *  与 .lc-scale 规则就近放置，便于后续查改;本 <style> 无 scoped，全局生效。 */
+.lc-scale.lc-measure {
+  transform: none !important;
+  position: static !important;
+  width: min-content !important;
+  height: auto !important;
+  overflow: visible !important;
 }
 /* 第 69 批（A）:按钮通用按下反馈 —— 产物内所有 button 开箱即有 hover / active（无需配置） */
 #app button {

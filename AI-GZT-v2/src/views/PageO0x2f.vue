@@ -60,6 +60,8 @@
                     <span class="box-span-i5aio">我</span>
                     <div class="box-div-dlklc" :class="{ 'msg-folded': m.collapsed }">
                       <span class="box-span-vlxkl">{{ m.content }}</span>
+                      <!-- 【批4·C4】待发小字:主窗已投递、悬浮窗尚未落盘回广播（纯展示，不落盘、不参与去重） -->
+                      <span v-if="m.pending" style="margin-left:8px;font-size:12px;opacity:0.75;">发送中…</span>
                       <!-- 【附件方案②】用户气泡内直接渲染附件（完全对齐旧页 chat_ui.html L982-993）:
                            图片 → 缩略图，点击新窗打开原图（window.open，与你拍板口径一致，零新组件）；
                            其它 → 文件卡（📄 文件名 + 下载链接）。
@@ -453,6 +455,10 @@ interface ChatMsg {
   /** 【T-1391·B】用户消息唯一键（仅 type==='user' 有值）:
    *  发送时由前端生成、随消息一起落盘；跨窗广播时作为幂等去重键 —— 同 id 命中即跳过，防重复气泡。 */
   client_msg_id?: string
+  /** 【批4·C4】待发标识（仅主窗投递后、收到同 id 广播前的过渡态）:
+   *  纯内存展示位 —— 只供气泡渲染「发送中…」，同 id 广播回来时清除；
+   *  不参与任何幂等判据（去重仍只认 client_msg_id / 内容+附件指纹）。 */
+  pending?: boolean
 }
 
 
@@ -497,12 +503,67 @@ function upsertTaskCard(t: any) {
 async function handleChatSend() {
   const text = String(chatInput.value || '').trim()
   if (!text) return
-  // 【附件方案②】用户消息随带附件快照（必须浅拷贝 [...attachments.value]）:
-  //  否则本轮末尾 `attachments.value = []` 会把消息内持有的同一数组引用一并清空 → 气泡里渲染不出附件。
   // 【T-1391·B】生成用户消息唯一键:随消息一起落盘，跨窗广播时作为幂等去重键。
   //  仅前端生成（后端不造 id）:自己发出的广播回来必命中同 id → 接收端直接跳过，不产生重复气泡。
+  // 【批4·C1】全文件唯一生成点（静态核验 S8）:doSend 与中继事件分支一律只接收不生成。
   const clientMsgId = 'u_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10)
-  messages.value.push({ type: 'user', content: text, attachments: [...attachments.value], client_msg_id: clientMsgId })
+  if (isFloat.value) {
+    // 【批4·C1】悬浮窗是唯一执行者 → 走改动前的原路径（push user → 落盘 → POST /api/chat），逐行等价
+    await doSend(text, [...attachments.value], clientMsgId)
+    return
+  }
+  // 【批4·C1】主窗薄壳:本地先插 pending 气泡把这条显示出来 → 投递给悬浮窗执行 → 立即 return。
+  //  硬约束:主窗路径绝不调 /api/chat（否则双执行，模型答两遍、sessions 出现两轮）。
+  const attach = [...attachments.value]
+  messages.value.push({ type: 'user', content: text, attachments: attach, client_msg_id: clientMsgId, pending: true })
+  roundThinkMsg = null
+  roundAiMsg = null
+  ensureRoundLandmarks()
+  chatInput.value = ''
+  attachments.value = []
+  // 投递即进入「任务进行中」观感，结束时由 SSE 的 memory_saved / error 熄灭（与改前一致）
+  taskActive.value = true
+  streamedThisTurn.value = false
+  try {
+    const resp = await fetch('/api/chat/relay_input', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        project: currentProjectName(),
+        session_id: sessionId.value,
+        client_msg_id: clientMsgId,
+        content: text,
+        attachments: attach,
+      }),
+    })
+    if (!resp.ok) {
+      // 【R3 兜底】投递失败可见化:回滚 pending 气泡 + 提示，禁静默吞掉
+      let detail = ''
+      try { detail = JSON.stringify(await resp.json()) } catch { detail = '' }
+      rollbackPending(clientMsgId, `投递失败:HTTP ${resp.status} ${detail}（悬浮窗可能未运行）`)
+    }
+  } catch (e) {
+    rollbackPending(clientMsgId, `投递失败:${e}（悬浮窗可能未运行）`)
+  }
+}
+
+/** 【批4·C1·R3 兜底】投递失败:移除本地待发 pending 气泡 + 插一条可见错误气泡（不静默） */
+function rollbackPending(clientMsgId: string, reason: string) {
+  const idx = messages.value.findIndex((m) => m.type === 'user' && m.client_msg_id === clientMsgId)
+  if (idx >= 0) messages.value.splice(idx, 1)
+  messages.value.push({ type: 'ai', content: `❌ ${reason}` })
+  taskActive.value = false
+}
+
+/** 共用执行体（批4·C1 抽出）:悬浮窗直发与「悬浮窗接中继事件」两条路径共用同一套逻辑。
+ *  红线:clientMsgId 由调用方传入，本函数只接收不生成 —— 否则 C4 的同 id 替换会断链。 */
+async function doSend(text: string, attach: any[], clientMsgId: string, clearInput = true) {
+  // 【批4·C3】clearInput 区分两条调用路径:
+  //  ① 悬浮窗用户自己发消息 → true（默认）:清空输入框与待发附件，与改前逐行等价；
+  //  ② 悬浮窗收到主窗中继 → false:主窗投递的内容不得清掉本窗用户正在输入的草稿与已备附件。
+  // 【附件方案②】用户消息随带附件快照（必须浅拷贝）:
+  //  否则本轮末尾 `attachments.value = []` 会把消息内持有的同一数组引用一并清空 → 气泡里渲染不出附件。
+  messages.value.push({ type: 'user', content: text, attachments: [...attach], client_msg_id: clientMsgId })
   // 【修复①·用户消息立即落盘】:用户消息此前只在 AI 终态（SSE ai_output / error）才落盘，
   //  AI 未回复就切页 / 切项目 / 关窗 → 用户消息内存一丢就没了（实测"我的输出消失"）。
   //  这里 push 后立即落盘（localStorage chat_{当前项目} + 后端 sessions/chat_{当前项目}.json），
@@ -517,7 +578,7 @@ async function handleChatSend() {
   roundThinkMsg = null
   roundAiMsg = null
   ensureRoundLandmarks()
-  chatInput.value = ''
+  if (clearInput) chatInput.value = ''
   // Q3甲:发送即进入「任务进行中」→ 能量条流光（结束时由 SSE 的 memory_saved / error 熄灭）
   taskActive.value = true
   streamedThisTurn.value = false // C 修复:重置本轮流式标记，供 SSE / fetch 兜底互斥
@@ -530,7 +591,10 @@ async function handleChatSend() {
         query: text,
         session_id: sessionId.value,
         thinking: true, // 思考模式开关仅控制显示:请求恒带思考，关闭开关也不截断思考输出的生成
-        attachments: attachments.value,
+        // 【批4·C1】必须用入参 attach（而非本地 attachments.value）:
+        //  悬浮窗接中继事件时，附件在事件里、不在本地预览数组 → 用本地值会把附件丢掉。
+        //  自发路径 attach = [...attachments.value] 浅拷贝，与改前 attachments.value 语义等价。
+        attachments: attach,
         model_slot: 1, // 主对话固定用「模型1」（系统自动，用户无感）:后端按该槽位读 models_config.json 的人设/3固定提示/温度/回复上限/api_url/model_name/api_key
       }),
     })
@@ -548,8 +612,8 @@ async function handleChatSend() {
     if (!streamedThisTurn.value) {
       messages.value.push({ type: 'ai', content: data?.response ?? '（无响应）' })
     }
-    // 附件随本次请求一并提交完成，清空
-    attachments.value = []
+    // 附件随本次请求一并提交完成，清空（中继路径不清:悬浮窗用户可能正为下一条备附件）
+    if (clearInput) attachments.value = []
   } catch (e) {
     messages.value.push({ type: 'ai', content: `请求失败:${e}` })
     // 请求级异常兜底熄灭（正常轮由 SSE 的 memory_saved 熄灭，对齐原文件 chat_ui.html）
@@ -707,10 +771,19 @@ function handleExpandAll() {
 }
 /** 智能折叠:记录上一条消息条数，仅在「新气泡出现」时同步折叠态，避免每帧重排 */
 let lastMsgCount = 0
+/** 【T-1414·批1 前置③】切项目分支 in-flight 标志（T-1398 遗留低危同源）:
+ *  并发两路各落一次盘、各拉一次历史 → 「A 路拉回旧快照覆盖 B 路新快照」丢消息窗口。
+ *  范式照抄次级页 `2-2.vue:554`（声明）/`:557-558`（置真）/`:589`（复位）:
+ *  全文件唯一声明，置真/复位各 1 处。连点语义:只生效第一次（用户 11-09 已拍板接受）。 */
+let syncing = false
 /** 立即落盘（流结束 / 卸载时调用，保证不丢）；同时清掉待执行的防抖定时器
  *  落盘 key 用 loadedProjectName（当前已加载项目），不用动态的 chatCacheKey():
  *  切项目瞬间 curProject 已变新项目，动态求值会把旧项目消息误写进新项目 key。*/
 function persistMessages() {
+  // 【T-1416·批2】主窗实例（非 float）跳过镜像写:主对话镜像写权归悬浮窗单一实例。
+  //  主窗转只读跟随（SSE 实时 + history/load 回读 + user_message_saved 跨窗补齐）。
+  //  收窄点只此一处:schedulePersist 回调 / ai_output 终态 / 切项目分支均经本函数，自动生效，勿重复加守卫。
+  if (!isFloat.value) return
   if (persistTimer) { clearTimeout(persistTimer); persistTimer = null }
   try { localStorage.setItem('chat_' + loadedProjectName, JSON.stringify(trimForPersist())) } catch {}
   persistMessagesToBackend()
@@ -757,16 +830,37 @@ async function loadProjectMessages() {
   // 这里在替换后立即复位，是防幽灵引用的最后一道保险。
   roundThinkMsg = null
   roundAiMsg = null
-  if (messages.value.length === 0) {
-    try {
-      const res = await fetch(`/api/chat/history/load?project=${encodeURIComponent(currentProjectName())}`)
-      const j = await res.json()
-      if (j && j.code === 200 && Array.isArray(j.data)) messages.value = j.data
-    } catch {}
-    // 【R5 修复·根因级】后端回读同样"整体替换" messages.value → 同样复位本轮指针（防幽灵引用）。
-    roundThinkMsg = null
-    roundAiMsg = null
-  }
+  // 【T-1414·批1 前置①】切页重拉改「先回读后端再合并」:
+  //  旧实现 `if (messages.length === 0)` 才回读，本地有旧值就跳过 → 主窗实例转只读后本地不再更新，
+  //  切页回来停留在过期缓存。现改为:无条件回读后端拿权威快照 → 把本地独有的 user 消息补插尾部。
+  //  合并判据复用 user_message_saved 分支（:1201-1219）同一套「client_msg_id 优先、无 id 退化指纹」，
+  //  不新造第二套判据、不新增任何写点:同 id 跳过，后端有本地无的追加。
+  try {
+    const res = await fetch(`/api/chat/history/load?project=${encodeURIComponent(currentProjectName())}`)
+    const j = await res.json()
+    if (j && j.code === 200 && Array.isArray(j.data)) {
+      const merged = j.data.slice()
+      const localList = messages.value
+      for (let i = 0; i < localList.length; i++) {
+        const lm: any = localList[i]
+        if (!lm || lm.type !== 'user') continue
+        const lId = String(lm.client_msg_id || '').trim()
+        const lSig = String(lm.content ?? '') + '\u0000' + JSON.stringify(lm.attachments || [])
+        let exists = false
+        for (let k = 0; k < merged.length; k++) {
+          const sm: any = merged[k]
+          if (!sm || sm.type !== 'user') continue
+          if (lId && sm.client_msg_id && String(sm.client_msg_id) === lId) { exists = true; break }
+          if (!lId && (String(sm.content ?? '') + '\u0000' + JSON.stringify(sm.attachments || [])) === lSig) { exists = true; break }
+        }
+        if (!exists) merged.push(lm)
+      }
+      messages.value = merged
+    }
+  } catch {}
+  // 【R5 修复·根因级】后端回读同样"整体替换" messages.value → 同样复位本轮指针（防幽灵引用）。
+  roundThinkMsg = null
+  roundAiMsg = null
   lastMsgCount = messages.value.length
   updateFoldStates()
   // 【显示优化】历史/缓存加载完毕 → 强制滚到底部（首屏打开、切项目重载后都能立刻看到最新内容）
@@ -791,10 +885,10 @@ function updateFoldStates() {
 function schedulePersist() {
   if (persistTimer) clearTimeout(persistTimer)
   persistTimer = setTimeout(() => {
-    // 与 persistMessages 同源:防抖落盘也用 loadedProjectName，防切项目瞬间写错 key
-    try { localStorage.setItem('chat_' + loadedProjectName, JSON.stringify(trimForPersist())) } catch {}
-    persistMessagesToBackend()
+    // 【T-1416·批2】回调整体委托 persistMessages():落盘唯一入口，isFloat 守卫在函数首行统一生效。
+    //  删掉此处内联本地镜像写与直调 backend，消除第二套写点（防将来两处不同步）；loadedProjectName 语义随委托保留。
     persistTimer = null
+    persistMessages()
   }, 400)
 }
 /** 【PERF-001·方案B·治本】由 deep watch 改浅 watch（仅监听数组长度）:
@@ -1023,6 +1117,12 @@ function onNetworkOnline() {
  *  判空口径:HTTP 非 200 / code 非 200 / project_name 为空串或 'default' 一律直接 return，
  *    不写状态、不抛错（服务刚启动时后端 project_name 就是空串，属正常态）。 */
 async function syncCurrentProjectFromServer() {
+  // 【T-1429·低危2-1】复用 :778 现成 syncing 作 in-flight 标志（不新增全局变量、不自造第二套）:
+  //   focus 防抖 与 project_switched 广播交错时可能重入 → 两路各落一次盘、各拉一次历史，
+  //   形成「A 路拉回旧快照覆盖 B 路新快照」窗口。复用同一互斥语义即可，最坏情形为跳过本次对账，
+  //   而非写错项目归属（跳过由下一次 focus/visibility 对账补齐）。
+  if (syncing) return
+  syncing = true
   try {
     const curRes = await fetch('/api/project/current')
     if (!curRes.ok) return
@@ -1054,6 +1154,9 @@ async function syncCurrentProjectFromServer() {
   } catch (e) {
     // 对账失败不阻塞任何主流程:按本地已恢复的项目继续（失败可见化，不静默吞）
     console.warn('[project] 对账当前项目失败，按本地状态继续:', e)
+  } finally {
+    // 【T-1429·低危2-1】成功/失败/任一早退均复位，避免 in-flight 标志永久挡住后续对账
+    syncing = false
   }
 }
 
@@ -1188,6 +1291,18 @@ function connectStatusSSE() {
           const senderSlot = Number(msg.slot) || 0
           if (body) messages.value.push({ type: 'secondaryMsg', role: sender, content: body,
                                           slot: senderSlot } as any)
+        } else if (msg.type === 'float_relay_input') {
+          // 【批4·C3】主窗投递过来的输入:只有悬浮窗是执行者，主窗收到直接忽略（防双执行）。
+          if (!isFloat.value) return
+          const relayId = String(msg.msg_id || '').trim()
+          const relayContent = String(msg.content ?? '')
+          const relayAttach = Array.isArray(msg.attachments) ? msg.attachments : []
+          if (relayContent) {
+            // 单次执行:沿用投递来的 client_msg_id，禁止在这里重新生成 ——
+            //  一旦重生 id，主窗 pending 与后端 user_message_saved 的 msg_id 就对不上，C4 同 id 替换断链。
+            // 末参 false:不清悬浮窗用户正在输入的草稿与已备附件（见 doSend 注释）。
+            await doSend(relayContent, relayAttach, relayId, false)
+          }
         } else if (msg.type === 'memory_saved') {
           // 记忆落盘=整轮对话真正结束，此时才熄灭蓝色能量条
           taskActive.value = false
@@ -1205,13 +1320,30 @@ function connectStatusSSE() {
             //    兜底:历史老消息无 client_msg_id → 退化按「内容 + 附件」指纹比对，命中同样跳过。
             const savedSig = String(savedContent ?? '') + '\u0000' + JSON.stringify(savedAttach)
             let isDup = false
+            // 【批4·C4】记录命中下标:同 id 命中不一定是「别的窗发来的」，也可能是
+            //  主窗投递后本地那条 pending 还没替换 —— 这种情况要替换，不能只跳过。
+            let dupIdx = -1
             for (let i = 0; i < messages.value.length; i++) {
               const old: any = messages.value[i]
               if (!old || old.type !== 'user') continue
-              if (savedId && old.client_msg_id && String(old.client_msg_id) === savedId) { isDup = true; break }
-              if (!savedId && (String(old.content ?? '') + '\u0000' + JSON.stringify(old.attachments || [])) === savedSig) { isDup = true; break }
+              if (savedId && old.client_msg_id && String(old.client_msg_id) === savedId) { isDup = true; dupIdx = i; break }
+              if (!savedId && (String(old.content ?? '') + '\u0000' + JSON.stringify(old.attachments || [])) === savedSig) { isDup = true; dupIdx = i; break }
             }
-            if (!isDup) {
+            if (isDup && dupIdx >= 0) {
+              // 【批4·C4】命中且本地该条仍是待发 pending → 原地替换为正式消息（以广播内容为准、清 pending）。
+              //  判据沿用上面同一套（client_msg_id 优先 / 无 id 退化指纹），不新造第二套去重逻辑。
+              const hit: any = messages.value[dupIdx]
+              if (hit && hit.type === 'user' && hit.pending) {
+                messages.value[dupIdx] = {
+                  type: 'user',
+                  content: savedContent,
+                  attachments: savedAttach,
+                  client_msg_id: savedId || undefined,
+                }
+                updateFoldStates()
+                scrollToBottom(true)
+              }
+            } else if (!isDup) {
               messages.value.push({
                 type: 'user',
                 content: savedContent,
@@ -1232,29 +1364,40 @@ function connectStatusSSE() {
           // 同值比对直接跳过（方案 R2:发起方自己也订阅同一 default 通道，会收到自己触发的广播）
           const sameProject = isGlobal ? currentProjectName() === 'default' : nextName === currentProjectName()
           if (!sameProject) {
-            // 【T-1394·缺口①同源口径】广播只带 project_name；列表未加载时反查不到同源项 → 先补载
-            if (!isGlobal && !projects.value.length) await loadProjects()
-            const hit = isGlobal ? undefined : projects.value.find((p) => p.project_name === nextName)
-            // 切项目前先按「旧项目」落盘（persistMessages 用 loadedProjectName），否则旧项目消息永久丢失
-            persistMessages()
-            // 【T-1394·缺口①同源口径】命中 → 直接序列化列表项，与 option 的 value 完全同源；
-            //  未命中（启动早期 / list 尚未含该项目）→ 兜底最小串，保证 currentProjectName() 解析正确；
-            //  下拉框短暂空白由下一次 focus/启动对账补齐，此处不硬猜 project_root。
-            let projStr = ''
-            if (hit) {
-              projStr = JSON.stringify(hit)
-            } else {
-              projStr = JSON.stringify({
-                project_name: isGlobal ? 'default' : nextName,
-                project_root: '',
-                manual_path: '',
-              })
+            // 【T-1414·批1 前置③】切项目分支 in-flight 守卫（T-1398 遗留低危同源）:
+            //  并发两路各落一次盘、各拉一次历史 → 「A 路拉回旧快照覆盖 B 路新快照」丢消息窗口。
+            //  连点语义:只生效第一次（用户 11-09 已拍板接受）。
+            if (syncing) return
+            syncing = true
+            try {
+              // 【T-1394·缺口①同源口径】广播只带 project_name；列表未加载时反查不到同源项 → 先补载
+              if (!isGlobal && !projects.value.length) await loadProjects()
+              const hit = isGlobal ? undefined : projects.value.find((p) => p.project_name === nextName)
+              // 切项目前先按「旧项目」落盘（persistMessages 用 loadedProjectName），否则旧项目消息永久丢失
+              persistMessages()
+              // 【T-1394·缺口①同源口径】命中 → 直接序列化列表项，与 option 的 value 完全同源；
+              //  未命中（启动早期 / list 尚未含该项目）→ 兜底最小串，保证 currentProjectName() 解析正确；
+              //  下拉框短暂空白由下一次 focus/启动对账补齐，此处不硬猜 project_root。
+              let projStr = ''
+              if (hit) {
+                projStr = JSON.stringify(hit)
+              } else {
+                projStr = JSON.stringify({
+                  project_name: isGlobal ? 'default' : nextName,
+                  project_root: '',
+                  manual_path: '',
+                })
+              }
+              // 与 onMounted / onStorageChange 同口径归一化:「全局/default」一律置空串，防下拉框回显空白
+              curProject.value = isGlobal ? '' : projStr
+              try { localStorage.setItem('current_selected_project', projStr) } catch {}
+              // 项目已变 → 载入新项目消息缓存（loadedProjectName 在该函数内同步锁定，保证后续落盘同源）
+              // 【T-1414·批1 前置③】必须 await:标志要覆盖到回读结束，否则防重入形同虚设。
+              await loadProjectMessages()
+            } finally {
+              // 成功/失败/早退均复位，避免标志卡死挡住后续切换
+              syncing = false
             }
-            // 与 onMounted / onStorageChange 同口径归一化:「全局/default」一律置空串，防下拉框回显空白
-            curProject.value = isGlobal ? '' : projStr
-            try { localStorage.setItem('current_selected_project', projStr) } catch {}
-            // 项目已变 → 载入新项目消息缓存（loadedProjectName 在该函数内同步锁定，保证后续落盘同源）
-            loadProjectMessages()
           }
         }
       } catch (err) {
