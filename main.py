@@ -1178,7 +1178,13 @@ if __name__ == "__main__":
 
             web_view = FloatWebView()
             # 允许JS弹出新窗口，解除弹窗拦截
-            from PySide6.QtWebEngineCore import QWebEngineSettings, QWebEnginePage
+            from PySide6.QtWebEngineCore import QWebEngineSettings, QWebEnginePage, QWebEngineProfile
+            # 【FLOAT-007 悬浮窗独立 profile】与派单窗 FLOAT-004 同范式:
+            #   主窗 / 悬浮窗 / 派单窗此前共用 defaultProfile → 同 site instance → 同一 renderer 进程 → 同一 JS 主线程；
+            #   悬浮窗 SPA（mode=float）持续运行时占用主线程，主窗路由点击排队被卡。
+            #   独立 profile → 独立 renderer + 独立 JS 主线程 + 独立 localStorage，与主窗/派单窗完全隔离。
+            #   采用与派单窗完全一致的 off-the-record 构造（不落盘、退出清理、不硬编码路径常量）。
+            _float_profile = QWebEngineProfile(float_window)
             web_view.settings().setAttribute(QWebEngineSettings.JavascriptCanOpenWindows, True)
             web_view.settings().setAttribute(QWebEngineSettings.AllowWindowActivationFromJavaScript, True)
             
@@ -1206,7 +1212,9 @@ if __name__ == "__main__":
                         QTimer.singleShot(0, lambda: main_browser.open_ai_workbench())
                         return False
                     return super().acceptNavigationRequest(url, type, is_main_frame)
-            web_view.setPage(CustomWebPage(web_view))
+            # 【FLOAT-007】:显式用独立 profile 的 page（QWebEnginePage(profile, parent) 二参重载），
+            # 同派单窗 FLOAT-004:web_view 彻底走独立 renderer，主窗 JS 主线程不再被悬浮窗共享占用。
+            web_view.setPage(CustomWebPage(_float_profile, web_view))
             
             # 用PySide6原生支持的QWebChannel暴露API，100%兼容无报错
             channel = QWebChannel()
