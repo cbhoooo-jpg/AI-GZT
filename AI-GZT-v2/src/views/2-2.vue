@@ -305,6 +305,8 @@ function syncProjectFromStorage() {
  *  项目切换 = 整套对话切换:清空当前消息后按新项目重载（缓存键与后端过滤均带项目名，互不混杂） */
 function onStorageChange(e: StorageEvent) {
   if (e.key !== 'current_selected_project') return
+  // 【T-1399·缺口②】storage 已带来权威项目归属 → 清掉本页对账值，回归 localStorage 单一口径，避免两条来源打架
+  followedProject = null
   syncProjectFromStorage()
   // 【方案C·完整根治·跨项目串台】切项目 = 整套对话 + 整套通信通道切换:
   //   原实现只清 messages 后重读历史，但 SSE 仍挂在旧项目的通道上 —
@@ -512,8 +514,21 @@ function handleCopyText(text: string) {
 /** ===== 方案A:次级对话消息持久化（与主窗完全隔离:localStorage 键前缀 + 后端文件名前缀 secondary_）===== */
 const SEC_PERSIST_PREFIX = 'secondary_'
 
-/** 获取当前项目名（与主窗 currentProjectName() 口径一致:解析 localStorage['current_selected_project']） */
+/** 【T-1399·缺口②】本页「只读对账」得到的已跟随项目名（null = 未对账 / 以 localStorage 为准）。
+ *  存在理由:悬浮窗是独立 profile，主窗切项目写的 localStorage 传不过来、storage 事件也收不到 →
+ *    本页 SSE 通道 / 缓存键 / 历史回读全停在旧项目上，这就是缺口②现象。
+ *  硬约束（改前必看两条红线）:
+ *    ① 本变量只做「读 + 落地」，绝不回写 localStorage['current_selected_project'] —— 项目归属写权只归主窗/悬浮窗，
+ *       次级页一旦写归属就等于「主动切项目」，会与主窗互相踢成死循环；
+ *    ② 全文件禁调 switchProject()（本页本无此函数，改动须保持零调用）。
+ *  与 storage 通道的关系:onStorageChange 收到权威值后把本变量重置为 null，回归 localStorage 单一口径，
+ *    避免「对账值」与「storage 值」两条来源并存导致状态分裂。 */
+let followedProject: string | null = null
+
+/** 获取当前项目名（与主窗 currentProjectName() 口径一致:解析 localStorage['current_selected_project']）
+ *  【T-1399·缺口②】对账命中时以 followedProject 为最高优先级（SSE 通道 / 缓存键 / 回读口径随之切换）。 */
 function secProjectName(): string {
+  if (followedProject) return followedProject
   try {
     const sp = localStorage.getItem('current_selected_project')
     if (!sp) return 'default'
@@ -526,6 +541,64 @@ function secProjectName(): string {
 /** 次级对话缓存键:chat_secondary_{槽位}_{项目}（与主窗 chat_{项目} 键空间隔离；含槽位维度，8 个次级页互不共用同一键） */
 function secCacheKey(): string {
   return 'chat_' + SEC_PERSIST_PREFIX + SEC_SLOT + '_' + secProjectName()
+}
+
+/** 【T-1399·缺口②】只读对账当前项目（移植自主对话页 `PageO0x2f.vue:1025-1050` 的 syncCurrentProjectFromServer）。
+ *  触发时机:页面重新可见（visibilitychange）+ 窗口重新聚焦（focus，800ms 防抖）。
+ *  为什么需要:次级页 8 页各自独立 profile 场景下 localStorage 跨不过去，只能向后端权威真源对一次账。
+ *  只读铁律:全段只有一次 `fetch('/api/project/current')` 的 GET；禁调 switchProject()、禁 POST /api/project/switch、
+ *    禁写 localStorage['current_selected_project'] —— 否则形成「对账 → 切项目 → 再广播」的跨窗互踢死循环。
+ *  判空口径:HTTP 非 ok / code≠200 / project_name 为空串或 'default' 一律直接 return（服务刚起时后端就是空串，属正常态）。
+ *  返回:true = 已发现项目变化并完成本页跟随切换；false = 无变化 / 对账不可用（调用方据此决定是否再补回读）。 */
+/** 【T-1400·低危2-1】对账 in-flight 标志:onopen 回读可能与对账回读并发，重入直接返回，不再落盘/重连/清消息。 */
+let syncing = false
+async function syncCurrentProjectFromServer(): Promise<boolean> {
+  // 【T-1400·低危2-1】进入即置真，finally 复位；重入直接 return false（不改动既有顺序）
+  if (syncing) return false
+  syncing = true
+  try {
+    const curRes = await fetch('/api/project/current')
+    if (!curRes.ok) return false
+    const curJson = await curRes.json()
+    if (!curJson || curJson.code !== 200) return false
+    const curName = String(curJson.project_name || '').trim()
+    // 空串 / 'default' → 视为「全局」或服务未就绪:按约定不写任何状态，直接返回
+    if (!curName || curName === 'default') return false
+    // 与本地口径比对:相同则什么都不做（最常见路径，避免无谓的重连 + 历史重载）
+    if (curName === secProjectName()) return false
+    // 切换前先按「旧项目」落盘（persistSecMessages 内部按当前 secProjectName() 求键，此处尚未改跟随值）
+    persistSecMessages()
+    // 只在内存里跟随，不写 localStorage 项目归属（红线①）
+    followedProject = curName
+    // 切项目 = 整套对话 + 整套通信通道切换（与 onStorageChange 同口径）:
+    //   ① 先关旧 SSE（断开旧项目通道）；② 清空 messages；③ 用新项目名重连 SSE；④ 再重读新项目历史。
+    if (es) {
+      try { es.close() } catch {}
+      es = null
+    }
+    messages.value = []
+    connectSSE()
+    loadSecMessages()
+    return true
+  } catch (e) {
+    // 对账失败不阻塞任何主流程（失败可见化，不静默吞）
+    console.warn('[sec] 对账当前项目失败，按本地状态继续:', e)
+    return false
+  } finally {
+    // 【T-1400·低危2-1】无论成功/失败/早退，均复位 in-flight 标志，避免后续对账被永久挡住
+    syncing = false
+  }
+}
+
+/** 【T-1399·缺口②】窗口重新聚焦 → 800ms 防抖后对账一次:
+ *  防抖理由:切窗 / 切悬浮窗会连续触发多次 focus，逐次对账 = 连续重连 SSE，观感上就是白屏闪烁。 */
+let focusSyncTimer: any = null
+function onWindowFocus() {
+  if (focusSyncTimer) clearTimeout(focusSyncTimer)
+  focusSyncTimer = setTimeout(() => {
+    focusSyncTimer = null
+    syncCurrentProjectFromServer()
+  }, 800)
 }
 
 let secPersistTimer: any = null
@@ -950,8 +1023,12 @@ let es: EventSource | null = null
  *  历史回读只发生在「连接建立」与「页面重新可见」两个时机，绝不周期性刷新 —— 这是修复
  *  "折叠点击被反复重置""流式过程被整段覆盖"的根治口径；
  *  "不切页不显示"的原场景由 es.onopen 立即回读 + 本函数切回时补一次覆盖，效果等价、副作用为零。 */
-function onVisibilityChange() {
-  if (document.visibilityState === 'visible') loadSecMessages()
+async function onVisibilityChange() {
+  if (document.visibilityState !== 'visible') return
+  // 【T-1399·缺口②】可见时先做一次只读对账:项目变了 → 对账内部已完成重连 + 重载，这里不再重复回读；
+  //   未变 → 保持原行为，补一次合并式回读（替代原 2 秒兜底轮询）。
+  const changed = await syncCurrentProjectFromServer()
+  if (!changed) loadSecMessages()
 }
 
 /** [AI-FILL] change 事件:切换历史会话后拉取对应记录 */
@@ -1167,27 +1244,28 @@ function connectSSE() {
         // report 若与末条 ai 气泡内容完全相同则不重复 push（避免出现"同一轮两个相同气泡"），
         // 但仍保留其"本轮结束"语义（下方熄灭能量条）——这是流式改造的必要配套。
         const _reportText = String(msg.content ?? msg.summary ?? '')
-        // 去重判据（根治重复·v3）:不再依赖"末条必须是 ai 类型"这一脆条件，改为双重判据 ——
-        //   ① 本轮收到过任何流式正文（streamedThisTurn===true）→ 直接判重；
-        //   ② 遍历 messages 中所有 ai 气泡:任一条内容与 report 完全相同 / 以 report 结尾 → 判重。
-        // 为什么这样改:report 与 ai 本质是同一份内容（后端先流式推 ai_output_stream、
-        // 收尾再推 report）。原判据只看"末条"，而多轮任务里末条可能是 dispatch/think/report，
-        // 一旦不是 ai 类型，整个判据直接短路 → report 必被再贴一遍 →
-        // 用户看到"一条 AI 头像 + 一条回报头像、内容相同"的重复。
-        // 且本判据不引用 roundAiMsg 对象引用，与数组整体替换完全解耦，任何路径下都稳定。
-        let _anyAiSame = false
-        if (!streamedThisTurn) {
-          for (let i = messages.value.length - 1; i >= 0; i--) {
-            const _m = messages.value[i]
-            if (!_m || _m.type !== 'ai') continue
-            const _t = String(_m.content || '')
-            if (!_t) continue
-            if (_t === _reportText || (_reportText.length > 0 && _t.endsWith(_reportText))) {
-              _anyAiSame = true
-              break
-            }
-          }
-        }
+// 去重判据（根治重复·v4）:跨类型按内容去重 ——
+//   ① 本轮收到过任何流式正文（streamedThisTurn===true）→ 直接判重；
+//   ② 遍历 messages 中所有气泡（不限 ai / think / report / dispatch 等 type）:
+//      任一条内容与 report 完全相同 / 以 report 结尾 → 判重，同内容不同 type 的重复也能拦住。
+// 为什么这样改:report 与 ai 本质是同一份内容（后端先流式推 ai_output_stream、
+// 收尾再推 report）。原判据只遍历 type==='ai' 的条目:
+//   · 若本轮 ai 气泡已被二次替换成不同内容，endsWith 破裂 → 同文以 ai + report 两条不同 type 并存；
+//   · 若存在 think/report 等其它 type 的同内容条目，也会漏判。
+// 现改为不限 type 遍历，仅按内容比对；且不引用 roundAiMsg 对象引用，与数组整体替换解耦，任何路径下都稳定。
+let _anyAiSame = false
+if (!streamedThisTurn) {
+  for (let i = messages.value.length - 1; i >= 0; i--) {
+    const _m = messages.value[i]
+    if (!_m) continue
+    const _t = String(_m.content || '')
+    if (!_t) continue
+    if (_t === _reportText || (_reportText.length > 0 && _t.endsWith(_reportText))) {
+      _anyAiSame = true
+      break
+    }
+  }
+}
         const _isDupAi = !!(streamedThisTurn || _anyAiSame)
         if (_reportText && !_isDupAi) {
           messages.value.push({ type: 'report', content: _reportText, uid: genMsgUid() })
@@ -1254,11 +1332,19 @@ onMounted(async () => {
   // 页面重新可见时补一次合并式回读（替代原定时轮询；非周期性，不影响折叠状态与流式观感）
   document.addEventListener('visibilitychange', onVisibilityChange)
   window.addEventListener('storage', onStorageChange)
+  // 【T-1399·缺口②】窗口重新聚焦 → 800ms 防抖只读对账:
+  //   悬浮窗是独立 profile，storage 事件收不到，只能靠 focus 时向后端真源补一次课。
+  window.addEventListener('focus', onWindowFocus)
 })
 
 onUnmounted(() => {
   window.removeEventListener('storage', onStorageChange)
   document.removeEventListener('visibilitychange', onVisibilityChange)
+  // 【T-1399·缺口②】配对移除 focus 对账，并清掉尚未触发的防抖定时器（防卸载后仍回调）
+  window.removeEventListener('focus', onWindowFocus)
+  if (focusSyncTimer) { clearTimeout(focusSyncTimer); focusSyncTimer = null }
+  // 【T-1400·低危2-2】配对清理落盘防抖定时器（与上方 focus 定时器同段配对，防卸载后仍回调落盘）
+  if (secPersistTimer) { clearTimeout(secPersistTimer); secPersistTimer = null }
   if (es) {
     es.close()
     es = null

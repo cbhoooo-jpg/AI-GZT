@@ -3790,6 +3790,11 @@ async def get_last_output(session_id: str):
 class ChatHistorySaveRequest(BaseModel):
     project: str = "default"
     messages: List[Dict[str, Any]] = []
+    # 【T-1391·B】跨窗用户消息广播所需字段（老前端不传时按默认值兜底，行为与改前完全一致）:
+    #   session_id       —— 对话通道名，决定广播投到哪个订阅池（主对话页恒为 "default"）
+    #   last_user_msg_id —— 本次落盘中"最后一条 user 消息"的 client_msg_id，作为跨窗去重唯一键
+    session_id: str = "default"
+    last_user_msg_id: str = ""
 
     @field_validator("messages")
     @classmethod
@@ -3865,6 +3870,12 @@ async def _flush_history_later() -> None:
         _HISTORY_FLUSH_TASK = None
 
 
+# 【T-1391·B】用户消息广播去重表:project -> 最近一次已广播的 client_msg_id。
+# 前端每次落盘（防抖 400ms / AI 终态 / 切项目前落盘）都会调本接口，若每次都推会放大广播量；
+# 同一条用户消息只广播一次，重复调用直接跳过。
+_LAST_BROADCAST_USER_MSG: Dict[str, str] = {}
+
+
 @app.post("/api/chat/history/save")
 async def save_chat_history(req: ChatHistorySaveRequest):
     """方案A:持久化前端对话消息数组（user/ai/think/task），与 origin/端口无关，重启后前端可回读
@@ -3882,6 +3893,33 @@ async def save_chat_history(req: ChatHistorySaveRequest):
         # 路由立即返回，事件循环与线程池均不再被高频写盘占用。
         # 请求模型 / 返回体结构 / 文件路径均保持不变，读接口零影响。
         await _schedule_history_flush(req.project, req.messages)
+        # 【T-1391·B】用户消息跨窗广播（缺口②治本）:
+        #   用户消息此前"只落盘、不广播"，另一窗口（主窗↔悬浮窗）收不到 → 只有发送窗口能看到。
+        #   AI 消息本就经 push_sse_message 走订阅池双窗同达，此处把 user 消息补齐到同一机制。
+        # 硬约束:
+        #   ① 不改 SSE_CONNECTIONS、不入回放白名单（页面没开时丢包可接受，重开由 history/load 补齐）；
+        #   ② 同一 client_msg_id 只广播一次（前端兜底落盘会重复调本接口，否则广播量放大）；
+        #   ③ 广播体只带渲染必需字段，接收端命中同 id 直接跳过（防发送方自己的气泡被重复插入）。
+        _mid = str(req.last_user_msg_id or "").strip()
+        if _mid:
+            _proj_key = str(req.project or "default")
+            if _LAST_BROADCAST_USER_MSG.get(_proj_key) != _mid:
+                _hit_msg = None
+                for _m in (req.messages or []):
+                    if isinstance(_m, dict) and str(_m.get("client_msg_id") or "") == _mid:
+                        _hit_msg = _m
+                        break
+                if _hit_msg is not None:
+                    _LAST_BROADCAST_USER_MSG[_proj_key] = _mid
+                    _sid = str(req.session_id or "default")
+                    push_sse_message(_sid, {
+                        "type": "user_message_saved",
+                        "project_name": _proj_key,
+                        "session_id": _sid,
+                        "msg_id": _mid,
+                        "content": _hit_msg.get("content"),
+                        "attachments": _hit_msg.get("attachments") or [],
+                    })
         return {"code": 200, "msg": "ok"}
     except (OSError, IOError) as e:
         return JSONResponse(status_code=500, content={"code": 500, "msg": f"保存失败:{e}"})
@@ -7320,6 +7358,17 @@ async def get_project_list():
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取项目列表失败: {str(e)}")
 
+@app.get("/api/project/current")
+async def get_current_project():
+    """获取当前项目（只读，不改全局状态、不写日志、不广播）"""
+    proj = CURRENT_PROJECT if isinstance(CURRENT_PROJECT, dict) else {}
+    return {
+        "code": 200,
+        "project_name": proj.get("project_name") or "",
+        "project_root": proj.get("project_root") or "",
+        "file_list": proj.get("file_list") or []
+    }
+
 class SwitchProjectRequest(BaseModel):
     project_name: str
     project_root: str
@@ -7344,6 +7393,10 @@ async def switch_project(req: SwitchProjectRequest):
         if req.project_name not in session_context:
             session_context[req.project_name] = {}
         add_operation_log("项目管理", f"切换到项目：{req.project_name}")
+        # 【强绑定·B1】切换成功 → 向 default 通道广播 project_switched（主窗 + 悬浮窗实时同达）
+        # 复用现成 push_sse_message/SSE_CONNECTIONS 订阅池，不新建通道；该事件不在回放白名单，不写历史
+        # 位置固定在成功分支内，异常分支不广播（避免把失败切换同步出去）
+        push_sse_message("default", {"type": "project_switched", "project_name": req.project_name})
         print(f"✅ 已切换到项目【{req.project_name}】，根目录：{CURRENT_PROJECT['project_root']}")
         return {"code": 200, "msg": f"已切换到项目【{req.project_name}】", "file_list": file_list}
     except Exception as e:

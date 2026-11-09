@@ -450,6 +450,9 @@ interface ChatMsg {
    *  用于在用户气泡内直接渲染图片缩略图 / 文件卡，
    *  与旧页 chat_ui.html 的 addMessage(role, content, memoryCount, attachments) 语义完全一致。 */
   attachments?: any[]
+  /** 【T-1391·B】用户消息唯一键（仅 type==='user' 有值）:
+   *  发送时由前端生成、随消息一起落盘；跨窗广播时作为幂等去重键 —— 同 id 命中即跳过，防重复气泡。 */
+  client_msg_id?: string
 }
 
 
@@ -496,7 +499,10 @@ async function handleChatSend() {
   if (!text) return
   // 【附件方案②】用户消息随带附件快照（必须浅拷贝 [...attachments.value]）:
   //  否则本轮末尾 `attachments.value = []` 会把消息内持有的同一数组引用一并清空 → 气泡里渲染不出附件。
-  messages.value.push({ type: 'user', content: text, attachments: [...attachments.value] })
+  // 【T-1391·B】生成用户消息唯一键:随消息一起落盘，跨窗广播时作为幂等去重键。
+  //  仅前端生成（后端不造 id）:自己发出的广播回来必命中同 id → 接收端直接跳过，不产生重复气泡。
+  const clientMsgId = 'u_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10)
+  messages.value.push({ type: 'user', content: text, attachments: [...attachments.value], client_msg_id: clientMsgId })
   // 【修复①·用户消息立即落盘】:用户消息此前只在 AI 终态（SSE ai_output / error）才落盘，
   //  AI 未回复就切页 / 切项目 / 关窗 → 用户消息内存一丢就没了（实测"我的输出消失"）。
   //  这里 push 后立即落盘（localStorage chat_{当前项目} + 后端 sessions/chat_{当前项目}.json），
@@ -712,10 +718,23 @@ function persistMessages() {
 /** 方案A:同时落盘到后端（与 origin/端口解耦，重启后可回读）；fire-and-forget，失败静默不影响 UI */
 function persistMessagesToBackend() {
   try {
+    const _msgs = trimForPersist()
+    // 【T-1391·B】取本次落盘中「最后一条 user 消息」的 client_msg_id，供后端只广播这一条。
+    //  历史老消息无该字段 → 传空串，后端跳过广播（绝不把旧消息当成新消息播出去）。
+    let _lastUserId = ''
+    for (let i = _msgs.length - 1; i >= 0; i--) {
+      const _m: any = _msgs[i]
+      if (_m && _m.type === 'user') { _lastUserId = String(_m.client_msg_id || ''); break }
+    }
     fetch('/api/chat/history/save', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ project: loadedProjectName, messages: trimForPersist() }),
+      body: JSON.stringify({
+        project: loadedProjectName,
+        messages: _msgs,
+        session_id: sessionId.value,
+        last_user_msg_id: _lastUserId,
+      }),
     }).catch(() => {})
   } catch {}
 }
@@ -892,13 +911,23 @@ async function syncLastOutput() {
     // 补齐思考气泡:现有内容更短则以快照覆盖（补齐缺口），不存在则新建在 user 之后
     if (reasoning) {
       let thinkMsg: ChatMsg | null = null
-      for (let i = userIdx + 1; i < messages.value.length; i++) {
+      // 【2c】对齐 ai 分支口径:从 user 之后倒序找最后一条 think，避免多气泡时补到旧气泡
+      for (let i = messages.value.length - 1; i > userIdx; i--) {
         if (messages.value[i].type === 'think') { thinkMsg = messages.value[i]; break }
       }
       if (thinkMsg) {
-        if (String(thinkMsg.content || '').length < reasoning.length) thinkMsg.content = reasoning
+        // 【2c·前缀守卫】对齐 ai 分支 M5 口径:快照需"更长 且 现气泡内容是快照前缀"才整段补齐，
+        //   避免跨轮累积 reasoning 把本条 think 顶替成"上一轮+本轮"（视觉气泡被切开又拼回）。
+        const cur = String(thinkMsg.content || '')
+        if (reasoning.length > cur.length && reasoning.startsWith(cur)) thinkMsg.content = reasoning
       } else {
-        messages.value.splice(userIdx + 1, 0, { type: 'think', content: reasoning })
+        // 【2c·补齐守卫】新建前判断末尾气泡是否已含快照内容（相等或已包含），命中则不重复插入，
+        //   避免 SSE 流已把 reasoning 归并到其它气泡后，快照再插一条重复 think。
+        const tail = messages.value.length ? messages.value[messages.value.length - 1] : null
+        const tailText = tail ? String(tail.content || '') : ''
+        if (!(tailText === reasoning || tailText.includes(reasoning))) {
+          messages.value.splice(userIdx + 1, 0, { type: 'think', content: reasoning })
+        }
       }
     }
     // 补齐正文气泡:同口径，从 user 之后倒序找最后一条 ai
@@ -915,7 +944,13 @@ async function syncLastOutput() {
         const cur = String(aiMsg.content || '')
         if (output.length > cur.length && output.startsWith(cur)) aiMsg.content = output
       } else {
-        messages.value.push({ type: 'ai', content: output })
+        // 【2c·补齐守卫】新建前判断末尾气泡是否已含快照内容（相等或已包含），命中则不重复插入，
+        //   避免快照 output 与已有流式内容跨类型判重失败，多出一条 ai 重复气泡。
+        const tail = messages.value.length ? messages.value[messages.value.length - 1] : null
+        const tailText = tail ? String(tail.content || '') : ''
+        if (!(tailText === output || tailText.includes(output))) {
+          messages.value.push({ type: 'ai', content: output })
+        }
       }
     }
     // 对齐旧版 chat_ui.html:快照已完成(done) 且能量柱仍在流动 → 复位熄灭（重连/切页补齐后同步关灯，避免能量柱卡死）
@@ -977,6 +1012,63 @@ function onNetworkOnline() {
   reconnectSSE()
 }
 
+/** 【T-1389·A·激活重拉】向服务端对账当前项目（只读，绝不触发切换请求）。
+ *  存在理由:
+ *   ① F2a 原实现是 `if (!curProject.value)` 判空 —— 本地一旦有旧值就永不再核对，
+ *      后端已切、本地未切时补不回来（跨窗同步缺口①的真因）；
+ *   ② 页面已挂载但 `project_switched` 广播丢失（订阅池无队列时后端直接丢包）时，
+ *      没有任何重拉触发点，只能靠「窗口重新聚焦」补课。
+ *  硬约束:本函数只做「读 + 落地」，全段禁调 switchProject() / POST /api/project/switch，
+ *    否则形成「对账 → 切项目 → 再广播」的跨窗互踢死循环。
+ *  判空口径:HTTP 非 200 / code 非 200 / project_name 为空串或 'default' 一律直接 return，
+ *    不写状态、不抛错（服务刚启动时后端 project_name 就是空串，属正常态）。 */
+async function syncCurrentProjectFromServer() {
+  try {
+    const curRes = await fetch('/api/project/current')
+    if (!curRes.ok) return
+    const curJson = await curRes.json()
+    if (!curJson || curJson.code !== 200) return
+    const curName = String(curJson.project_name || '').trim()
+    // 空串 / 'default' → 视为「全局」或服务未就绪:按约定不写任何状态，直接返回
+    if (!curName || curName === 'default') return
+    // 与本地选中项比对:相同则什么都不做（最常见路径，避免无谓的 localStorage 写入 + 历史重载）
+    if (curName === currentProjectName()) return
+    // 【T-1394·缺口①同源口径】下拉框 option 的 value 来自 /api/project/list 的列表项；
+    //  列表未加载时反查不到同源项 → 先补载。onMounted / window focus 共用本函数，补载放这儿即覆盖全部入口。
+    if (!projects.value.length) await loadProjects()
+    // 反查失败（后端已切、list 未含该项目）→ 不硬写、不猜 project_root，保留本地原值，等下次对账再补
+    const hit = projects.value.find((p) => p.project_name === curName)
+    if (!hit) {
+      console.warn('[project] 对账未命中项目列表项，保留本地选中值:', curName)
+      return
+    }
+    // 切前先按「旧项目」落盘（persistMessages 内部用 loadedProjectName），否则旧项目消息永久丢失
+    persistMessages()
+    // 【T-1394·缺口①同源口径】直接序列化列表项本身，与 <option :value="JSON.stringify(p)"> 完全同源；
+    //  原实现优先取 curJson.project_root（绝对路径），与 list 的相对路径永不相等 → v-model 匹配不到 → 空白。
+    const projStr = JSON.stringify(hit)
+    curProject.value = projStr
+    try { localStorage.setItem('current_selected_project', projStr) } catch {}
+    // 项目已变 → 载入新项目消息缓存（loadedProjectName 在该函数内同步锁定，保证后续落盘同源）
+    loadProjectMessages()
+  } catch (e) {
+    // 对账失败不阻塞任何主流程:按本地已恢复的项目继续（失败可见化，不静默吞）
+    console.warn('[project] 对账当前项目失败，按本地状态继续:', e)
+  }
+}
+
+/** 【T-1389·A】窗口重新聚焦 → 对账一次当前项目:
+ *  覆盖「页面已挂载但广播丢失」场景（悬浮窗切项目时订阅池无队列 → 后端丢包，页面收不到）。
+ *  防抖:托盘 / 悬浮窗频繁切焦点时限制最小间隔，避免短时间连发多轮 fetch + 历史重载。 */
+const SYNC_MIN_INTERVAL = 800
+let lastFocusSyncAt = 0
+function onWindowFocus() {
+  const now = Date.now()
+  if (now - lastFocusSyncAt < SYNC_MIN_INTERVAL) return
+  lastFocusSyncAt = now
+  syncCurrentProjectFromServer()
+}
+
 /** 气泡折叠切换（对齐原版 msg-toggle-btn） */
 function toggleFold(m: any) {
   m.collapsed = !m.collapsed
@@ -1032,7 +1124,8 @@ function connectStatusSSE() {
       console.error('[SSE] error，触发重连', e)
       reconnectSSE()
     }
-    es.onmessage = (ev) => {
+    // 【T-1394·缺口①】回调改 async:project_switched 分支需先 await 补载 projects，再反查同源列表项
+    es.onmessage = async (ev) => {
       try {
         let raw = String(ev.data || '').trim()
         // data: 前缀防御:某些网关会给已解析数据再加 data: 前缀（对齐 chat_ui.html）
@@ -1098,6 +1191,71 @@ function connectStatusSSE() {
         } else if (msg.type === 'memory_saved') {
           // 记忆落盘=整轮对话真正结束，此时才熄灭蓝色能量条
           taskActive.value = false
+        } else if (msg.type === 'user_message_saved') {
+          // 【T-1391·B】跨窗用户消息广播（缺口②治本）:另一窗口发出的用户消息，本窗补齐渲染。
+          // 硬约束:本分支只做「本地渲染补充」，不重设项目归属、不调 switchProject()；
+          //  后端按 client_msg_id 幂等去重，收到方再回写也不会把同一条重复广播。
+          const savedProj = String(msg.project_name || '').trim()
+          // ① 项目同值才插:别的项目的用户消息不得混进当前会话（空值视为全局，允许）
+          if (!savedProj || savedProj === currentProjectName()) {
+            const savedId = String(msg.msg_id || '').trim()
+            const savedContent = msg.content
+            const savedAttach = Array.isArray(msg.attachments) ? msg.attachments : []
+            // ② 去重判据（唯一）:本地已有同 client_msg_id 的 user 消息 → 自己发的广播回来了，跳过。
+            //    兜底:历史老消息无 client_msg_id → 退化按「内容 + 附件」指纹比对，命中同样跳过。
+            const savedSig = String(savedContent ?? '') + '\u0000' + JSON.stringify(savedAttach)
+            let isDup = false
+            for (let i = 0; i < messages.value.length; i++) {
+              const old: any = messages.value[i]
+              if (!old || old.type !== 'user') continue
+              if (savedId && old.client_msg_id && String(old.client_msg_id) === savedId) { isDup = true; break }
+              if (!savedId && (String(old.content ?? '') + '\u0000' + JSON.stringify(old.attachments || [])) === savedSig) { isDup = true; break }
+            }
+            if (!isDup) {
+              messages.value.push({
+                type: 'user',
+                content: savedContent,
+                attachments: savedAttach,
+                client_msg_id: savedId || undefined,
+              })
+              // 跨窗补插用户消息 → 同步折叠态并强制滚到底部（与 onStorageChange 修复③ 同口径）
+              updateFoldStates()
+              scrollToBottom(true)
+            }
+          }
+        } else if (msg.type === 'project_switched') {
+          // 【强绑定·F1】后端切换成功广播（payload 仅 project_name）→ 本窗只做「接收并落地」。
+          // 硬约束:此分支内禁调 switchProject() / POST /api/project/switch，
+          //  否则形成「广播 → 切项目 → 再广播」回环（方案 R1 高优风险）。
+          const nextName = String(msg.project_name || '').trim()
+          const isGlobal = !nextName || nextName === 'default'
+          // 同值比对直接跳过（方案 R2:发起方自己也订阅同一 default 通道，会收到自己触发的广播）
+          const sameProject = isGlobal ? currentProjectName() === 'default' : nextName === currentProjectName()
+          if (!sameProject) {
+            // 【T-1394·缺口①同源口径】广播只带 project_name；列表未加载时反查不到同源项 → 先补载
+            if (!isGlobal && !projects.value.length) await loadProjects()
+            const hit = isGlobal ? undefined : projects.value.find((p) => p.project_name === nextName)
+            // 切项目前先按「旧项目」落盘（persistMessages 用 loadedProjectName），否则旧项目消息永久丢失
+            persistMessages()
+            // 【T-1394·缺口①同源口径】命中 → 直接序列化列表项，与 option 的 value 完全同源；
+            //  未命中（启动早期 / list 尚未含该项目）→ 兜底最小串，保证 currentProjectName() 解析正确；
+            //  下拉框短暂空白由下一次 focus/启动对账补齐，此处不硬猜 project_root。
+            let projStr = ''
+            if (hit) {
+              projStr = JSON.stringify(hit)
+            } else {
+              projStr = JSON.stringify({
+                project_name: isGlobal ? 'default' : nextName,
+                project_root: '',
+                manual_path: '',
+              })
+            }
+            // 与 onMounted / onStorageChange 同口径归一化:「全局/default」一律置空串，防下拉框回显空白
+            curProject.value = isGlobal ? '' : projStr
+            try { localStorage.setItem('current_selected_project', projStr) } catch {}
+            // 项目已变 → 载入新项目消息缓存（loadedProjectName 在该函数内同步锁定，保证后续落盘同源）
+            loadProjectMessages()
+          }
         }
       } catch (err) {
         // 解析失败可见化:不再静默吞掉，便于 F12 定位
@@ -1156,6 +1314,15 @@ onMounted(async () => {
     //  原实现直接把 default 对象串塞给 v-model → 匹配不到任何 option → 切页回来显示空白。
     curProject.value = isGlobalProjectStr(sp) ? '' : (sp as string)
   } catch {}
+  // 【强绑定·F2】【T-1389·A】启动对账:向只读端点拉一次后端当前项目并与本地比对回填。
+  // 为什么必须放在 loadProjectMessages() 之前:消息缓存键 chat_<项目名> 与 loadedProjectName
+  //  都由项目名决定，若先按 default 载入一轮再切项目，loadedProjectName 与 messages 会不同源
+  //  （见上方 loadedProjectName 注释），落盘会写错 key。
+  // 【T-1389·A 根因修复】原实现是 `if (!curProject.value)` 判空 —— 本地一旦有旧值就永不核对，
+  //  后端已切、本地未切时补不回来（跨窗同步缺口①的真因）。
+  //  现改为无条件对账；「空串 / 'default' 一律跳过不写状态」与「同值跳过」两条判据
+  //  统一收进 syncCurrentProjectFromServer() 内部，本处只负责触发。
+  await syncCurrentProjectFromServer()
   // 恢复当前项目的持久化消息（切页 / 刷新不丢）
   loadProjectMessages()
   // 【阶段5-2·M4】恢复思考模式开关的持久化状态（不 await:异步读取，不阻塞后续 SSE 建连）
@@ -1169,9 +1336,43 @@ onMounted(async () => {
   // 页面重新可见 / 网络恢复时自动重连（对齐 chat_ui.html）
   document.addEventListener('visibilitychange', onVisibilityChange)
   window.addEventListener('online', onNetworkOnline)
+  // 【T-1389·A】窗口重新聚焦 → 对账当前项目:
+  //  覆盖「页面已挂载但 project_switched 广播丢失」场景（无订阅队列时后端直接丢包，页面收不到）
+  window.addEventListener('focus', onWindowFocus)
   // 跨窗口项目同步:监听其他窗口切换项目（本窗口不触发，天然无死循环）
   window.addEventListener('storage', onStorageChange)
   await loadProjects()
+  // 【强绑定·F2b】项目字段回填:启动兜底（F2a）只拿到 project_name / project_root，
+  //  只读端点 /api/project/current 不返回 manual_path → 下拉框回显会缺该字段。
+  //  这里按当前项目名从已加载 projects 列表反查，补全缺失字段。
+  //  硬约束:只补字段，不改项目归属、不重设 curProject 的 project_name；反查不到直接跳过，不写状态、不抛错。
+  //  另:此处只改内存、不写 localStorage —— 写入会触发其它窗口 storage 事件 → 它们判定为新值并调 switchProject()，
+  //  虽非死循环但会多发一次切换请求；而每次启动都会重跑本段，内存补全已足够。
+  try {
+    const curRaw = String(curProject.value || '')
+    if (curRaw) {
+      const curObj = JSON.parse(curRaw)
+      const curName = String(curObj?.project_name || '').trim()
+      if (curName && curName !== 'default') {
+        const full = projects.value.find((p) => p.project_name === curName)
+        if (full) {
+          const nextRoot = curObj.project_root || full.project_root || ''
+          const nextManual = curObj.manual_path || full.manual_path || ''
+          // 仅在确有字段可补时写回，避免无意义替换触发多余重渲染
+          if (nextRoot !== (curObj.project_root || '') || nextManual !== (curObj.manual_path || '')) {
+            curProject.value = JSON.stringify({
+              project_name: curName, // 归属不变:仍以当前选中名为准
+              project_root: nextRoot,
+              manual_path: nextManual,
+            })
+          }
+        }
+      }
+    }
+  } catch (e) {
+    // 回填失败不阻塞后续渲染（失败可见化，不静默吞）
+    console.warn('[project] 启动项目字段回填失败，按现有字段继续:', e)
+  }
   // 【SCROLL-002·打开/切回多帧兜底滚底】onMounted 内 loadProjectMessages / syncLastOutput 均异步、
   //  且 SSE 回放 + 历史帧补插会持续追加富内容（代码块/工具块）撑高容器；单次滚底会被"顶掉"。
   //  这里在 nextTick + 短延时（300ms）各强制兜底一次，覆盖异步补插 + SSE 回放两个窗口。
@@ -1185,6 +1386,8 @@ onUnmounted(() => {
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
   document.removeEventListener('visibilitychange', onVisibilityChange)
   window.removeEventListener('online', onNetworkOnline)
+  // 【T-1389·A】移除窗口聚焦监听（与 onMounted 注册严格配对，防内存泄漏）
+  window.removeEventListener('focus', onWindowFocus)
   window.removeEventListener('storage', onStorageChange)
   if (es) { es.close(); es = null }
 })
