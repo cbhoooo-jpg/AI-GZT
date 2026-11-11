@@ -165,6 +165,9 @@ def secondary_history_path(slot: int, project_name: str = "") -> str:
     return os.path.join(_BASE_DIR, f"latest_secondary_history_{proj}_{_clean_name(role)}.json")
 
 
+# T-1572 加固:已知标记前缀白名单（工具执行结果 / 🔹 指令N执行结果），全/半角冒号由后续判据处理
+_TAG_PFX_RE = re.compile(r'^\s*(?:🔹\s*)?(?:工具执行结果|指令\d+执行结果)')
+
 def _strip_naked_tool_json(text: str) -> str:
     """【M1·根因修复·对齐主模型】剥离"无标记包裹的裸工具调用对象"文本块。
 
@@ -194,7 +197,12 @@ def _strip_naked_tool_json(text: str) -> str:
             break
         start = out.rfind("{", 0, pos)
         # 约束1:候选起点必须存在、与字段同行、且距离 ≤200 字符，否则视为正文引用 → 跳过不删
-        if start < 0 or "\n" in out[start:pos] or (pos - start) > 200:
+        # 约束1b（T-1572）:候选起点同行之前若是「参数名:值」形态（冒号前不含中文），说明该对象是
+        #   参数行内的 JSON 值而非裸工具调用对象 → 跳过不删（防 T-1569 补全后参数值含模板版本字段被误剥）；
+        #   已知标记前缀（如「工具执行结果:」「🔹 指令N执行结果:」）不属参数行，仍照常剥离。
+        _pfx = out[out.rfind("\n", 0, start if start >= 0 else 0) + 1:start] if start >= 0 else ""
+        _is_param_line = (":" in _pfx or "\uFF1A" in _pfx) and not _TAG_PFX_RE.match(_pfx)
+        if start < 0 or "\n" in out[start:pos] or (pos - start) > 200 or _is_param_line:
             search_from = pos + len(key)
             continue
         depth = 0
@@ -261,8 +269,63 @@ def _purify_secondary_text(text: str) -> str:
     out = str(text)
     # ① 去掉「第N轮交互 / AI输出:」轮次标记（只留正文,多轮之间自然换行）
     out = re.sub(r'【第\d+轮交互】\s*\n?AI输出[::]\s*', '', out)
-    # ② 去掉工具调用原文块(写明"工具调用"字样的整块内容),工具执行结果摘要行仍保留
-    out = re.sub(r'【工具调用[^\n]*】[\s\S]*?【工具调用[^\n]*】\s*', '', out)
+    # ② 工具调用原文块 → 压成一行结构摘要
+    #   T-1538【对齐主控 T-1526 关键决策2】压缩不是清空:工具名与成败必须留痕，不允许整块删除；
+    #   工具名取块内「工具名称:」；成败取「本块在本轮中的序号 = 指令N」对应的 ✅/❌；
+    #   对不齐落「未确认」，不借首条结果兜底（防把他块成败安到本块头上）。
+    #   轮界定位:条① 已抹掉轮次标记，无法复用主控的标记定界法，改为「块后第一个结果段 = 本轮结果段」。
+    _tk_o = chr(0x3010) + "工具调用" + "开始"
+    def _tk_summary(_m):
+        _blk = _m.group(0)
+        _nm = re.search(r'工具名称[:\uFF1A]\s*([^\n\r]+)', _blk)
+        _name = _nm.group(1).strip() if _nm else "未知工具"
+        _s = _m.string
+        _head = "工具执行结果"
+        _prev = _s.rfind(_head, 0, _m.start())
+        _s0 = _prev + len(_head) if _prev != -1 else 0
+        _seq = len(re.findall(re.escape(_tk_o), _s[_s0:_m.start()])) + 1
+        _state = "未确认"
+        _rs = _s.find(_head, _m.end())
+        if _rs != -1:
+            _rs2 = _s.find(_head, _rs + len(_head))
+            _seg = _s[_rs:(_rs2 if _rs2 != -1 else len(_s))]
+            _hit = re.search(r'🔹 指令' + str(_seq) + r'执行结果[:\uFF1A]\s*([✅❌])', _seg)
+            if _hit:
+                _state = "失败" if _hit.group(1) == "❌" else "成功"
+        # T-1569【用户拍板 B·标记后补全】与主控 api_server.py 的 _tk_summary 同口径，由单行摘要改
+        #   「标准调用格式骨架」落盘:目的——历史里给出可模仿的正确调用形状。
+        #   硬前置是 _build_secondary_history_text 外层「【历史记录·仅作格式参考·勿重复执行】」包裹标记
+        #   （T-1569 已先落，无该标记不得单独合入本段）。
+        #   仍守关键决策2「压缩不是清空」:工具名、参数、成败三样全留痕，缺一不可。
+        #   参数只留骨架:逐行截断 + 行数封顶，防大文件内容/长命令把上下文重新撑爆
+        #   （否则等于逆转 T-1526 摘要化的立意）。
+        #   标记沿用本文件 chr(0x3010) 拼接约定:源码不出现连续完整标记（对齐本函数上方 _tk_o 写法）。
+        _PARAM_MAX_LINES = 10      # 参数行数上限；如需改走配置中心须另派（本轮限定只动落盘链路）
+        _PARAM_MAX_CHARS = 120     # 单参数行字符上限；同上
+        _tk_c = chr(0x3010) + "工具调用" + "结束" + chr(0x3011)
+        _plines = []
+        _pm = re.search(r'参数列表[:\uFF1A][ \t]*\n?([\s\S]*)', _blk)
+        if _pm:
+            _pbody = _pm.group(1)
+            _pci = _pbody.rfind(_tk_c)
+            if _pci != -1:
+                _pbody = _pbody[:_pci]
+            for _ln in _pbody.splitlines():
+                _ln = _ln.strip()
+                if not _ln:
+                    continue
+                if len(_ln) > _PARAM_MAX_CHARS:
+                    _ln = _ln[:_PARAM_MAX_CHARS] + "…（已截断）"
+                _plines.append(_ln)
+                if len(_plines) >= _PARAM_MAX_LINES:
+                    _plines.append("……（其余参数已省略）")
+                    break
+        _out = [_tk_o + chr(0x3011), "工具名称:" + _name, "参数列表:"]
+        _out.extend(_plines if _plines else ["（无参数）"])
+        _out.append(_tk_c)
+        _out.append("🔧 执行结果:" + _state)
+        return "\n".join(_out) + "\n"
+    out = re.sub(r'【工具调用[^\n]*】[\s\S]*?【工具调用[^\n]*】\s*', _tk_summary, out)
     # ③ 收敛连续空行,避免历史里出现大片空白
     out = re.sub(r'\n{3,}', '\n\n', out).strip()
     # ④ 剥离"无标记包裹的裸工具调用对象"(模板版本字段形态)
@@ -297,6 +360,14 @@ def _purify_secondary_text(text: str) -> str:
         r'🔹 执行结果:✅ 命令执行成功，输出结果已在对话中返回',
         out
     )
+    # ⑩ T-1538 剥离行首残留的「工具执行结果:」前缀（全/半角冒号），与主控 api_server.py 逐字同口径
+    #   【位置约束】必须后置在本函数条④ _strip_naked_tool_json 之后:该字样正是 _strip_naked_tool_json
+    #   约束3 的越界屏障，前置会提前抹掉屏障（T-1528 在主控踩过并回滚，契约注释见 api_server.py L3565~3572）。
+    #   条⑤~⑨ 五条兜底正则起点为「🔹 指令\d+执行结果」，不依赖该前缀，位置调整不影响命中。
+    #   冒号用 \uFF1A 转义书写，避免全角冒号在编辑链路中被转成半角而削弱匹配。
+    out = re.sub(r'(?m)^工具执行结果[:\uFF1A]\s*', '', out)
+    # 剥离后可能残留空行，收尾再收敛一次（与主控 api_server.py 收尾口径一致）
+    out = re.sub(r'\n{3,}', '\n\n', out).strip()
     return out
 
 
@@ -1437,7 +1508,12 @@ def _build_secondary_history_text(history: list) -> str:
         lines.append("---")
     if lines and lines[-1] == "---":
         lines.pop()
-    return "\n========== 历史记忆（倒序·最新在前，仅供背景参考）==========\n" + "\n".join(lines) + "\n==================================\n"
+    # T-1569 历史块外层包裹标记（与主控 api_server.py L1648 同口径·先标记后补全的硬前置）:
+    #   整段历史外层是唯一收口点，一处覆盖全部注入路径；防模型把历史里的调用形状当待执行指令重跑。
+    _hist_wrap = "【历史记录·仅作格式参考·勿重复执行】"
+    return (_hist_wrap + "\n========== 历史记忆（倒序·最新在前，仅供背景参考）==========\n"
+            + "\n".join(lines)
+            + "\n==================================\n" + _hist_wrap + "\n")
 def _build_secondary_messages(slot: int, project_name: str, prompt: str) -> List[dict]:
     """CTX-ORDER-002:inject_order 开关控制 head/tail 拼接顺序
 

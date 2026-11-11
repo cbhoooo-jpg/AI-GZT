@@ -938,6 +938,9 @@ session_context: Dict[str, Dict[str, Any]] = {
 # 全局SSE流式推送连接存储:key=session_id，value=该会话所有窗口的队列集合（订阅池），实现显示与推理解耦 + 多窗实时同达
 SSE_CONNECTIONS = {}
 
+# T-1572 加固:已知标记前缀白名单（工具执行结果 / 🔹 指令N执行结果），全/半角冒号由后续判据处理
+_TAG_PFX_RE = re.compile(r'^\s*(?:🔹\s*)?(?:工具执行结果|指令\d+执行结果)')
+
 def _strip_naked_tool_json(text: str) -> str:
     """【M1·根因修复】剥离"无标记包裹的裸工具调用对象"文本块。
 
@@ -966,7 +969,12 @@ def _strip_naked_tool_json(text: str) -> str:
             break
         start = out.rfind("{", 0, pos)
         # 约束1:候选起点必须存在、与字段同行、且距离 ≤200 字符，否则视为正文引用 → 跳过不删
-        if start < 0 or "\n" in out[start:pos] or (pos - start) > 200:
+        # 约束1b（T-1572）:候选起点同行之前若是「参数名:值」形态（冒号前不含中文），说明该对象是
+        #   参数行内的 JSON 值而非裸工具调用对象 → 跳过不删（防 T-1569 补全后参数值含模板版本字段被误剥）；
+        #   已知标记前缀（如「工具执行结果:」「🔹 指令N执行结果:」）不属参数行，仍照常剥离。
+        _pfx = out[out.rfind("\n", 0, start if start >= 0 else 0) + 1:start] if start >= 0 else ""
+        _is_param_line = (":" in _pfx or "\uFF1A" in _pfx) and not _TAG_PFX_RE.match(_pfx)
+        if start < 0 or "\n" in out[start:pos] or (pos - start) > 200 or _is_param_line:
             search_from = pos + len(key)
             continue
         depth = 0
@@ -1645,7 +1653,12 @@ def _build_history_text(session_history: list) -> str:
         items.append(f"[{time_str}] 用户:{ask}\n助手:{ans_brief}")
     if not items:
         return ""
-    return "\n========== 历史记忆（倒序·最新在前，仅供背景参考）==========\n" + "\n---\n".join(items) + "\n==================================\n"
+    # T-1569 历史块外层包裹标记（用户拍板 B·先标记后补全，标记为补全硬前置）:
+    #   整段历史外层是唯一收口点，一处覆盖全部注入路径；防模型把历史里的调用形状当待执行指令重跑。
+    _hist_wrap = "【历史记录·仅作格式参考·勿重复执行】"
+    return (_hist_wrap + "\n========== 历史记忆（倒序·最新在前，仅供背景参考）==========\n"
+            + "\n---\n".join(items)
+            + "\n==================================\n" + _hist_wrap + "\n")
 def _compose_chat_messages(head, conv, tail, support_multi_system=True):
     """CTX-ORDER-001 消息组装（唯一入口）:head(项目+记忆) → 历史 → 当前消息 → tail(身份+工具+规则)
 
@@ -3490,44 +3503,116 @@ async def chat(req: ChatRequest):
         #   ① 保留「第N轮交互」轮次标记（结构化多轮，便于日后排查），仅去掉"AI输出:"前缀
         #   ② 去掉工具调用原文块（严格成对匹配「工具调用开始…工具调用结束」），工具结果摘要行保留
         #   ③ 空行收敛改到摘要替换之后统一执行（见下方后置净化）
-        final_structured = re.sub(r'(【第\d+轮交互】)\s*\n?AI输出[::]\s*', r'\1\n', final_structured)
+        final_structured = re.sub(r'(【第\d+轮交互】)\s*\n?AI输出[:\uFF1A]\s*', r'\1\n', final_structured)
         # 标记拆分拼接:规避外层指令解析截断（源码中不出现连续完整标记）
         _TK_O = chr(0x3010) + "工具调用" + "开始" + chr(0x3011)
         _TK_C = chr(0x3010) + "工具调用" + "结束" + chr(0x3011)
-        final_structured = re.sub(_TK_O + r'[\s\S]*?' + _TK_C + r'\s*', '', final_structured)
+        # T-1526:工具调用块由「成对整块删除」改为「压成一行结构摘要」——保留工具名与成败，压缩不是清空
+        def _tk_summary(_m):
+            _blk = _m.group(0)
+            _name_m = re.search(r'工具名称[:：]\s*([^\n\r]+)', _blk)
+            _name = _name_m.group(1).strip() if _name_m else "未知工具"
+            # T-1528【低危修复】成败按「本块在本轮中的序号 = 指令N」精确对齐:
+            #   序号取本轮起点到本块结尾之间的块数（1 基），再到本轮全段里找「指令N执行结果」；
+            #   找不到即「未确认」——不再借首条结果兜底（不许猜，避免把他块成败安到本块头上）。
+            _rs = _m.string.rfind('【第', 0, _m.start())
+            _s0 = _rs if _rs != -1 else 0
+            _nx = re.search(r'【第\d+轮交互】', _m.string[_m.end():])
+            _s1 = _m.end() + _nx.start() if _nx else len(_m.string)
+            _seq = len(re.findall(_TK_O, _m.string[_s0:_m.end()]))
+            _hit = re.search(r'🔹 指令' + str(_seq) + r'执行结果[:\uFF1A]\s*([✅❌])', _m.string[_s0:_s1])
+            if _hit:
+                _state = "失败" if _hit.group(1) == "❌" else "成功"
+            else:
+                _state = "未确认"
+            # T-1569【用户拍板 B·标记后补全】由单行摘要改「标准调用格式骨架」落盘:
+            #   目的——历史里给出可模仿的正确调用形状；硬前置是 _build_history_text 外层的
+            #   「【历史记录·仅作格式参考·勿重复执行】」包裹标记（已先落，无标记不得单独合入本段）。
+            #   仍守关键决策2「压缩不是清空」:工具名、参数、成败三样全留痕，缺一不可。
+            #   参数只留骨架:逐行截断 + 总量封顶，防大文件内容/长命令把上下文重新撑爆
+            #   （否则等于逆转 T-1526 摘要化的立意）。
+            #   标记复用 _TK_O/_TK_C 闭包变量，源码不出现连续完整标记（对齐 L3486~3487 拆分拼接约定）。
+            _PARAM_MAX_LINES = 10      # 参数行数上限；如需改走配置中心须另派（本轮限定只动落盘链路）
+            _PARAM_MAX_CHARS = 120     # 单参数行字符上限；同上
+            _plines = []
+            _pm = re.search(r'参数列表[:\uFF1A][ \t]*\n?([\s\S]*)', _blk)
+            if _pm:
+                _pbody = _pm.group(1)
+                _pci = _pbody.rfind(_TK_C)
+                if _pci != -1:
+                    _pbody = _pbody[:_pci]
+                for _ln in _pbody.splitlines():
+                    _ln = _ln.strip()
+                    if not _ln:
+                        continue
+                    if len(_ln) > _PARAM_MAX_CHARS:
+                        _ln = _ln[:_PARAM_MAX_CHARS] + "…（已截断）"
+                    _plines.append(_ln)
+                    if len(_plines) >= _PARAM_MAX_LINES:
+                        _plines.append("……（其余参数已省略）")
+                        break
+            _out = [_TK_O, "工具名称:" + _name, "参数列表:"]
+            _out.extend(_plines if _plines else ["（无参数）"])
+            _out.append(_TK_C)
+            _out.append("🔧 执行结果:" + _state)
+            return "\n".join(_out) + "\n"
+        final_structured = re.sub(_TK_O + r'[\s\S]*?' + _TK_C + r'\s*', _tk_summary, final_structured)
+        # T-1528:行首「工具执行结果:」前缀的剥离已后置到 _strip_naked_tool_json 之后（见下方），
+        #   此处改为保留该字样，供括号配对的越界屏障（_strip_naked_tool_json 约束3）使用。
         # 🔹 修复1:兼容全角/半角冒号，匹配所有读取文件成功场景（当前项目/全局/白名单/仓库根目录/全路径/跨目录），正确提取文件名
+        # T-1532【收口前瞻加固】原前瞻 (?=\n🔹 指令|\n【第|\Z) 强制要求前置换行；裸贴形态（结果行紧贴下一轮标记）下
+        #   前置净化已把行尾换行吃掉，两个分支均失配 → 只剩 \Z 收口 → 吞掉下一轮整段。改为 \n? 可选前导换行，
+        #   仅放宽「【第」分支（\n? 可选前导换行 + 锚定完整轮次标记，不误伤正文里的裸「【第」），
+        #   「🔹 指令」分支仍要求前置换行，避免正文同行出现该字样时提前截断。
+        # T-1532【自验暴露·真实代码缺陷修复】裸贴形态（结果行紧贴下一轮标记、中间无换行）下:
+        #   原「成功[:：](.+?)\n」强制要求文件名后跟换行，而该换行只存在于「下一轮标记之后」→
+        #   文件名捕获把「【第N轮交互】」连同其后整段吞进 group1，[\s\S]*? 只能靠 \Z 收口 → 下一轮被整段删除。
+        #   改为「文件名捕获以换行或轮次标记为界」:裸贴时 group1 止于标记前，边界交还下方 \n?【第 前瞻，两轮内容全留。
         final_structured = re.sub(
-            r'🔹 指令\d+执行结果[:：]✅ 读取(?:当前项目文件|全局文件|全局白名单文件|仓库根目录文件|文件)成功[:：](.+?)\n[\s\S]*?(?=\n🔹 指令|\n【第|\Z)',
+            # T-1532【二次加固·实跑暴露】前瞻「【第」分支再收紧:真轮次标记经前置换行净化后其后恒为换行，
+            #   故要求标记后接 (?=\s*(?:\n|\Z))；正文同行出现的「【第N轮交互】」字样不再被当轮界提前收口（防残留）。
+            r'🔹 指令\d+执行结果[:：]✅ 读取(?:当前项目文件|全局文件|全局白名单文件|仓库根目录文件|文件)成功[:：](.+?)(?=\n|【第\d+轮交互】)[\s\S]*?(?=\n🔹 指令|\n?【第\d+轮交互】(?=\s*(?:\n|\Z))|\Z)',
             r'🔹 执行结果：✅ 读取文件「\1」成功，完整内容已在对话中返回，可随时重新调用查看',
             final_structured
         )
-        # 🔹 修复2:兼容全角/半角冒号，匹配所有读取文件失败场景，替换长错误栈为摘要
+        # 🔹 修复2:兼容全角/半角冒号，匹配所有读取文件失败场景，替换长错误栈为摘要（前瞻同 T-1532 加固）
         final_structured = re.sub(
-            r'🔹 指令\d+执行结果[:：]❌ 读取(?:当前项目文件|全局文件|全局白名单文件|仓库根目录文件|项目文件|仓库文件|文件)失败[:：](.+?)\n[\s\S]*?(?=\n🔹 指令|\n【第|\Z)',
+            # T-1532【二次加固】同 修复1:失败分支同步收窄文件名捕获边界 + 轮界须为真标记（其后接换行/文末）
+            r'🔹 指令\d+执行结果[:：]❌ 读取(?:当前项目文件|全局文件|全局白名单文件|仓库根目录文件|项目文件|仓库文件|文件)失败[:：](.+?)(?=\n|【第\d+轮交互】)[\s\S]*?(?=\n🔹 指令|\n?【第\d+轮交互】(?=\s*(?:\n|\Z))|\Z)',
             r'🔹 执行结果：❌ 读取文件「\1」失败，可重新调用工具查看详细错误信息',
             final_structured
         )
         # 🔹 新增：替换文件编辑/写入/创建/删除/重命名类操作的长内容为摘要，避免大段JSON/代码存入记忆
+        # T-1532【收口前瞻加固】同 修复1:仅放宽「【第」分支（\n? + 完整轮次标记锚定），裸贴形态不再落到 \Z 吞下一轮
         final_structured = re.sub(
-            r'🔹 指令\d+执行结果[:：]✅ (?:edit_file|write_file|create_file|delete_file|rename_file)操作成功[:：](.+?)\n[\s\S]*?(?=\n🔹 指令|\n【第|\Z)',
+            # T-1532【二次加固】同 修复1:操作类分支同步收窄文件名捕获边界 + 轮界须为真标记
+            r'🔹 指令\d+执行结果[:：]✅ (?:edit_file|write_file|create_file|delete_file|rename_file)操作成功[:：](.+?)(?=\n|【第\d+轮交互】)[\s\S]*?(?=\n🔹 指令|\n?【第\d+轮交互】(?=\s*(?:\n|\Z))|\Z)',
             r'🔹 执行结果：✅ \1操作成功，操作详情可查看操作日志',
             final_structured
         )
-        # 🔹 新增：替换RAG检索长代码片段为摘要，避免大段检索结果占满记忆
+        # 🔹 新增：替换RAG检索长代码片段为摘要，避免大段检索结果占满记忆（前瞻同 T-1532 加固）
         final_structured = re.sub(
-            r'🔹 指令\d+执行结果[:：]✅ 代码检索结果[:：]\n[\s\S]*?(?=\n🔹 指令|\n【第|\Z)',
+            # T-1532【二次加固】检索分支:轮界须为真标记（其后接换行/文末），正文同行字样不提前收口
+            r'🔹 指令\d+执行结果[:：]✅ 代码检索结果[:：]\n[\s\S]*?(?=\n🔹 指令|\n?【第\d+轮交互】(?=\s*(?:\n|\Z))|\Z)',
             r'🔹 执行结果：✅ 代码检索完成，匹配结果已在对话中返回，可随时重新检索',
             final_structured
         )
-        # 🔹 新增：替换命令执行长输出为摘要，避免大段终端输出存入记忆
+        # 🔹 新增：替换命令执行长输出为摘要，避免大段终端输出存入记忆（前瞻同 T-1532 加固）
         final_structured = re.sub(
-            r'🔹 指令\d+执行结果[:：]✅ 命令执行成功[:：]命令[:：].+?标准输出[:：][\s\S]*?(?=\n🔹 指令|\n【第|\Z)',
+            # T-1532【二次加固】命令分支:轮界须为真标记（其后接换行/文末），正文同行字样不提前收口
+            r'🔹 指令\d+执行结果[:：]✅ 命令执行成功[:：]命令[:：].+?标准输出[:：][\s\S]*?(?=\n🔹 指令|\n?【第\d+轮交互】(?=\s*(?:\n|\Z))|\Z)',
             r'🔹 执行结果：✅ 命令执行成功，输出结果已在对话中返回',
             final_structured
         )
         # 【M2·根因修复·后置】剥离"无标记包裹的裸工具调用对象"（模板版本字段形态）:
         #   已后置到全部摘要替换之后（大段含 `{` 的原文已被压成一行），误命中率降到接近 0
         final_structured = _strip_naked_tool_json(final_structured)
+        # T-1528【时序回归修复·方案A】剥离残留的行首「工具执行结果:」前缀（全/半角冒号），行首锚定不误伤正文提及:
+        #   原位置在两处摘要替换之间，会提前抹掉「工具执行结果」字样 —— 而该字样正是 _strip_naked_tool_json
+        #   约束3 的越界屏障；屏障一旦失配，裸对象未闭合时括号配对会跨过结果行整段删除（结果行丢失）。
+        #   后置到本函数之后屏障即恢复；五条兜底正则起点为「🔹 指令\d+执行结果」，不依赖该前缀，位置调整不影响命中。
+        #   冒号用 \uFF1A 转义书写:等价于原 [半角/全角] 字符类，避免全角冒号在编辑链路中被转成半角而削弱匹配
+        final_structured = re.sub(r'(?m)^工具执行结果[:\uFF1A]\s*', '', final_structured)
         # 收敛连续空行，避免历史里出现大片空白（后置到净化最后一步）
         final_structured = re.sub(r'\n{3,}', '\n\n', final_structured).strip()
         content = f"用户问:{req.query}\n回答:{final_structured}"
@@ -3576,7 +3661,7 @@ async def chat(req: ChatRequest):
         # 【P2·根因修复 + R7 口径统一】派发前净化:检测与投递均改用净化版 _resp_txt_clean；
         #   目的:避免"轮次标记 + 工具调用原文 + 前几轮全文 + edit_file 可视化块"污染检测与次级对话窗口。
         import re as _re_disp
-        _resp_txt_clean = _re_disp.sub(r'【第\d+轮交互】\s*\n?AI输出[::]\s*', '', _resp_txt)
+        _resp_txt_clean = _re_disp.sub(r'【第\d+轮交互】\s*\n?AI输出[:\uFF1A]\s*', '', _resp_txt)
         # 【R8·根因修复】剥离 edit_file 可视化块（🔧 修改操作标记 + 其后被改内容），避免块内含「行首@角色」的正文被派发检测误判；
         #   结束边界:下一个裸工具JSON块 / 下一可视化块 / 轮次标记 / 工具调用块 / 文末。
         #   ⚠️ 冒号用正则 Unicode 转义 [\uFF1A:]（全角 U+FF1A + 半角 :）—— 规避编辑工具对全角字符的归一化，真实生产者 L2224 用全角「:」必命中。
