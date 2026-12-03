@@ -3843,6 +3843,20 @@ async def chat(req: ChatRequest):
                                             f"排查/小改无审查与文档环节，请直接依据回报收口并给用户结论。")
                 except Exception as _ce:
                     print(f"[Dispatch] 任务单解析失败（按旧逻辑派发）: {_ce}")
+                if _card is None:
+                    # 【B1】任务单缺失:仍按旧链路派发（不阻断），但留痕并提醒主控下次补上，
+                    #   否则类型/验收都拿不到，快车道与自愈机制全部失效。
+                    try:
+                        add_operation_log("编排", f"派发缺少【派发】任务单，已按旧链路执行（slot={_slot}）", "warn")
+                    except Exception:
+                        pass
+                    try:
+                        _orch.push_secondary_to_main(
+                            req.session_id, "系统",
+                            "@主控 本次派发未写【派发】任务单（缺类型/验收），已按旧链路执行；"
+                            "下次请先写任务单再写 @角色。", "", slot=_slot)
+                    except Exception:
+                        pass
                 if _blocked_msg:
                     # 快车道拦截：不建任务，把原因推回主控（不改动原对话返回值）
                     try:

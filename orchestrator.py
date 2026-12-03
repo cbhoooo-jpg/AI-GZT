@@ -3170,6 +3170,7 @@ def _run_task(task_id: str, forced_slot: Optional[int] = None) -> None:
                     type=_m.get("type", ""),
                     lane=_m.get("lane", ""),
                     fast_lane=bool(_m.get("fast_lane", False)),
+                    has_card=bool(_m.get("card")),
                     status=str(_m.get("state_name", "") or ""),
                     rework=int(_m.get("rework", 0) or 0),
                     confirms=int(_m.get("confirms", 0) or 0),
