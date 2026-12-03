@@ -3833,18 +3833,36 @@ async def chat(req: ChatRequest):
             _pool = _orch.build_role_pool()
             print(f"[DISPATCH-DIAG] pool_len={len(_pool)} slots={[it.get('slot') for it in _pool]}")
             # 【R7·根因修复】派发检测改用净化版 _resp_txt_clean（与 :3275 投递口径统一）:块内@角色不再误命中；块外合法派发行净化后保留，不误伤。
+            # 【B1】任务单先解析一次，派发定槽与后续校验共用（解析失败按旧逻辑，零回归）
+            _card = None
+            try:
+                _tc = task_card
+                _card = _tc.parse_card(_resp_txt_clean) if _tc is not None else None
+            except Exception as _ce:
+                print(f"[Dispatch] 任务单解析失败（按旧逻辑派发）: {_ce}")
             _slot = _orch.extract_dispatch_mentions(_resp_txt_clean, _pool)
+            # 【2026-12-04】兜底定槽:正文没有行首 @角色 时，用任务单里的「派给:角色」定槽。
+            #   根因:派发只依赖 @角色 一个约定，模型换行/全角/口头描述就会静默丢任务。
+            if _slot is None and isinstance(_card, dict):
+                _assignee = str(_card.get("assignee") or "").strip()
+                if _assignee:
+                    try:
+                        _slot = _orch.match_role_slot(_pool, _assignee)
+                    except Exception as _ae:
+                        print(f"[Dispatch] 按『派给』字段匹配角色失败: {_ae}")
+                    if _slot is not None:
+                        print(f"[Dispatch] 按任务单『派给:{_assignee}』定槽 slot={_slot}")
+            # 既没有 @角色 也没有「派给」，但确实写了任务单 → 留痕说明为何没派发（原先完全静默）
+            if _slot is None and isinstance(_card, dict):
+                try:
+                    add_operation_log("编排", "回复含【派发】任务单但未指定执行角色（无行首@角色、无派给字段），未派发", "warn")
+                except Exception:
+                    pass
+                print("[Dispatch] 有任务单但无执行角色，未派发（已留痕）")
             print(f"[DISPATCH-DIAG] extract_slot={_slot} resp_head={_resp_txt_clean[:200]!r}")
             if _slot is not None:
                 # 透传当前项目名，任务 meta 记录归属项目 → 次级对话按「项目 × 槽位」双维度隔离
                 # 【P2·根因修复】投递净化版文本（不含轮次标记与工具调用原文块），避免次级被主控中间态污染
-                # 【B1】解析任务单：解析不到 → card=None，完全走旧逻辑（整段原文派发），零回归
-                _card = None
-                try:
-                    _tc = task_card
-                    _card = _tc.parse_card(_resp_txt_clean) if _tc is not None else None
-                except Exception as _ce:
-                    print(f"[Dispatch] 任务单解析失败（按旧逻辑派发）: {_ce}")
                 if _card is None:
                     # 【B1】任务单缺失:仍按旧链路派发（不阻断），只留痕 + 计数。
                     # ⚠️ 严禁在此调用 push_secondary_to_main / wake_main:

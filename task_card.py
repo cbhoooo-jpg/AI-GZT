@@ -36,6 +36,11 @@ _FIELD_ALIASES = {
     "范围": "scope", "scope": "scope",
     "产出": "output", "output": "output", "out": "output",
     "依赖": "depends", "depends": "depends",
+    # 【2026-12-04】显式执行角色:派发不再只依赖正文里的行首 @角色，
+    #   模型在任务单里写「派给:审查」即可被代码识别（@ 作为兜底）。
+    "派给": "assignee", "交给": "assignee", "指派": "assignee",
+    "执行": "assignee", "执行者": "assignee", "角色": "assignee",
+    "负责人": "assignee", "assign": "assignee", "assignee": "assignee",
 }
 
 
@@ -102,6 +107,7 @@ def parse_card(text: str) -> Optional[Dict[str, Any]]:
     card["type"] = normalize_type(str(card.get("type") or ""))
     card["lane"] = lane_of(card["type"])
     card["fast_lane"] = is_fast_lane(card["type"])
+    card["assignee"] = str(card.get("assignee") or "").strip()
     return card
 
 

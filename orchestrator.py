@@ -746,7 +746,8 @@ def match_role_slot(pool: List[Dict[str, Any]], keyword: str,
     for item in pool:
         if item["slot"] in skip or not item.get("available", True):
             continue
-        if kw in item["persona_name"] or kw in item["display_name"]:
+        # 用 .get 兜底:池项缺少 display_name 时不应抛 KeyError（2026-12-04 加固）
+        if kw in str(item.get("persona_name") or "") or kw in str(item.get("display_name") or ""):
             return int(item["slot"])
     return None
 
@@ -1427,7 +1428,8 @@ def extract_dispatch_mentions(text: str, pool: List[Dict[str, Any]]) -> Optional
         # 【行首派发·防误派发】只认「行首 @角色」（strip 后即行首，等价于允许前置 0~N 空格/Tab）；
         #   句中提及（如"当前可用:@开发、@审查"）一律不算派发 —— 根治系统误派发。
         #   命中后本行 @角色 之后仍可跟需求描述，整段文本照旧投递（需求内容不丢）。
-        m = re.match(r"@([\u4e00-\u9fa5A-Za-z0-9_]+)", line)
+        # 【2026-12-04 放宽】兼容全角 ＠ 与 "@ 审查"（@ 后空格）；仍只认行首，不放开句内匹配。
+        m = re.match(r"[@＠]\s*([\u4e00-\u9fa5A-Za-z0-9_]+)", line)
         if not m:
             continue
         kw = m.group(1).strip()
