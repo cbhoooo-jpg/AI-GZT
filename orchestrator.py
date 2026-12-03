@@ -154,19 +154,51 @@ DIGEST_FILE = os.path.join(_BASE_DIR, "pending_digest.jsonl")
 _DIGEST_LOCK = threading.Lock()
 
 
+_DIGEST_KEY_ALIASES = {
+    "结论": "conclusion", "结论要点": "conclusion", "核心结论": "conclusion",
+    "要点": "points", "关键要点": "points", "可入要点": "points",
+    "档案": "archive", "档案路径": "archive", "档案位置": "archive",
+    "产出": "archive", "产出路径": "archive",
+}
+# 列表前缀:模型常写「- 结论:…」「1. 结论:…」「• 结论:…」
+_DIGEST_LIST_MARK_RE = re.compile(r"^\s*(?:[-*•·]|\d+[.、)])\s*")
+
+
+def _clean_digest_value(value: str) -> str:
+    """去掉 markdown 粗体与包裹反引号，保留值本身的其余内容。"""
+    v = str(value or "").strip().replace("**", "")
+    if v.startswith("`"):
+        end = v.find("`", 1)
+        if end > 0:
+            return v[1:end].strip()
+        return v[1:].strip()
+    return v
+
+
 def _extract_digest(report: str) -> Dict[str, str]:
-    """从回报里解析【沉淀】三行:结论 / 要点 / 档案。缺失时字段为空串。"""
+    """从回报的【沉淀】段解析三行:结论 / 要点 / 档案。
+
+    兼容三种写法（2026-12-04 修正）:
+      ① 顶格「结论:…」；② 列表「- 结论:…」「1. 结论:…」；③ markdown 粗体「**结论**：…」
+    键名兼容「档案 / 档案路径 / 产出路径」等别名。缺失字段留空串。
+    """
     body = str(report or "")
     out = {"conclusion": "", "points": "", "archive": ""}
     if "【沉淀】" not in body:
         return out
     seg = body.split("【沉淀】", 1)[1]
-    for line in seg.splitlines()[:10]:
-        line = line.strip()
-        for key, field in (("结论", "conclusion"), ("要点", "points"), ("档案", "archive")):
-            for sep in ("：", ":"):
-                if line.startswith(key + sep):
-                    out[field] = line[len(key) + 1:].strip()
+    for line in seg.splitlines()[:14]:
+        text = _DIGEST_LIST_MARK_RE.sub("", line).strip()
+        if not text:
+            continue
+        text = text.replace("**", "")
+        m = re.match(r"^([^:：]{1,10})[:：]\s*(.*)$", text)
+        if not m:
+            continue
+        field = _DIGEST_KEY_ALIASES.get(m.group(1).strip())
+        if not field:
+            continue
+        out[field] = _clean_digest_value(m.group(2))
     return out
 
 
@@ -195,7 +227,9 @@ def append_digest(task_id: str, report: str, project: str = "",
         except Exception:
             _repo = ""
         _n = -1
-        if _repo:
+        # 只有真解析出沉淀内容才写仓库侧工作副本；空沉淀只留应用侧审计，
+        # 否则文档岗会消费到一条只有 task_id 的空行。
+        if _repo and row.get("has_digest"):
             try:
                 import digest_box
                 # 按项目分流:项目内任务写项目根，全局任务写仓库根（多项目并行不混装）
