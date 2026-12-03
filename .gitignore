@@ -14,6 +14,10 @@ backup/
 memory_index.faiss
 memory_meta.json
 logs/
+# 【B1】快车道三行沉淀箱（运行时累积，由文档岗批量消费，不进仓库）
+pending_digest.jsonl
+# 【B2】沉淀箱在用户仓库根生成的副本（若仓库目录恰好是代码目录，也不入库）
+沉淀箱.jsonl
 # 工具超长输出的完整结果落盘目录（P0-1截断配套，运行时自动生成，不进仓库）
 tool_outputs/
 *.log

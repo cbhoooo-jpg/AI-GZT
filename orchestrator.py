@@ -20,6 +20,20 @@ import time
 import threading
 from typing import Dict, Any, Optional, List, Callable
 
+# 【B0/B1】编排度量 + 任务单协议（同目录根模块，PyInstaller 随 import 自动收集）
+try:
+    import orch_metrics
+except Exception:  # 打包/裁剪环境缺失时降级为空实现，绝不阻断编排
+    orch_metrics = None
+try:
+    import task_card
+except Exception:
+    task_card = None
+try:
+    import verifier
+except Exception:
+    verifier = None
+
 if getattr(sys, "frozen", False):
     _BASE_DIR = os.path.dirname(sys.executable)
 else:
@@ -75,6 +89,130 @@ def _safe_name(name: Any) -> str:
     """防路径穿越:仅保留字母/数字/下划线/短横线"""
     keep = [ch for ch in str(name or "") if ch.isalnum() or ch in ("_", "-")]
     return "".join(keep) or "default"
+
+
+# ---------------- 任务字段直写（B3：验收结果落 meta，不产生 history 噪音） ----------------
+def _set_task_fields(task_id: str, **fields: Any) -> None:
+    """只更新 meta 字段，不追加 history、不推送状态（用于验收结果这类附注）。"""
+    try:
+        with _TASK_LOCK:
+            meta = get_task(task_id)
+            if not isinstance(meta, dict):
+                return
+            meta.update(fields)
+            meta["updated_at"] = time.time()
+            SessionWriter.write(_task_meta_path(task_id), meta)
+    except Exception as e:
+        print(f"[Orchestrator] 写任务字段失败（不影响主流程）: {e}")
+
+
+def _verify_base_dir(meta: Dict[str, Any]) -> str:
+    """验收断言的相对路径基准 = 任务所属项目根；全局任务用仓库根。"""
+    try:
+        import api_server as _api
+        repo = str(getattr(_api, "REPOSITORY_PATH", "") or "")
+    except Exception:
+        repo = ""
+    proj = str(meta.get("project_name") or "")
+    if repo and proj and proj.lower() not in ("default", "global", "全局", "（全局）"):
+        d = os.path.join(repo, proj)
+        if os.path.isdir(d):
+            return d
+    return repo
+
+
+def _run_verify_for_task(meta: Dict[str, Any], task_id: str) -> Dict[str, Any]:
+    """执行任务单里的验收断言；无断言或模块缺失时返回 {}。结果写进 meta 供度量读取。"""
+    if verifier is None:
+        return {}
+    try:
+        card = meta.get("card") or {}
+        text = str((card or {}).get("verify") or "") if isinstance(card, dict) else ""
+        assertions = verifier.parse_assertions(text)
+        if not assertions:
+            return {}
+        res = verifier.run(assertions, _verify_base_dir(meta))
+        _set_task_fields(
+            task_id,
+            verify_total=res.get("total", 0),
+            verify_passed=res.get("passed", 0),
+            verify_failed=res.get("failed", 0),
+            verify_skipped=res.get("skipped", 0),
+            verify_items=[{k: it.get(k) for k in ("type", "raw", "ok", "detail")}
+                          for it in res.get("items", [])],
+        )
+        print(f"[Orchestrator] 任务 #{task_id} 验收:{res.get('passed',0)}/{res.get('total',0)} 过，"
+              f"{res.get('failed',0)} 败，{res.get('skipped',0)} 待人工")
+        return res
+    except Exception as e:
+        print(f"[Orchestrator] 验收执行异常（不影响收尾）: {e}")
+        return {}
+
+
+# ---------------- 沉淀箱（B1：快车道三行沉淀，由文档岗批量消费） ----------------
+DIGEST_FILE = os.path.join(_BASE_DIR, "pending_digest.jsonl")
+_DIGEST_LOCK = threading.Lock()
+
+
+def _extract_digest(report: str) -> Dict[str, str]:
+    """从回报里解析【沉淀】三行:结论 / 要点 / 档案。缺失时字段为空串。"""
+    body = str(report or "")
+    out = {"conclusion": "", "points": "", "archive": ""}
+    if "【沉淀】" not in body:
+        return out
+    seg = body.split("【沉淀】", 1)[1]
+    for line in seg.splitlines()[:10]:
+        line = line.strip()
+        for key, field in (("结论", "conclusion"), ("要点", "points"), ("档案", "archive")):
+            for sep in ("：", ":"):
+                if line.startswith(key + sep):
+                    out[field] = line[len(key) + 1:].strip()
+    return out
+
+
+def append_digest(task_id: str, report: str, project: str = "",
+                  session_id: str = "") -> None:
+    """追加一条沉淀:应用侧真源 + 仓库侧副本（供文档岗批量消费）。
+
+    仓库侧条数达到 5 的整数倍时，向主控推一条提示（不自动唤醒），
+    提醒"可按批派文档入库"，避免每个任务都派一次文档岗。
+    """
+    try:
+        d = _extract_digest(report)
+        row = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "task_id": str(task_id),
+               "project": str(project or "")}
+        row.update(d)
+        # 可观测性:标记本条是否真带了三行沉淀（缺沉淀时字段全空，便于统计"沉淀合格率"）
+        row["has_digest"] = bool(d.get("conclusion") or d.get("points") or d.get("archive"))
+        with _DIGEST_LOCK:
+            with open(DIGEST_FILE, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+        # ---- 仓库侧副本（B2）----
+        try:
+            import api_server as _api_repo
+            _repo = str(getattr(_api_repo, "REPOSITORY_PATH", "") or "")
+        except Exception:
+            _repo = ""
+        _n = -1
+        if _repo:
+            try:
+                import digest_box
+                # 按项目分流:项目内任务写项目根，全局任务写仓库根（多项目并行不混装）
+                _n = digest_box.append(_repo, project, row)
+            except Exception as _de:
+                print(f"[Orchestrator] 仓库侧沉淀写入失败（不影响收尾）: {_de}")
+        # ---- 单个项目攒够 5 条提醒一次批量入库 ----
+        if _n > 0 and _n % 5 == 0 and session_id:
+            try:
+                import digest_box as _db
+                _msg = (f"@主控 「{project or '全局'}」沉淀箱已积压 {_n} 条"
+                        f"（{_db.target_path(_repo, project)}），可派文档岗按批入库一次，不必逐任务派。")
+                push_secondary_to_main(session_id, "系统", _msg, str(task_id), slot=0)
+            except Exception as _pe:
+                print(f"[Orchestrator] 沉淀批量提醒推送失败（不影响收尾）: {_pe}")
+    except Exception as e:
+        print(f"[Orchestrator] 沉淀写入失败（不影响收尾）: {e}")
 
 def _atomic_write_json(path: str, data: Any) -> None:
     """原子写:先写 .tmp 再 os.replace,避免写入中断导致文件截断"""
@@ -728,14 +866,22 @@ def get_task(task_id: str) -> Optional[Dict[str, Any]]:
     return meta if isinstance(meta, dict) else None
 
 def create_task(requirement: str, session_id: str = "default",
-                project_name: str = "default") -> Dict[str, Any]:
+                project_name: str = "default",
+                card: Optional[Dict[str, Any]] = None,
+                main_turns: int = 0) -> Dict[str, Any]:
     """建任务:落 meta + 空的 dev/review 次级会话,入 [0] 待派发
 
     - project_name（新增,可选）:任务归属项目名，次级对话按「项目 × 槽位」双维度隔离；
       不传 → 视为 default（向后兼容旧调用）；旧任务 meta 无此字段同样视为 default。
+    - card（B1,可选）:任务单（task_card.parse_card 的产物）。不传 → type/fast_lane 为空，
+      全流程与改造前完全一致（旧链路零回归）。
     """
     _ensure_dirs()
     limits = _limits()
+    _card = dict(card) if isinstance(card, dict) else {}
+    _type = str(_card.get("type") or "")
+    _lane = str(_card.get("lane") or "")
+    _fast = bool(_card.get("fast_lane", False))
     with _TASK_LOCK:
         # 【2026-10-13 新增】惰性清理:建任务时按 tasks_config.json 上限滚动删除最旧终态目录
         #   （用户拍板 Q4）；清理在编号分配之前，保证扫到的目录列表即为本次分配依据；
@@ -764,6 +910,16 @@ def create_task(requirement: str, session_id: str = "default",
             "created_at": now,
             "updated_at": now,
             "deadline_at": now + limits["task_timeout_sec"],
+            # 【B1】任务单与通道（为空 = 旧链路，行为不变）
+            "card": _card,
+            "type": _type,
+            "lane": _lane,
+            "fast_lane": _fast,
+            "confirms": 0,
+            "rework": 0,
+            # 【B2】派发前主控与用户的往返轮数（确认预算的观测口径:越大说明"问得越多"）
+            "main_turns": max(0, int(main_turns or 0)),
+            "metrics_started_at": now,
             "history": [{"ts": now, "state": STATE_NAMES[STATE_DISPATCH_PENDING], "note": "任务创建"}],
         }
         # 仅落 meta（状态机依赖）；dev/review 旧会话文件已废弃，不再生成，杜绝新旧双写
@@ -1558,14 +1714,32 @@ def _build_secondary_messages(slot: int, project_name: str, prompt: str) -> List
     return messages
 
 def _build_dev_prompt(meta: Dict[str, Any]) -> str:
-    """开发派发提示词（原样派发:直接给主控回复原文,不加派发标识/轮次标记/任何包装）
+    """开发派发提示词:有任务单 → 结构化重排；无任务单 → 原样派发（旧链路零回归）。
 
-    【2026-10-13 瘦身】原 round_no/round_total/last_review 三参已删:
-    - round_no / round_total:函数体内从未使用（化石形参）；
-    - last_review:调用点（_run_task）定义为空串后从无赋值（永远为空）—— 回炉流程已删，
-      "上一轮审查驳回意见"这条分支永远走不到，一并删除。
+    【B1】原实现直接 return meta["requirement"]（主控整段回复原文）；
+    接入任务单后，字段化的目标/验收/范围/产出先给，主控原文降级为"补充说明"，
+    避免散文淹没任务边界，也避免次级把背景句当成交付范围。
     """
-    return str(meta.get("requirement", "") or "")
+    _req = str(meta.get("requirement", "") or "")
+    _card = meta.get("card") or {}
+    if task_card is not None and isinstance(_card, dict) and _card:
+        try:
+            _rendered = task_card.render_card(_card)
+            if _rendered:
+                # 任务单已在结构化文本里，补充说明里剥掉原块，避免同一份内容重复两遍
+                _rest = _req
+                try:
+                    _o, _c = task_card.CARD_OPEN, task_card.CARD_CLOSE
+                    if _o in _rest and _c in _rest:
+                        _s = _rest.find(_o)
+                        _e = _rest.find(_c, _s) + len(_c)
+                        _rest = (_rest[:_s] + _rest[_e:]).strip()
+                except Exception:
+                    _rest = _req
+                return _rendered + "\n\n【主控补充说明】\n" + _rest[:2000]
+        except Exception as e:
+            print(f"[Orchestrator] 任务单渲染失败，回退原文派发: {e}")
+    return _req
 
 def _build_review_prompt(meta: Dict[str, Any], dev_report: str, round_no: int,
                          round_total: int, degraded: bool = False) -> str:
@@ -2720,7 +2894,7 @@ def request_abort(task_id: str) -> Dict[str, Any]:
     finalize(task_id, "已中止", "用户手动中止")
     return {"ok": True, "task_id": task_id, "state": "已中止"}
 
-def _run_task(task_id: str, forced_slot: Optional[int] = None) -> None:
+def _run_task_impl(task_id: str, forced_slot: Optional[int] = None) -> None:
     """后台工作线程:派发 → 开发 → 审查 → 裁决,含三条硬终止
 
     forced_slot 非空时:直接按该槽位派发（甲-2 mention 定槽，跳过路由）；
@@ -2815,19 +2989,62 @@ def _run_task(task_id: str, forced_slot: Optional[int] = None) -> None:
         #   非空 → 收尾标记「已中止」，且不重复推送报警（_on_secondary_interrupt 已推送）。
         #   不传（旧调用）路径不受影响:默认 None，中断仍会被检测处置，只是不向外回报。
         _interrupts: List[str] = []
-        try:
-            dev_report = _call_model_with_tools(dev_slot, dev_messages, meta.get("session_id", "default"),
-                                                max_rounds=_slot_max_rounds(dev_slot),
-                                                task_id=task_id, kind="dev",
-                                                history_out=_history_parts,
-                                                # 【方案C·串台修复】透传项目名 → 内部 5 处推送通道键带项目维度
-                                                project=_proj,
-                                                # 🔴【2026-10-24】中断原因回传（空列表 = 未中断）
-                                                interrupt_out=_interrupts)
-        except Exception as e:
-            _close_report(dev_slot, _proj, f"开发调用失败:{str(e)[:150]}")
-            finalize(task_id, "已中止", f"开发调用失败:{str(e)[:150]}")
-            return
+        # 【B3】验收 + 任务内自愈:验收失败带证据重试（最多 2 次），不惊动主控
+        _verify_res: Dict[str, Any] = {}
+        _max_rework = 2
+        _attempt = 0
+        while True:
+            try:
+                dev_report = _call_model_with_tools(dev_slot, dev_messages, meta.get("session_id", "default"),
+                                                    max_rounds=_slot_max_rounds(dev_slot),
+                                                    task_id=task_id, kind="dev",
+                                                    history_out=_history_parts,
+                                                    # 【方案C·串台修复】透传项目名 → 内部 5 处推送通道键带项目维度
+                                                    project=_proj,
+                                                    # 🔴【2026-10-24】中断原因回传（空列表 = 未中断）
+                                                    interrupt_out=_interrupts)
+            except Exception as e:
+                _close_report(dev_slot, _proj, f"开发调用失败:{str(e)[:150]}")
+                finalize(task_id, "已中止", f"开发调用失败:{str(e)[:150]}")
+                return
+
+            _verify_res = _run_verify_for_task(meta, task_id)
+            if not _verify_res or not _verify_res.get("failed"):
+                break
+            if _attempt >= _max_rework:
+                print(f"[Orchestrator] 任务 #{task_id} 验收仍有 {_verify_res.get('failed')} 项未过，"
+                      f"已达重试上限 {_max_rework}，交主控决策")
+                try:
+                    advance(task_id, STATE_DEV_RUNNING,
+                            f"验收未过（{_verify_res.get('failed')} 项），已重试 {_attempt} 次",
+                            rework=_attempt)
+                except Exception:
+                    pass
+                break
+
+            _attempt += 1
+            try:
+                advance(task_id, STATE_DEV_RUNNING,
+                        f"验收未过，自动重试 {_attempt}/{_max_rework}",
+                        rework=_attempt)
+            except Exception:
+                pass
+            print(f"[Orchestrator] 任务 #{task_id} 验收未过（{_verify_res.get('failed')} 项），"
+                  f"自动重试 {_attempt}/{_max_rework}")
+            try:
+                dev_messages = _build_secondary_messages(
+                    dev_slot, _proj, verifier.retry_prompt(_verify_res, dev_prompt))
+            except Exception as _rpe:
+                print(f"[Orchestrator] 重试提示构造失败，停止重试: {_rpe}")
+                break
+
+        # 回报附注:验收结果随报告一起推给主控/写入沉淀（落盘历史仍用原文，避免污染记忆）
+        _report_out = str(dev_report or "")
+        if _verify_res and _verify_res.get("total"):
+            try:
+                _report_out = _report_out + "\n\n" + verifier.format_result(_verify_res)
+            except Exception:
+                pass
         # 一次性落盘 1 条（1 轮）:结构/字段/时间戳/条目粒度 与主模型逐字同构。
         # 累积片段优先用 history_out（每轮 AI 正文 + "工具执行结果:…" 段）,
         # 若模型端未产生任何中间轮（_history_parts 为空）则回退到最后一轮原文 dev_report,
@@ -2860,7 +3077,7 @@ def _run_task(task_id: str, forced_slot: Optional[int] = None) -> None:
         #   ② 中断后未重派:活跃代次仍是本 task_id → 代次匹配 → 正常 hide（窗口不挂住）。
         #   判据用 bool(_interrupts)（本作用域上文已定义），不改动下方 2593 行 _interrupted 的既有语义。
         push_secondary_event(meta.get("session_id", "default"), "report",
-                             str(dev_report or ""), slot=dev_slot, project=_proj,
+                             _report_out, slot=dev_slot, project=_proj,
                              gen=str(task_id),
                              terminal=("interrupted" if bool(_interrupts) else ""))
         # 正常路径已推 report → 置位幂等标记，避免后续兜底重复推一条
@@ -2908,8 +3125,15 @@ def _run_task(task_id: str, forced_slot: Optional[int] = None) -> None:
                                    slot=dev_slot)
         else:
             # 仅当开发输出里出现 @主控/@玲珑 时，才把该段原样送到主对话窗口通知主模型（不自动唤醒、不自动回复）
-            push_secondary_to_main(meta.get("session_id", "default"), _dev_sender, str(dev_report or ""), task_id,
+            # 【B1 快车道】排查/小改没有后续审查与文档环节，回报必须自动回主控，
+            #   否则任务停在次级窗口、用户不得不再发一句"怎么样了"，等于凭空多一轮。
+            _fast_lane = bool(meta.get("fast_lane"))
+            push_secondary_to_main(meta.get("session_id", "default"), _dev_sender, _report_out, task_id,
                                    slot=dev_slot)
+            if _fast_lane:
+                # 快车道:沉淀直接入箱，不派文档岗（文档岗按批消费 项目根/沉淀箱.jsonl）
+                append_digest(task_id, _report_out, _proj,
+                              session_id=meta.get("session_id", "default"))
 
         # ---- 2 派发结束:自动流水线已按用户口径移除（不再转审查/不再主控决策/不再自动续派/不再主控裁决/不再回炉） ----
         # 开发回报已通过 push_secondary_event(slot=dev_slot) 推到开发自己的窗口,本任务到此结束
@@ -2925,6 +3149,39 @@ def _run_task(task_id: str, forced_slot: Optional[int] = None) -> None:
         else:
             finalize(task_id, "已闭环", f"开发回报完成:#{task_id}")
         return
+
+# ============================ 任务执行入口（B0 度量包装） ============================
+
+def _run_task(task_id: str, forced_slot: Optional[int] = None) -> None:
+    """执行入口:转调 _run_task_impl，并在 finally 里落一行度量。
+
+    - 度量失败绝不影响任务本身（finally 内独立 try）；
+    - 线程目标仍指向本函数，调用方无需改动。
+    """
+    _t0 = time.time()
+    try:
+        _run_task_impl(task_id, forced_slot)
+    finally:
+        if orch_metrics is not None:
+            try:
+                _m = get_task(task_id) or {}
+                orch_metrics.record(
+                    task_id,
+                    type=_m.get("type", ""),
+                    lane=_m.get("lane", ""),
+                    fast_lane=bool(_m.get("fast_lane", False)),
+                    status=str(_m.get("state_name", "") or ""),
+                    rework=int(_m.get("rework", 0) or 0),
+                    confirms=int(_m.get("confirms", 0) or 0),
+                    main_turns=int(_m.get("main_turns", 0) or 0),
+                    verify_total=int(_m.get("verify_total", 0) or 0),
+                    verify_passed=int(_m.get("verify_passed", 0) or 0),
+                    verify_failed=int(_m.get("verify_failed", 0) or 0),
+                    wall_ms=int((time.time() - _t0) * 1000),
+                )
+            except Exception as _me:
+                print(f"[Orchestrator] 度量记录失败（不影响任务）: {_me}")
+
 
 # ============================ 超时守护（硬终止②,兜住线程外挂） ============================
 
@@ -2964,7 +3221,8 @@ def start_timeout_guard(interval: int = 30) -> threading.Thread:
 # ============================ 对外接口（供 api_server 调用） ============================
 
 def submit_task(requirement: str, session_id: str = "default",
-                project_name: str = "default") -> Dict[str, Any]:
+                project_name: str = "default",
+                card: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """提交编排任务:建任务 + 异步派发,立即返回 task_id（不阻塞 HTTP）
 
     - project_name（新增,可选）:任务归属项目名，透传 create_task，实现次级对话按项目隔离；
@@ -2977,7 +3235,7 @@ def submit_task(requirement: str, session_id: str = "default",
     if not pool:
         return {"ok": False,
                 "msg": "无可用角色:请在模型配置页把 api_url / model_name / api_key / persona_name 填全并保存"}
-    meta = create_task(req, session_id, project_name)
+    meta = create_task(req, session_id, project_name, card=card)
     SessionWriter.append(main_session_path(), {
         "role": "user",
         "header": USER_HEADER_TPL.format(session=meta["session_id"], task_id=meta["task_id"]),
@@ -2991,7 +3249,9 @@ def submit_task(requirement: str, session_id: str = "default",
 def submit_by_mention(requirement: str, session_id: str = "default",
                       target_keyword: str = "",
                       forced_slot: Optional[int] = None,
-                      project_name: str = "default") -> Dict[str, Any]:
+                      project_name: str = "default",
+                      card: Optional[Dict[str, Any]] = None,
+                      main_turns: int = 0) -> Dict[str, Any]:
     """按 mention 派发（甲-2）:由 @角色 命中槽位直接定槽，跳过 _route_by_main。
 
     - project_name（新增,可选）:任务归属项目名，透传 create_task，实现次级对话按项目隔离；
@@ -3013,7 +3273,7 @@ def submit_by_mention(requirement: str, session_id: str = "default",
         return {"ok": False, "msg": f"未匹配到角色:{target_keyword or forced_slot}"}
     if not any(int(it["slot"]) == forced and it.get("available", True) for it in pool):
         return {"ok": False, "msg": f"目标槽位不可用:{forced}"}
-    meta = create_task(req, session_id, project_name)
+    meta = create_task(req, session_id, project_name, card=card, main_turns=main_turns)
     # 原样派发:把主控回复原文整段送进目标模型窗口（不加系统包装头/槽位号/轮次标记）
     # 【方案C·串台修复】透传 project_name → 通道键 sec_{forced}_{项目}，与前端建连 URL 严格对应
     # 【2026-10-25 派单代次】gen=task_id:每次派单必得新 task_id（_new_task_id 单调递增、永不复用），

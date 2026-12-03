@@ -107,7 +107,13 @@ echo.
 echo    绿色版目录: %~dp0dist\AI_GZT\
 echo    启动程序:   %~dp0dist\AI_GZT\AI_GZT.exe
 if exist "%~dp0dist\AI_GZT_Setup_V2.0.exe" (
-    echo    安装包:     %~dp0dist\AI_GZT_Setup_V2.0.exe
+    for %%A in ("%~dp0dist\AI_GZT_Setup_V2.0.exe") do (
+        if %%~zA GEQ 52428800 (
+            echo    安装包:     %~dp0dist\AI_GZT_Setup_V2.0.exe
+        ) else (
+            echo    安装包:     未生成^(残留文件仅 %%~zA 字节，多为编译失败，详见上方 ISCC 输出^)
+        )
+    )
 ) else (
     echo    安装包:     未生成（未安装Inno Setup 6，仅输出绿色版，不影响使用）
 )
@@ -120,6 +126,9 @@ exit /b 0
 echo.
 echo ==============================================
 echo ❌  打包过程中出现错误，请根据上方提示排查问题后重试。
+echo.
+echo    绿色版可能已生成: %~dp0dist\AI_GZT\AI_GZT.exe
+echo    安装包失败最常见原因: 杀毒软件占用 dist 目录 → 加入白名单后重跑。
 echo ==============================================
 echo.
 pause

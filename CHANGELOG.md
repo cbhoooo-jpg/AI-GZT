@@ -6,6 +6,28 @@
 
 ## [Unreleased]
 
+### 安全
+
+- **SEC-01 收回监听面 + Host 校验**:`uvicorn` 默认改绑 `127.0.0.1`（原 `0.0.0.0` 使同网段任意设备可访问全部接口）；新增 `TrustedHostMiddleware` 白名单阻断 DNS rebinding；CORS 移除无效通配 `http://*.local`，改 `allow_origin_regex` 精确放行本机端口；新增配置 `server.allow_lan`（默认 false）与 `server.allowed_hosts`
+- **SEC-02 文件接口路径包含性校验**:新增 `safe_repo_path()`，拒绝绝对路径、`..` 逃逸、软链接逃逸与禁止目录；覆盖 `file/list|read|write|create|delete|rename|copy|edit|hex_read|preview|open_external`、`project/switch|delete`、`rag/build` 与 `/api/task/submit` 的读写删分支；`delete` 禁止作用于仓库根
+- **SEC-03 预览接口泄密口修复**:`/api/file/preview` 原优先从程序根目录取文件，`?path=config.json` 可直接下载含 TOS AK/SK 与 api_key 的配置；现只放行 `logo.png`/`app_icon.ico`/`editor_empty_bg.png` 白名单，其余一律走仓库校验
+
+### 新增
+
+- **B0 编排度量**:新增 `orch_metrics.py`，每个任务落一行 `logs/orch_metrics.jsonl`（type/lane/status/rework/wall_ms 等），编排入口改为度量包装器 `_run_task` → `_run_task_impl`
+- **B1 任务单协议与三档通道**:新增 `task_card.py`，主控可用 `【派发】…【/派发】` 输出结构化任务单（类型/目标/验收/范围/产出/依赖）；缺「验收」时回退旧逻辑；快车道（排查/小改）由代码禁止派审查与文档；新增 `pending_digest.jsonl` 沉淀箱承载三行沉淀
+- **提示词通道分流**:`1玲珑.md` 新增 R13（类型分流 + 确认额度）；`2开发.md` 补三行沉淀与验收自跑；`3审查.md` 只核验收覆盖；`5文档.md` 改批量消费沉淀箱
+- **B2 确认预算观测**:`/api/chat` 记录"自上次派发以来主控与用户往返的轮数"，随任务写入 `main_turns`（无需任何新协议标记），度量报表可据此判断"问得是否过多"
+- **B2 文档批处理**:新增 `digest_box.py`，快车道沉淀除写应用侧真源外，另写一份到**所属项目根** `沉淀箱.jsonl`（全局/默认任务落仓库根；项目目录不存在时回落仓库根），文档岗可用 `read_file` 直接批量消费，入库后归档并删除该文件；单个项目攒够 5 条时向主控推一次批量提醒；新增 `migrate_legacy()` 把旧混装文件按 `project` 拆分（幂等，已对现网执行）；新增 `GET /api/digest/status?project=` 查看按项目条数
+- 提示词：R13 确认额度细化为「快车道 0 次、其余 1 次」；`5文档.md` 改为按批消费仓库侧沉淀箱
+- **B3 验收器**:新增 `verifier.py`，任务单 `验收:` 支持四种断言——`文件|路径`、`包含|路径::文本`、`命令|命令`（白名单+禁链式+120s 超时）、`人工|说明`；结果渲染成【验收】附注随报告推给主控并写入沉淀；散文式验收自动退化为「人工」不误判
+- **B3 任务内自愈**:验收未过时带失败证据重建提示并自动重试（≤2 次），只修失败项，不惊动主控；重试次数写入 `rework`，验收结果写入 meta 与度量（verify_total/passed/failed）
+
+### 修复
+
+- **修复打包「假成功」**:`build.py` 在 Inno Setup 编译失败时仍打印「打包全部完成」并返回 0，导致 `一键打包.bat` 继续报告产物路径；现改为记录真实编译结果、失败时输出可操作原因并返回非 0
+- **修复安装包编译受杀毒软件占用**:编译前清理残留 `AI_GZT_Setup_V2.0.exe`，失败后等待 5 秒清理并重试一次，消掉 `Updating icons (Setup.exe)` / `EndUpdateResource failed (110)` 的偶发中止；`一键打包.bat` 的安装包行改为按体积校验（<50MB 视为未生成），不再把半成品当成品展示
+
 ### 新增
 
 - 打包版本新增「全外置依赖版」:新增 `build_nodeps.py` 与「一键打包(全外置依赖版).bat」，安装包不内置 Python 依赖，体积更小，适用于目标机已具备依赖环境的场景

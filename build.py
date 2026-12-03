@@ -73,6 +73,10 @@ hidden_imports = [
     'model_registry',       # 多模型客户端注册表（阶段3新增:api_server/llm_client函数内延迟import，显式登记不依赖自动扫描，漏登记打包版必崩）
     'orchestrator',         # 任务编排器（阶段4新增:api_server函数内延迟import，显式登记不依赖自动扫描，漏登记打包版必崩）
     'media_reader',         # 媒体读取核心模块（阶段B新增:api_server/orchestrator函数内延迟import，显式登记不依赖自动扫描，漏登记则打包版读图/读视频必崩）
+    'task_card',            # 【B1】任务单协议（api_server 顶层 import，显式登记不依赖自动扫描）
+    'orch_metrics',         # 【B0】编排度量（orchestrator 顶层 import，显式登记不依赖自动扫描）
+    'digest_box',           # 【B2】沉淀箱（orchestrator/api_server 函数内延迟 import）
+    'verifier',             # 【B3】验收器（orchestrator 顶层 import）
     # === FastAPI/Starlette/Web服务依赖的标准库模块（因第三方库被exclude，静态分析无法识别，强制收集） ===
     'http', 'http.cookies', 'http.client', 'http.server',
     'email', 'email.mime', 'email.mime.multipart', 'email.mime.text',
@@ -444,17 +448,59 @@ def find_inno_setup_compiler():
     return None
 
 iscc_path = find_inno_setup_compiler()
+installer_ok = None  # None=跳过, True=成功, False=失败
 if iscc_path:
     print("\n🔨 检测到Inno Setup，开始编译安装向导...")
     setup_script = os.path.join(BASE_DIR, "setup.iss")
-    result = subprocess.run([iscc_path, setup_script], cwd=BASE_DIR)
-    if result.returncode == 0:
-        installer_path = os.path.join(BASE_DIR, "dist", "AI_GZT_Setup_V2.0.exe")
-        print(f"✅ 安装包编译成功: {installer_path}")
+    installer_path = os.path.join(BASE_DIR, "dist", "AI_GZT_Setup_V2.0.exe")
+
+    def _clean_stale_installer():
+        """编译前先清掉残留输出。
+
+        【PACK-ISCC-RETRY-001】根因:旧 Setup.exe 被杀毒软件/资源管理器/同步软件持有句柄时，
+        ISCC 会在「Updating icons (Setup.exe)」阶段抛 EndUpdateResource failed (110) 并中止，
+        随后 bat 仍打印「打包全部完成」——形成假成功。清理 + 重试可消掉绝大多数偶发占用。
+        """
+        try:
+            if os.path.exists(installer_path):
+                os.remove(installer_path)
+                print(f"🧹 已清理旧安装包残留: {installer_path}")
+        except Exception as _e:
+            print(f"⚠️  旧安装包无法删除（可能被杀毒软件占用）: {_e}")
+
+    def _run_iscc():
+        return subprocess.run([iscc_path, setup_script], cwd=BASE_DIR).returncode
+
+    _clean_stale_installer()
+    _rc = _run_iscc()
+    if _rc != 0:
+        import time as _time
+        print("⚠️  首次编译失败，5 秒后清理残留并重试一次（多为杀毒软件瞬时占用输出文件）...")
+        _time.sleep(5)
+        _clean_stale_installer()
+        _rc = _run_iscc()
+    installer_ok = (_rc == 0)
+    if installer_ok:
+        _mb = os.path.getsize(installer_path) / 1024 / 1024 if os.path.exists(installer_path) else 0
+        print(f"✅ 安装包编译成功: {installer_path}（{_mb:.1f} MB）")
     else:
-        print("⚠️  安装包编译失败，请检查setup.iss脚本或Inno Setup安装是否正常")
+        print("⚠️  安装包编译失败。常见原因与处理:")
+        print("   1) 杀毒软件占用输出文件（Inno 原始报错即此提示）→ 把 dist 目录加入白名单后重跑")
+        print("   2) 上一次安装包仍在运行 / 被资源管理器预览 → 关闭后重跑")
+        print("   3) dist 被网盘或同步软件锁定 → 暂停同步后重跑")
 else:
     print("\nℹ️  未检测到Inno Setup 6，跳过安装包编译，绿色版已生成")
     print("💡 如需生成标准安装向导，请安装Inno Setup 6后重新运行打包脚本: https://jrsoftware.org/isdl.php")
-print("\n✅ 打包全部完成！")
+
+print("\n" + "=" * 60)
+if installer_ok is False:
+    print("⚠️  打包结束：绿色版已完成，但安装包未生成（原因见上方 ISCC 输出）")
+else:
+    print("✅ 打包全部完成！" + ("（绿色版 + 安装包）" if installer_ok else "（仅绿色版）"))
 print(f"📁 可执行文件位于: {os.path.join(BASE_DIR, 'dist', 'AI_GZT', 'AI_GZT.exe')}")
+if installer_ok:
+    print(f"📦 安装包位于: {installer_path}")
+
+# 安装包失败要让 bat 收到非 0 返回码，避免终端继续打印「打包完成」
+if installer_ok is False:
+    sys.exit(1)

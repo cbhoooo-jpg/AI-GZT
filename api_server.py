@@ -23,10 +23,17 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, RedirectResponse, JSONResponse, HTMLResponse
 from sse_starlette import EventSourceResponse
 from fastapi.middleware.cors import CORSMiddleware
+# 【SEC-01】Host 头校验中间件:阻断 DNS rebinding 与跨机访问（2026-12 安全收口）
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, field_validator
 import uvicorn
 import re
 import platform
+# 【B1】任务单协议（顶层导入:PyInstaller 静态分析才能收集到；缺失时降级为 None）
+try:
+    import task_card
+except Exception:  # 打包裁剪/单文件调试环境
+    task_card = None
 # 【FIX-SSE-KEEPALIVE-002】uvicorn 的 H11Protocol.timeout_keep_alive_handler 无「响应是否完成」判断:
 # keep-alive 空闲定时器若在 SSE 长响应期间触发（此时 h11 处于 SEND_BODY），会向状态机发 ConnectionClosed，
 # h11 直接抛 LocalProtocolError 刷屏；更严重的是随后的 transport.close() 会切断正在下发的 SSE。
@@ -220,6 +227,16 @@ def load_config() -> Dict:
         "rag_cpu_threads": 0,
         "max_chat_rounds": 15, # 每轮回复最大次数（安全上限，防止无限循环），AI完成任务后自动停止
         "forbidden_paths": _default_forbidden_paths, # 默认禁止路径列表，根据操作系统动态生成，用户可自由增删
+        # 【SEC-01】服务监听与 Host 校验配置
+        #   allow_lan=false（默认）:仅监听 127.0.0.1，局域网不可达；同时启用 Host 头白名单，阻断 DNS rebinding。
+        #   allow_lan=true:改绑 0.0.0.0，供远程通道/跨机调试使用，属高风险操作，需用户自行开启。
+        "server": {
+            "allow_lan": False,
+            "allowed_hosts": ["127.0.0.1", "localhost", "testserver"],
+            # 【SEC-02】是否允许文件接口使用「仓库外绝对路径」。默认 False（只允许仓库内相对路径）。
+            # 仅当确有"操作仓库外文件"的旧工作流时才改为 true，且建议同时收紧 forbidden_paths。
+            "allow_outside_repo": False,
+        },
         "show_debug_console": False, # 默认隐藏后端调试控制台，用户可在设置页手动开启
         "theme_primary_color": "#165DFF", # 界面主题主色（前端各页+Qt外壳统一生效，配置页可视化编辑）
         "theme_bg_page": "#F5F7FA", # 界面底色（页面框架底色，与主色独立设置，配置页可视化编辑）
@@ -814,6 +831,116 @@ def is_path_forbidden(target_path: str, operation_type: str = "write") -> tuple[
                 reason = f"用户自定义禁止目录【{norm_forbidden}】，禁止操作"
             return True, reason
     return False, ""
+
+# ========== SEC-01：监听面与 Host 校验（2026-12 安全收口） ==========
+def get_server_security_config() -> Dict:
+    """读取 server 安全配置；任何异常都回退到「仅本机」的保守默认值。
+
+    - allow_lan=false（默认）:uvicorn 只绑 127.0.0.1，局域网不可达；
+    - allow_lan=true          :改绑 0.0.0.0，同时放开 Host 白名单（高风险，需用户显式开启）。
+    """
+    default = {"allow_lan": False, "allowed_hosts": ["127.0.0.1", "localhost", "testserver"]}
+    try:
+        cfg = load_config() or {}
+        section = cfg.get("server") or {}
+        allow_lan = bool(section.get("allow_lan", False))
+        hosts = section.get("allowed_hosts")
+        if not isinstance(hosts, list) or not hosts:
+            hosts = list(default["allowed_hosts"])
+        hosts = [str(h).strip() for h in hosts if str(h).strip()]
+        return {"allow_lan": allow_lan,
+                "allowed_hosts": hosts or list(default["allowed_hosts"])}
+    except Exception as e:
+        print(f"⚠️ 读取 server 安全配置失败，回退默认（仅本机）: {e}")
+        return default
+
+
+def get_bind_host() -> str:
+    """返回 uvicorn 绑定地址:默认 127.0.0.1，仅当 allow_lan=true 时绑 0.0.0.0。"""
+    return "0.0.0.0" if get_server_security_config().get("allow_lan") else "127.0.0.1"
+
+
+# ========== SEC-02：文件操作路径包含性校验（2026-12 安全收口） ==========
+# 【根因】原实现统一 os.path.join(REPOSITORY_PATH, path):
+#   ① path 为绝对路径时，os.path.join 会直接丢弃仓库前缀 → 可读写删任意位置；
+#   ② path 含 .. 时可逃出仓库根；
+#   ③ 文件端点从未调用 is_path_forbidden，禁止目录对前端接口不生效。
+# 本模块把三件事一次做全，所有文件端点必须经由 safe_repo_path()。
+class UnsafePathError(ValueError):
+    """路径越出仓库根 / 使用绝对路径 / 命中禁止目录。"""
+
+_ABS_PATH_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|//|/)")
+
+# 【SEC-03】程序根目录下允许被 /api/file/preview 直接读取的资源白名单（其余一律走仓库校验）
+_PREVIEW_PROGRAM_ASSETS = {"logo.png", "app_icon.ico", "editor_empty_bg.png"}
+
+
+def _looks_absolute(raw: str) -> bool:
+    return bool(_ABS_PATH_RE.match(str(raw or "").strip()))
+
+
+def resolve_repo_path(rel_path: str, *, operation: str = "write",
+                      must_exist: bool = False,
+                      allow_outside: Optional[bool] = None) -> str:
+    """把传入路径解析为仓库内绝对路径，并强制包含性 + 禁止目录校验。
+
+    operation: "write"（写/删/改）或 "read"（读/预览）。
+    allow_outside: None 时读 server.allow_outside_repo（默认 False）。
+    成功返回 realpath；失败抛 UnsafePathError / FileNotFoundError。
+    """
+    raw = str(rel_path or "").strip()
+    if not REPOSITORY_PATH:
+        raise UnsafePathError("仓库路径未初始化，已拒绝文件操作")
+    root = os.path.realpath(REPOSITORY_PATH)
+    root_key = os.path.normcase(root)
+
+    if allow_outside is None:
+        try:
+            allow_outside = bool((load_config().get("server") or {}).get("allow_outside_repo", False))
+        except Exception:
+            allow_outside = False
+
+    if _looks_absolute(raw):
+        if not allow_outside:
+            raise UnsafePathError("禁止使用绝对路径操作文件（仅允许仓库内相对路径）")
+        cand = os.path.realpath(os.path.abspath(raw))
+    else:
+        cand = os.path.realpath(os.path.join(root, raw))
+        try:
+            inside = os.path.commonpath([root_key, os.path.normcase(cand)]) == root_key
+        except ValueError:
+            # 不同盘符时 commonpath 抛 ValueError
+            inside = False
+        if not inside:
+            raise UnsafePathError("路径越出仓库根，已拒绝")
+
+    if operation == "write" and os.path.normcase(cand) == root_key:
+        # 防止 path="" / "." 直接把仓库根作为删除/覆盖目标
+        raise UnsafePathError("禁止对仓库根目录执行写入或删除操作")
+
+    if must_exist and not os.path.exists(cand):
+        raise FileNotFoundError(f"路径不存在:{rel_path}")
+
+    forbidden, reason = is_path_forbidden(cand, "write" if operation == "write" else "read")
+    if forbidden:
+        raise UnsafePathError(reason or "命中禁止操作目录")
+    return cand
+
+
+def safe_repo_path(rel_path: str, *, operation: str = "write",
+                   must_exist: bool = False,
+                   allow_outside: Optional[bool] = None) -> str:
+    """HTTP 端点用包装:失败直接转 403/404，成功返回仓库内绝对路径。"""
+    try:
+        return resolve_repo_path(rel_path, operation=operation,
+                                 must_exist=must_exist, allow_outside=allow_outside)
+    except UnsafePathError as e:
+        add_operation_log("安全拦截", f"拒绝路径操作:{rel_path}（{e}）", "error")
+        raise HTTPException(status_code=403, detail=str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
 # 挂载为静态路由，前端可直接访问预览
 app.mount("/upload", StaticFiles(directory=UPLOAD_ROOT), name="upload")
 
@@ -860,13 +987,28 @@ async def root_redirect():
 async def redirect_chat():
     return RedirectResponse(url="/webapp/")
 
-# 跨域配置
+# 跨域配置（【SEC-01】收口）
+#  —— 原 allow_origins 含 "http://*.local":Starlette 的 allow_origins 为精确字符串匹配，
+#     通配写法不生效，属死配置；现改为 allow_origin_regex 精确放行本机任意端口。
+#  —— 前端与后端同源（/webapp 由本服务挂载），跨域只在本地调试场景使用，故默认不放行任何 origin。
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://127.0.0.1", "http://localhost", "http://*.local"],
+    allow_origins=[],
+    allow_origin_regex=r"^http://(127\.0\.0\.1|localhost)(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+)
+
+# 【SEC-01】Host 头白名单:阻断 DNS rebinding（恶意网页把自有域名解析到 127.0.0.1 后直连本服务）。
+#  —— 最后添加 → 位于中间件最外层，非法 Host 在进入任何业务逻辑前即被拒（400）。
+#  —— allow_lan=true 时放开为 "*":局域网访问本身已被用户显式开启，Host 校验只防 rebinding，
+#     该场景下由用户自行保证网络边界。
+_server_cfg = get_server_security_config()
+app.add_middleware(
+    TrustedHostMiddleware,
+    allowed_hosts=["*"] if _server_cfg.get("allow_lan") else list(_server_cfg["allowed_hosts"]),
+    www_redirect=False,
 )
 
 # ========================== OpenAI兼容对外接口 ==========================
@@ -1117,6 +1259,10 @@ except Exception as _orch_err:
 FILE_CHANGE_CONNECTIONS = set()
 # 全局对话停止信号存储:存储需要强制终止的会话ID
 CHAT_STOP_SIGNALS = set()
+# 【B2】确认预算观测:记录「自上次派发以来，主控与用户往返了几轮」
+#   口径:每次 /api/chat 未产生派发就 +1，派发时把当前值带进任务 meta 并清零。
+#   值越大说明"问得越多/动手越慢"，是确认预算的核心指标（不新增任何协议标记）。
+_MAIN_TURNS_SINCE_DISPATCH = {}
 # ========== 召回实时观测台（只读旁路，与对话SSE通道物理隔离） ==========
 from collections import deque
 # 最近50次提问的召回快照环形缓冲，后打开观测台页面也能补看历史
@@ -3656,6 +3802,7 @@ async def chat(req: ChatRequest):
     # T4: 解析主控回复中的 @角色 → 自动派发（对话驱动主线 甲-2/甲-2a/Q3）
     # 旁路派发:仅当主控回复命中可用角色 mention 时触发;任何异常只打印,绝不改原返回值
     # [DISPATCH-DIAG] 临时诊断日志（定位"回复带 @角色却没派发"真因，定位后删除本段）
+    _dispatched = False
     try:
         _resp_txt = str(response or "")
         # 【P2·根因修复 + R7 口径统一】派发前净化:检测与投递均改用净化版 _resp_txt_clean；
@@ -3681,10 +3828,39 @@ async def chat(req: ChatRequest):
             if _slot is not None:
                 # 透传当前项目名，任务 meta 记录归属项目 → 次级对话按「项目 × 槽位」双维度隔离
                 # 【P2·根因修复】投递净化版文本（不含轮次标记与工具调用原文块），避免次级被主控中间态污染
-                _disp = _orch.submit_by_mention(_resp_txt_clean, req.session_id, forced_slot=_slot,
-                                                project_name=current_project_name)
-                print(f"[DISPATCH-DIAG] submit ok={_disp.get('ok')} msg={_disp.get('msg')} task_id={_disp.get('task_id')}")
-                print(f"[Dispatch] mention派发 slot={_slot} ok={_disp.get('ok')} task_id={_disp.get('task_id')}")
+                # 【B1】解析任务单：解析不到 → card=None，完全走旧逻辑（整段原文派发），零回归
+                _card = None
+                _blocked_msg = ""
+                try:
+                    _tc = task_card
+                    _card = _tc.parse_card(_resp_txt_clean) if _tc is not None else None
+                    if _card and _card.get("fast_lane") and _tc is not None:
+                        _target = next((it for it in (_pool or [])
+                                        if int(it.get("slot", 0) or 0) == int(_slot)), None)
+                        _persona = str((_target or {}).get("persona_name", "") or "")
+                        if _tc.role_blocked_in_fast_lane(_persona):
+                            _blocked_msg = (f"该类任务（{_card.get('type')}·快车道）不派「{_persona}」——"
+                                            f"排查/小改无审查与文档环节，请直接依据回报收口并给用户结论。")
+                except Exception as _ce:
+                    print(f"[Dispatch] 任务单解析失败（按旧逻辑派发）: {_ce}")
+                if _blocked_msg:
+                    # 快车道拦截：不建任务，把原因推回主控（不改动原对话返回值）
+                    try:
+                        _orch.push_secondary_to_main(req.session_id, "系统", "@主控 " + _blocked_msg, "",
+                                                     slot=_slot)
+                    except Exception:
+                        pass
+                    print(f"[Dispatch] 快车道拦截: {_blocked_msg}")
+                    _dispatched = True
+                else:
+                    # 【B2】带走"派发前问了几轮"，用于确认预算度量；取完清零
+                    _turns_before = int(_MAIN_TURNS_SINCE_DISPATCH.pop(req.session_id, 0) or 0)
+                    _disp = _orch.submit_by_mention(_resp_txt_clean, req.session_id, forced_slot=_slot,
+                                                    project_name=current_project_name, card=_card,
+                                                    main_turns=_turns_before)
+                    _dispatched = True
+                    print(f"[DISPATCH-DIAG] submit ok={_disp.get('ok')} msg={_disp.get('msg')} task_id={_disp.get('task_id')}")
+                    print(f"[Dispatch] mention派发 slot={_slot} ok={_disp.get('ok')} task_id={_disp.get('task_id')} main_turns={_turns_before}")
         else:
             print(f"[DISPATCH-DIAG] empty response, skip dispatch")
     except Exception as _e:
@@ -3692,6 +3868,16 @@ async def chat(req: ChatRequest):
         print(f"[DISPATCH-DIAG] EXCEPTION: {_e}")
         print(_tb.format_exc())
         print(f"[Dispatch] mention派发失败（已忽略，不影响对话）: {_e}")
+
+    # 【B2】本轮没有派发 → 记一次"主控空转轮"（问问题、讨论、解释都算），派发时随任务带走
+    if not _dispatched:
+        try:
+            if len(_MAIN_TURNS_SINCE_DISPATCH) > 200:
+                _MAIN_TURNS_SINCE_DISPATCH.clear()
+            _sid_key = str(req.session_id or "default")
+            _MAIN_TURNS_SINCE_DISPATCH[_sid_key] = _MAIN_TURNS_SINCE_DISPATCH.get(_sid_key, 0) + 1
+        except Exception:
+            pass
 
     # 新增:记录AI回复完成日志
     return {"response": response, "recalled_memory_count": len(recall_result["memory_recall"]), "session_id": req.session_id}
@@ -4404,7 +4590,7 @@ async def submit_task(req: TaskSubmitRequest, session_id: str = "default"):
                     TASK_STORAGE[task_id]["status"] = TASK_STATUS_FAILED
                     TASK_STORAGE[task_id]["progress"] = "❌ 参数错误：缺少file_name参数"
                     return
-                file_path = os.path.join(REPOSITORY_PATH, file_name)
+                file_path = safe_repo_path(file_name, operation="read", must_exist=True)
                 try:
                     with open(file_path, "r", encoding="utf-8") as f:
                         content = f.read()
@@ -4430,7 +4616,7 @@ async def submit_task(req: TaskSubmitRequest, session_id: str = "default"):
                     TASK_STORAGE[task_id]["status"] = TASK_STATUS_FAILED
                     TASK_STORAGE[task_id]["progress"] = "❌ 参数错误：缺少file_name或content参数"
                     return
-                file_path = os.path.join(REPOSITORY_PATH, file_name)
+                file_path = safe_repo_path(file_name, operation="write")
                 try:
                     mode = "a" if append else "w"
                     with open(file_path, mode, encoding="utf-8") as f:
@@ -4452,7 +4638,7 @@ async def submit_task(req: TaskSubmitRequest, session_id: str = "default"):
                     TASK_STORAGE[task_id]["status"] = TASK_STATUS_FAILED
                     TASK_STORAGE[task_id]["progress"] = "❌ 参数错误：缺少file_name参数"
                     return
-                file_path = os.path.join(REPOSITORY_PATH, file_name)
+                file_path = safe_repo_path(file_name, operation="write", must_exist=True)
                 try:
                     os.remove(file_path)
                     TASK_STORAGE[task_id]["result"] = {"file_name": file_name}
@@ -4680,7 +4866,9 @@ async def chat_completions(request: ChatCompletionRequest):
 @app.get("/api/file/list")
 async def get_file_list(path: str = ""):
     """获取仓库目录结构"""
-    target_path = os.path.join(REPOSITORY_PATH, path)
+    # 【SEC-02】path 为空 = 仓库根；其余必须落在仓库内（防止 .. 列举系统目录）
+    target_path = (safe_repo_path(path, operation="read", must_exist=True)
+                   if str(path or "").strip() else os.path.realpath(REPOSITORY_PATH))
     if not os.path.exists(target_path):
         raise HTTPException(status_code=404, detail="路径不存在")
     if not os.path.isdir(target_path):
@@ -4814,7 +5002,8 @@ async def remove_isolation(req: IsolationPathReq):
 @app.get("/api/file/read")
 async def read_file(path: str, start_line: int = None, end_line: int = None, show_line_num: bool = False):
     """读取文件内容，支持按行范围读取，show_line_num=true时返回带行号的内容（仅AI定位用）"""
-    file_path = os.path.join(REPOSITORY_PATH, path)
+    # 【SEC-02】强制路径包含性校验:只允许仓库内相对路径
+    file_path = safe_repo_path(path, operation="read", must_exist=True)
     if not os.path.exists(file_path):
         raise HTTPException(status_code=404, detail="文件不存在")
     if os.path.isdir(file_path):
@@ -4846,13 +5035,16 @@ async def read_file(path: str, start_line: int = None, end_line: int = None, sho
 @app.get("/api/file/preview")
 async def preview_file(path: str):
     """文件预览接口，自动识别MIME类型，支持Range分片加载，大文件秒开"""
-    # 优先查找程序根目录下的静态资源（兼容打包后_internal目录和开发环境根目录）
-    program_static_path = os.path.join(BASE_DIR, path)
-    if os.path.exists(program_static_path):
-        file_path = program_static_path
-    else:
-        # 程序根目录找不到再去用户仓库目录查找
-        file_path = os.path.join(REPOSITORY_PATH, path)
+    # 【SEC-02/SEC-03】原实现优先 os.path.join(BASE_DIR, path)，使
+    #   GET /api/file/preview?path=config.json 可直接下载含 TOS AK/SK / api_key 的配置文件。
+    #   现改为:程序目录只放行显式白名单资源，其余一律按仓库内相对路径做包含性校验。
+    file_path = None
+    if path in _PREVIEW_PROGRAM_ASSETS:
+        _candidate = os.path.join(BASE_DIR, path)
+        if os.path.exists(_candidate):
+            file_path = _candidate
+    if not file_path:
+        file_path = safe_repo_path(path, operation="read", must_exist=True)
     if not os.path.exists(file_path):
         raise HTTPException(status_code=404, detail="文件不存在")
     # 自动识别文件MIME类型
@@ -4872,17 +5064,22 @@ async def open_file_external(path: str):
     """调用系统默认程序打开文件，无默认关联程序时自动弹出系统选择打开方式对话框"""
     import subprocess
     file_path = None
-    # 1. 优先查找程序根目录下的静态资源
-    program_static_path = os.path.join(BASE_DIR, path)
-    if os.path.exists(program_static_path):
-        file_path = program_static_path
-    # 2. 其次查找仓库根目录下的文件（兼容插件生成文件场景）
-    repo_root_path = os.path.join(REPOSITORY_PATH, path)
-    if not file_path and os.path.exists(repo_root_path):
-        file_path = repo_root_path
-    # 3. 最后处理项目内相对路径场景
+    # 【SEC-02/SEC-03】原实现优先取 BASE_DIR（可打开 config.json 等敏感文件）。
+    # 现改为:程序目录只放行白名单资源；其余按仓库内相对路径解析（含包含性校验）。
+    if path in _PREVIEW_PROGRAM_ASSETS:
+        _candidate = os.path.join(BASE_DIR, path)
+        if os.path.exists(_candidate):
+            file_path = _candidate
     if not file_path:
-        file_path = get_real_physical_path(path)
+        try:
+            file_path = safe_repo_path(path, operation="read", must_exist=True)
+        except HTTPException:
+            # 兼容插件生成到「上传文件夹」的文件（独立根，按 basename 收敛，防目录穿越）
+            _upload_candidate = os.path.realpath(os.path.join(UPLOAD_ROOT, os.path.basename(str(path or ""))))
+            if os.path.exists(_upload_candidate):
+                file_path = _upload_candidate
+            else:
+                raise
     
     # 基础校验
     if not file_path or not os.path.exists(file_path):
@@ -5046,7 +5243,8 @@ async def view_third_party_licenses():
 @app.get("/api/file/hex_read")
 async def read_file_hex(path: str, offset: int = 0, limit: int = 1024*16):
     """读取二进制文件的十六进制格式内容，默认读取前16KB内容，支持偏移分页"""
-    file_path = os.path.join(REPOSITORY_PATH, path)
+    # 【SEC-02】强制路径包含性校验
+    file_path = safe_repo_path(path, operation="read", must_exist=True)
     if not os.path.exists(file_path):
         raise HTTPException(status_code=404, detail="文件不存在")
     if os.path.isdir(file_path):
@@ -5097,7 +5295,8 @@ class FileWriteRequest(BaseModel):
 @app.post("/api/file/write")
 async def write_file(request: FileWriteRequest):
     """写入文件内容"""
-    file_path = os.path.join(REPOSITORY_PATH, request.path)
+    # 【SEC-02】强制路径包含性校验（绝对路径 / .. 逃逸 / 禁止目录一律 403）
+    file_path = safe_repo_path(request.path, operation="write")
     try:
         os.makedirs(os.path.dirname(file_path), exist_ok=True)
         with open(file_path, "w", encoding="utf-8") as f:
@@ -5151,7 +5350,8 @@ class FileCreateRequest(BaseModel):
 @app.post("/api/file/create")
 async def create_file(request: FileCreateRequest):
     """新建文件或文件夹"""
-    target_path = os.path.join(REPOSITORY_PATH, request.path)
+    # 【SEC-02】强制路径包含性校验
+    target_path = safe_repo_path(request.path, operation="write")
     if os.path.exists(target_path):
         raise HTTPException(status_code=400, detail="路径已存在")
     
@@ -5206,7 +5406,8 @@ class FileDeleteRequest(BaseModel):
 @app.post("/api/file/delete")
 async def delete_file(request: FileDeleteRequest):
     """删除文件或文件夹"""
-    target_path = os.path.join(REPOSITORY_PATH, request.path)
+    # 【SEC-02】强制路径包含性校验（含"禁止删除仓库根"）
+    target_path = safe_repo_path(request.path, operation="write", must_exist=True)
     if not os.path.exists(target_path):
         raise HTTPException(status_code=404, detail="路径不存在")
     
@@ -5258,8 +5459,12 @@ class FileRenameRequest(BaseModel):
 @app.post("/api/file/rename")
 async def rename_file(request: FileRenameRequest):
     """重命名文件或文件夹"""
-    old_path = os.path.join(REPOSITORY_PATH, request.old_path)
-    new_path = os.path.join(os.path.dirname(old_path), request.new_name)
+    # 【SEC-02】旧路径做包含性校验；新名称必须是纯文件名（禁止携带分隔符或 ..）
+    old_path = safe_repo_path(request.old_path, operation="write", must_exist=True)
+    _new_name = str(request.new_name or "").strip()
+    if (not _new_name) or ("/" in _new_name) or ("\\" in _new_name) or (_new_name in (".", "..")):
+        raise HTTPException(status_code=400, detail="新名称非法（只能是文件名，不能包含路径分隔符）")
+    new_path = os.path.join(os.path.dirname(old_path), _new_name)
     
     if not os.path.exists(old_path):
         raise HTTPException(status_code=404, detail="原路径不存在")
@@ -5314,15 +5519,11 @@ class FileCopyRequest(BaseModel):
 @app.post("/api/file/copy")
 async def copy_file(request: FileCopyRequest):
     """复制文件或文件夹到指定目录（源保留），供文件仓库右键"复制/粘贴"使用"""
-    repo_root = os.path.normpath(REPOSITORY_PATH)
-    src_path = os.path.normpath(os.path.join(REPOSITORY_PATH, request.src_path))
-    dest_dir = os.path.normpath(os.path.join(REPOSITORY_PATH, request.dest_dir))
-
-    # 路径穿越校验:源与目标都必须位于仓库根目录内（dest_dir为空字符串时等于仓库根，允许粘到根目录）
-    if src_path != repo_root and not src_path.startswith(repo_root + os.sep):
-        raise HTTPException(status_code=400, detail="非法源路径，已拦截")
-    if dest_dir != repo_root and not dest_dir.startswith(repo_root + os.sep):
-        raise HTTPException(status_code=400, detail="非法目标路径，已拦截")
+    # 【SEC-02】源与目标统一走包含性校验（dest_dir 为空 = 仓库根，单独放行）
+    repo_root = os.path.realpath(REPOSITORY_PATH)
+    src_path = safe_repo_path(request.src_path, operation="read", must_exist=True)
+    _dest_rel = str(request.dest_dir or "").strip()
+    dest_dir = repo_root if not _dest_rel else safe_repo_path(_dest_rel, operation="write", must_exist=True)
     if not os.path.exists(src_path):
         raise HTTPException(status_code=404, detail="源路径不存在")
     if not os.path.isdir(dest_dir):
@@ -5391,14 +5592,18 @@ async def edit_file(request: FileEditRequest):
     """智能编辑文件，纯内容锚点定位，无需行号，内置自动备份/回滚/重试机制"""
     # 安全校验：优先当前项目
     if CURRENT_PROJECT["project_root"]:
-        op_path = os.path.join(CURRENT_PROJECT["project_root"], request.path)
+        # 【SEC-02】项目根转成「仓库内相对路径」后再拼 request.path，统一做包含性校验
+        _proj_root = os.path.realpath(CURRENT_PROJECT["project_root"])
+        _rel_from_repo = os.path.relpath(_proj_root, os.path.realpath(REPOSITORY_PATH))
+        _rel_target = os.path.normpath(os.path.join(_rel_from_repo, request.path)) if _rel_from_repo not in (".", "") else request.path
+        op_path = safe_repo_path(_rel_target, operation="write")
         # 新增文件自动加入清单
         if request.path not in CURRENT_PROJECT["file_list"] and os.path.exists(op_path):
             CURRENT_PROJECT["file_list"].append(request.path)
             update_current_project_file_list()
     else:
         # 无选中项目时默认编辑仓库根目录下的文件
-        op_path = os.path.join(REPOSITORY_PATH, request.path)
+        op_path = safe_repo_path(request.path, operation="write")
     # 调用智能编辑引擎【FRONTEND-PERF-003 阶段一】备份+读写全同步磁盘IO（copy2/读全文），投递线程池避免阻塞事件循环
     success, msg = await asyncio.to_thread(
         intelligent_file_editor.edit_file,
@@ -5410,10 +5615,7 @@ async def edit_file(request: FileEditRequest):
     if not success:
         raise HTTPException(status_code=500, detail=msg)
     # 异步更新RAG和项目手册【FRONTEND-PERF-003 返工】原此处有局部 import asyncio，会遮蔽全局并在 L5141 触发 UnboundLocalError，已删除（全局 L15 已导入）
-    if CURRENT_PROJECT["project_root"]:
-        op_path = os.path.join(CURRENT_PROJECT["project_root"], request.path)
-    else:
-        op_path = os.path.join(REPOSITORY_PATH, request.path)
+    # 【SEC-02】op_path 已在编辑前通过 safe_repo_path 校验，此处直接复用，避免二次拼接绕过校验
     asyncio.create_task(_run_rag(rag_manager.add_file, op_path))
     add_operation_log("文件操作", f"{request.operation}操作:{request.path}")
 
@@ -6551,8 +6753,12 @@ async def build_rag_index_for_project(request: Request):
     # 路径基准统一:前端传来的是相对仓库根目录的相对路径（如"AI可视化数据"），
     # 直接 os.path.abspath 会以进程工作目录（免安装exe形态下为程序安装目录）解析，
     # 拼出程序安装目录下的假路径导致校验失败，故相对路径先与仓库根 REPOSITORY_PATH 拼接补全
-    if not os.path.isabs(project_dir):
-        project_dir = os.path.join(REPOSITORY_PATH, project_dir)
+    # 【SEC-02】路径基准统一 + 包含性校验:相对/绝对都收敛到仓库内，防止把项目切到任意目录
+    try:
+        _root_fallback = os.path.realpath(REPOSITORY_PATH)
+        project_dir = safe_repo_path(project_dir, operation="read", must_exist=True) if str(project_dir or "").strip() else _root_fallback
+    except HTTPException as _e:
+        return {"code": 400, "msg": f"❌ 路径不合法:{_e.detail}"}
     norm_dir = os.path.normpath(os.path.abspath(project_dir)).replace("\\", "/")
     if not os.path.isdir(norm_dir):
         return {"code": 400, "msg": f"❌ 路径不存在或不是文件夹: {norm_dir}"}
@@ -7508,13 +7714,19 @@ async def switch_project(req: SwitchProjectRequest):
     """切换当前开发项目"""
     global CURRENT_PROJECT
     try:
-        # 解析对应项目手册的文件清单（修复:manual_path拼接仓库根路径转绝对路径，避免工作目录不匹配导致读取失败）
-        abs_manual_path = os.path.join(REPOSITORY_PATH, req.manual_path).replace("\\", "/")
+        # 【SEC-02】手册与项目根都必须落在仓库内（防 .. 与绝对路径把当前项目切到任意目录）
+        try:
+            abs_manual_path = safe_repo_path(req.manual_path, operation="read", must_exist=True).replace("\\", "/")
+            _root_abs = (safe_repo_path(req.project_root, operation="read", must_exist=True).replace("\\", "/")
+                         if str(req.project_root or "").strip()
+                         else os.path.realpath(REPOSITORY_PATH).replace("\\", "/"))
+        except HTTPException as _e:
+            raise HTTPException(status_code=403, detail=f"项目路径不合法:{_e.detail}")
         file_list = project_manual_manager.parse_file_overview_table(abs_manual_path)
         # 更新全局状态
         CURRENT_PROJECT = {
             "project_name": req.project_name,
-            "project_root": os.path.join(REPOSITORY_PATH, req.project_root).replace("\\", "/"),
+            "project_root": _root_abs,
             "manual_path": abs_manual_path,
             "file_list": file_list
         }
@@ -7542,10 +7754,8 @@ async def delete_project(req: DeleteProjectRequest):
     """删除项目并同步清理所有关联数据"""
     global CURRENT_PROJECT
     try:
-        # 1. 路径安全校验，防止穿越
-        project_abs_path = os.path.normpath(os.path.join(REPOSITORY_PATH, req.project_root))
-        if not project_abs_path.startswith(os.path.normpath(REPOSITORY_PATH)) or not os.path.exists(project_abs_path):
-            raise HTTPException(status_code=400, detail="项目路径不合法或不存在")
+        # 1. 【SEC-02】路径安全校验:统一走包含性校验（禁止绝对路径与 .. 逃逸，且禁止删除仓库根）
+        project_abs_path = safe_repo_path(req.project_root, operation="write", must_exist=True)
         
         # 2. 如果删除的是当前选中项目，自动切回default默认项目
         if CURRENT_PROJECT.get("project_name") == req.project_name:
@@ -8037,6 +8247,39 @@ async def select_path(req: SelectPathRequest):
     except Exception as e:
         return {"code": 500, "msg": f"打开选择框失败:{str(e)}"}
 # API服务启动函数
+# ========================== 沉淀箱（B2） ==========================
+@app.get("/api/digest/status")
+async def digest_status(project: str = ""):
+    """沉淀箱状态:按项目查看待入库条数（project 为空时取当前项目）。
+
+    返回:
+      repo_file     该项目沉淀箱绝对路径（项目根优先，全局落仓库根）
+      repo_pending  该项目待入库条数
+      legacy_file   仓库根是否残留旧版"混装"文件（需一次性迁移）
+    """
+    try:
+        import digest_box
+        _repo = str(REPOSITORY_PATH or "")
+        _proj = project or str((CURRENT_PROJECT or {}).get("project_name") or "")
+        _app_file = str(getattr(_orch, "DIGEST_FILE", "") or "")
+        _app_count = 0
+        if _app_file and os.path.exists(_app_file):
+            with open(_app_file, "r", encoding="utf-8") as f:
+                _app_count = sum(1 for ln in f if ln.strip())
+        _legacy = os.path.join(_repo, digest_box.FILE_NAME) if _repo else ""
+        return {"code": 200, "data": {
+            "project": _proj,
+            "repo_file": digest_box.target_path(_repo, _proj),
+            "repo_pending": digest_box.count(_repo, _proj),
+            "legacy_file": _legacy if (_legacy and os.path.exists(_legacy)) else "",
+            "app_file": _app_file,
+            "app_count": _app_count,
+            "batch_size": 5,
+        }}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取沉淀箱状态失败: {str(e)}")
+
+
 def start_api_server(port=8000):
     """子线程启动API服务，支持外部指定端口，未指定则默认8000"""
     # 提前校验端口可用性，被占用则自动顺延，避免子线程内nonlocal变量兼容问题
@@ -8054,7 +8297,11 @@ def start_api_server(port=8000):
         # 确保push_sse_message中的asyncio.run_coroutine_threadsafe将消息提交到运行中的事件循环，前端100%能收到消息
         try:
             # 端口已提前校验可用
+            # 【SEC-01】监听地址由 server.allow_lan 决定，默认仅本机（127.0.0.1）
+            _bind_host = get_bind_host()
             print(f"✅ API服务启动成功，访问地址:http://127.0.0.1:{use_port}")
+            if _bind_host == "0.0.0.0":
+                print("⚠️ 已开启局域网监听（server.allow_lan=true）:同网段设备可访问本服务，请自行保证网络边界")
             print(f"📖 接口调试文档：http://127.0.0.1:{use_port}/docs")
             # 【FIX-SSE-DISCONNECT-001·A】timeout_keep_alive 仅影响「请求之间的空闲连接复用」，
             # SSE 响应开始后（headers 已发、正在流式下发）此参数不生效，仅作辅助防线；
@@ -8065,7 +8312,7 @@ def start_api_server(port=8000):
             # 报错栈实证本机原本就走 h11_impl，锁定它不改变现有行为，同时保证补丁 100% 命中。
             uvicorn.run(
                 app,
-                host="0.0.0.0", # 兼容localhost和127.0.0.1访问
+                host=_bind_host,  # 【SEC-01】默认 127.0.0.1；allow_lan=true 才绑 0.0.0.0
                 port=use_port,
                 log_level="error",
                 timeout_keep_alive=75,

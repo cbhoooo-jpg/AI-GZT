@@ -67,6 +67,10 @@ hidden_imports = [
     'isolation_manager',    # 项目信息隔离核心模块（api_server顶层import并调用refresh_injection，显式登记不依赖自动扫描）
     'model_registry',       # 多模型客户端注册表（阶段3新增:api_server/llm_client函数内延迟import，显式登记不依赖自动扫描，漏登记打包版必崩）
     'orchestrator',         # 任务编排器（阶段4新增:api_server函数内延迟import，显式登记不依赖自动扫描，漏登记打包版必崩）
+    'task_card',            # 【B1】任务单协议（api_server 顶层 import）
+    'orch_metrics',         # 【B0】编排度量（orchestrator 顶层 import）
+    'digest_box',           # 【B2】沉淀箱（函数内延迟 import）
+    'verifier',             # 【B3】验收器（orchestrator 顶层 import）
     'media_reader',         # 媒体读取核心模块（阶段B新增:api_server/orchestrator函数内延迟import，显式登记不依赖自动扫描，漏登记则打包版读图/读视频必崩）
     # === FastAPI/Starlette/Web服务依赖的标准库模块（因第三方库被exclude，静态分析无法识别，强制收集） ===
     'http', 'http.cookies', 'http.client', 'http.server',
