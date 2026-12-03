@@ -3840,17 +3840,9 @@ async def chat(req: ChatRequest):
                 # 【P2·根因修复】投递净化版文本（不含轮次标记与工具调用原文块），避免次级被主控中间态污染
                 # 【B1】解析任务单：解析不到 → card=None，完全走旧逻辑（整段原文派发），零回归
                 _card = None
-                _blocked_msg = ""
                 try:
                     _tc = task_card
                     _card = _tc.parse_card(_resp_txt_clean) if _tc is not None else None
-                    if _card and _card.get("fast_lane") and _tc is not None:
-                        _target = next((it for it in (_pool or [])
-                                        if int(it.get("slot", 0) or 0) == int(_slot)), None)
-                        _persona = str((_target or {}).get("persona_name", "") or "")
-                        if _tc.role_blocked_in_fast_lane(_persona):
-                            _blocked_msg = (f"该类任务（{_card.get('type')}·快车道）不派「{_persona}」——"
-                                            f"排查/小改无审查与文档环节，请直接依据回报收口并给用户结论。")
                 except Exception as _ce:
                     print(f"[Dispatch] 任务单解析失败（按旧逻辑派发）: {_ce}")
                 if _card is None:
@@ -3863,24 +3855,29 @@ async def chat(req: ChatRequest):
                     except Exception:
                         pass
                     print(f"[Dispatch] 缺少任务单，按旧链路派发 slot={_slot}（仅留痕，不唤醒主控）")
-                if _blocked_msg:
-                    # 快车道拦截：不建任务，只留痕。
-                    # ⚠️ 同样严禁在此唤醒主控（事件循环线程内同步自调用会死锁，2026-12-04 事故）。
+                # 【B1 修正 2026-12-04】快车道只约束「流程环节」，不禁止「角色身份」:
+                #   排查/小改可以派给审查或文档作为执行者（例:让审查岗回报其任务状态），
+                #   之前的角色硬拦截把这类合法派发整条丢掉，属设计错误，已取消。
+                elif _card.get("fast_lane") and task_card is not None:
                     try:
-                        add_operation_log("编排", f"快车道拦截：{_blocked_msg}", "warn")
+                        _target = next((it for it in (_pool or [])
+                                        if int(it.get("slot", 0) or 0) == int(_slot)), None)
+                        _persona = str((_target or {}).get("persona_name", "") or "")
+                        if _persona and task_card.role_blocked_in_fast_lane(_persona):
+                            add_operation_log(
+                                "编排",
+                                f"快车道任务派给「{_persona}」作为执行者，已放行（不转审查/文档环节）",
+                                "info")
                     except Exception:
                         pass
-                    print(f"[Dispatch] 快车道拦截: {_blocked_msg}（仅留痕，不唤醒主控）")
-                    _dispatched = True
-                else:
-                    # 【B2】带走"派发前问了几轮"，用于确认预算度量；取完清零
-                    _turns_before = int(_MAIN_TURNS_SINCE_DISPATCH.pop(req.session_id, 0) or 0)
-                    _disp = _orch.submit_by_mention(_resp_txt_clean, req.session_id, forced_slot=_slot,
-                                                    project_name=current_project_name, card=_card,
-                                                    main_turns=_turns_before)
-                    _dispatched = True
-                    print(f"[DISPATCH-DIAG] submit ok={_disp.get('ok')} msg={_disp.get('msg')} task_id={_disp.get('task_id')}")
-                    print(f"[Dispatch] mention派发 slot={_slot} ok={_disp.get('ok')} task_id={_disp.get('task_id')} main_turns={_turns_before}")
+                # 【B2】带走"派发前问了几轮"，用于确认预算度量；取完清零
+                _turns_before = int(_MAIN_TURNS_SINCE_DISPATCH.pop(req.session_id, 0) or 0)
+                _disp = _orch.submit_by_mention(_resp_txt_clean, req.session_id, forced_slot=_slot,
+                                                project_name=current_project_name, card=_card,
+                                                main_turns=_turns_before)
+                _dispatched = True
+                print(f"[DISPATCH-DIAG] submit ok={_disp.get('ok')} msg={_disp.get('msg')} task_id={_disp.get('task_id')}")
+                print(f"[Dispatch] mention派发 slot={_slot} ok={_disp.get('ok')} task_id={_disp.get('task_id')} main_turns={_turns_before}")
         else:
             print(f"[DISPATCH-DIAG] empty response, skip dispatch")
     except Exception as _e:
