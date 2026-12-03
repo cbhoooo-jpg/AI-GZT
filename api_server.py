@@ -600,6 +600,10 @@ def append_main_context(text: str, sender: str = "") -> None:
 # ========== 次级 @主控 唤醒主控模型（2026-10-13 新增；S1 走 /api/chat 主链路自调用）==========
 # 模块级端口变量:由 start_api_server 在运行时确定 use_port 后写入，供 wake_main 读取（不硬编码端口）
 _SERVER_PORT: int = 0
+# 事件循环线程 id（由 chat_stream 首次运行时记录）。
+# 用途:wake_main 内部是同步 httpx 自调用，若在事件循环线程里调用必然死锁
+#      （循环被占住 → 自调用永远排不上），这里做一次硬防护。
+_EVENT_LOOP_THREAD_ID: int = 0
 
 
 def wake_main(text: str, sender: str = "", task_id: str = "") -> None:
@@ -615,6 +619,12 @@ def wake_main(text: str, sender: str = "", task_id: str = "") -> None:
     """
     body = str(text or "").strip()
     if not body:
+        return
+    # 【防自唤醒死锁】本函数是同步 httpx 自调用 /api/chat（timeout=300），
+    #   只能在后台线程里调用；若当前线程就是事件循环线程，直接拒绝，
+    #   否则会把整个服务卡死到超时（2026-12-04 实测事故）。
+    if _EVENT_LOOP_THREAD_ID and threading.get_ident() == _EVENT_LOOP_THREAD_ID:
+        print("[Wake] 拒绝在事件循环线程内唤醒主控（会死锁）")
         return
     port = int(_SERVER_PORT or 0)
     if port <= 0:
@@ -3844,27 +3854,23 @@ async def chat(req: ChatRequest):
                 except Exception as _ce:
                     print(f"[Dispatch] 任务单解析失败（按旧逻辑派发）: {_ce}")
                 if _card is None:
-                    # 【B1】任务单缺失:仍按旧链路派发（不阻断），但留痕并提醒主控下次补上，
-                    #   否则类型/验收都拿不到，快车道与自愈机制全部失效。
+                    # 【B1】任务单缺失:仍按旧链路派发（不阻断），只留痕 + 计数。
+                    # ⚠️ 严禁在此调用 push_secondary_to_main / wake_main:
+                    #   本函数运行在 uvicorn 事件循环线程，而 wake_main 是同步 httpx 自调用 /api/chat
+                    #   （timeout=300），会占住事件循环导致自调用永远排不上 → 整个工作台卡死。
                     try:
                         add_operation_log("编排", f"派发缺少【派发】任务单，已按旧链路执行（slot={_slot}）", "warn")
                     except Exception:
                         pass
-                    try:
-                        _orch.push_secondary_to_main(
-                            req.session_id, "系统",
-                            "@主控 本次派发未写【派发】任务单（缺类型/验收），已按旧链路执行；"
-                            "下次请先写任务单再写 @角色。", "", slot=_slot)
-                    except Exception:
-                        pass
+                    print(f"[Dispatch] 缺少任务单，按旧链路派发 slot={_slot}（仅留痕，不唤醒主控）")
                 if _blocked_msg:
-                    # 快车道拦截：不建任务，把原因推回主控（不改动原对话返回值）
+                    # 快车道拦截：不建任务，只留痕。
+                    # ⚠️ 同样严禁在此唤醒主控（事件循环线程内同步自调用会死锁，2026-12-04 事故）。
                     try:
-                        _orch.push_secondary_to_main(req.session_id, "系统", "@主控 " + _blocked_msg, "",
-                                                     slot=_slot)
+                        add_operation_log("编排", f"快车道拦截：{_blocked_msg}", "warn")
                     except Exception:
                         pass
-                    print(f"[Dispatch] 快车道拦截: {_blocked_msg}")
+                    print(f"[Dispatch] 快车道拦截: {_blocked_msg}（仅留痕，不唤醒主控）")
                     _dispatched = True
                 else:
                     # 【B2】带走"派发前问了几轮"，用于确认预算度量；取完清零
@@ -3908,8 +3914,10 @@ async def chat_stream(session_id: str, request: Request, fast: bool = False):
       · 回放的内容 / 顺序 / 条数 100% 不变，仅改下发节奏 —— 前端气泡最终形态与逐字回放完全一致。
     """
     global global_event_loop
+    global _EVENT_LOOP_THREAD_ID
     import asyncio
     global_event_loop = asyncio.get_running_loop()
+    _EVENT_LOOP_THREAD_ID = threading.get_ident()
     queue = asyncio.Queue()
     # 订阅池模式:同一会话可挂多个窗口队列，实现双窗实时同达（对齐 RECALL_SUBSCRIBERS 范式）
     SSE_CONNECTIONS.setdefault(session_id, set()).add(queue)
