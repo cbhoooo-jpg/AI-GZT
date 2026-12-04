@@ -12,6 +12,7 @@
           <span class="dw-card-state">{{ stateText(t) }}</span>
         </div>
         <div class="dw-card-body">
+          <div v-if="t.messages.length" class="dw-fold-hint">⋯ 更早内容已折叠，详情见次级对话页</div>
           <div v-for="(m, i) in t.messages" :key="m.uid || i" :class="['dw-msg', 'dw-msg-' + m.type]">{{ m.text }}</div>
           <div v-if="!t.messages.length" class="dw-empty">
             {{ t.state === 'queued' ? '排队中，等待该角色空闲…' : '等待输出…' }}
@@ -56,7 +57,7 @@ interface DwTask {
 }
 
 const MAX_CARDS = 5
-const MAX_MSGS = 6          // 每卡最多显示几条
+const MAX_MSGS = 4          // 每卡最多保留几条（超出从顶部折叠）
 const MSG_CHARS = 400       // 单条最多保留字符（尾部）
 const KEEP_DONE_MS = 8000
 const POLL_MS = 2000
@@ -309,18 +310,25 @@ onBeforeUnmount(() => {
 }
 .dw-card-title { font-size: 12px; color: #9fb3d1; }
 .dw-card-state { font-size: 12px; color: #6ea8fe; }
-/* 固定高度 + 不滚动:只显示最近几条，避免滚动与大量 DOM */
+/* 固定高度、贴底显示最新一条；超出的老内容从顶部裁掉（不压缩、不重叠） */
 .dw-card-body {
-  height: 92px; overflow: hidden; padding: 6px 10px;
+  height: 96px; overflow: hidden; padding: 6px 10px;
   display: flex; flex-direction: column; justify-content: flex-end;
+}
+.dw-fold-hint {
+  flex: 0 0 auto; font-size: 11px; color: #3f4d63;
+  margin-bottom: 2px; border-bottom: 1px dashed #1c2740; padding-bottom: 2px;
 }
 .dw-card-ft {
   padding: 3px 10px 5px; font-size: 11px; color: #4d5d77;
   border-top: 1px solid #16213a;
 }
 .dw-msg {
-  font-size: 12px; line-height: 1.45; white-space: pre-wrap; word-break: break-word;
-  margin-bottom: 3px; max-height: 3.2em; overflow: hidden;
+  flex: 0 0 auto;                      /* 关键:禁止 flex 压缩，否则多条会挤在一起 */
+  font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-word;
+  margin-bottom: 4px;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4;
+  overflow: hidden;                     /* 单条最多 4 行，超出由卡片容器裁掉 */
 }
 .dw-msg-think { color: #8b9bb4; font-style: italic; }
 .dw-msg-report { color: #8ce99a; }
