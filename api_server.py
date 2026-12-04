@@ -4025,7 +4025,53 @@ async def _chat_impl(req: ChatRequest):
                 _card = _tc.parse_card(_payload) if _tc is not None else None
             except Exception as _ce:
                 print(f"[Dispatch] 任务单解析失败（按旧逻辑派发）: {_ce}")
-            _slot = _orch.extract_dispatch_mentions(_payload, _pool)
+            # 【2026-12-04 多单派发】同一轮可以写多张任务单（一人一张），分别派发。
+            #   根因:旧实现只取第一个 @角色/派给 → 主控写了「审查」「调研」两张单，只派出一个。
+            _multi_done = False
+            _cards_all = []
+            try:
+                if task_card is not None:
+                    _cards_all = task_card.parse_cards(_payload) or []
+            except Exception as _mce:
+                _cards_all = []
+                print(f"[Dispatch] 多任务单解析失败（按单卡处理）: {_mce}")
+            if len(_cards_all) >= 2:
+                _turns_multi = int(_MAIN_TURNS_SINCE_DISPATCH.pop(req.session_id, 0) or 0)
+                _seen_slots = set()
+                for _ci, _cc in enumerate(_cards_all, 1):
+                    _asg = str(_cc.get("assignee") or "").strip()
+                    _s2 = None
+                    if _asg:
+                        try:
+                            _s2 = _orch.match_role_slot(_pool, _asg)
+                        except Exception:
+                            _s2 = None
+                    if _s2 is None:
+                        print(f"[Dispatch] 第{_ci}张任务单未匹配到角色（派给={_asg!r}），跳过")
+                        continue
+                    if _s2 in _seen_slots:
+                        print(f"[Dispatch] 第{_ci}张任务单角色重复(slot={_s2})，跳过")
+                        continue
+                    _seen_slots.add(_s2)
+                    _req2 = str(_cc.get("_raw") or "") or _payload
+                    try:
+                        _disp2 = _orch.submit_by_mention(
+                            _req2, req.session_id, forced_slot=_s2,
+                            project_name=current_project_name, card=_cc,
+                            main_turns=_turns_multi, payload_len=len(_req2))
+                        print(f"[Dispatch] 多单派发 #{_ci}: slot={_s2} 角色={_asg} "
+                              f"任务={(_disp2 or {}).get('task_id')} 排队={(_disp2 or {}).get('queued')}")
+                        _multi_done = True
+                    except Exception as _me2:
+                        print(f"[Dispatch] 第{_ci}张任务单派发失败: {_me2}")
+                if _multi_done:
+                    try:
+                        add_operation_log("编排", f"同一轮派发 {len(_seen_slots)} 个任务（多任务单）", "info")
+                    except Exception:
+                        pass
+            _slot = None if _multi_done else _orch.extract_dispatch_mentions(_payload, _pool)
+            if _multi_done:
+                _dispatched = True
             # 【2026-12-04】兜底定槽:正文没有行首 @角色 时，用任务单里的「派给:角色」定槽。
             #   根因:派发只依赖 @角色 一个约定，模型换行/全角/口头描述就会静默丢任务。
             if _slot is None and isinstance(_card, dict):
@@ -4038,7 +4084,7 @@ async def _chat_impl(req: ChatRequest):
                     if _slot is not None:
                         print(f"[Dispatch] 按任务单『派给:{_assignee}』定槽 slot={_slot}")
             # 既没有 @角色 也没有「派给」，但确实写了任务单 → 留痕说明为何没派发（原先完全静默）
-            if _slot is None and isinstance(_card, dict):
+            if _slot is None and not _multi_done and isinstance(_card, dict):
                 try:
                     add_operation_log("编排", "回复含【派发】任务单但未指定执行角色（无行首@角色、无派给字段），未派发", "warn")
                 except Exception:
@@ -5010,6 +5056,16 @@ async def orch_abort(req: Request):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"编排任务中止失败: {str(e)}")
+
+
+@app.get("/api/orch/running")
+async def orch_running():
+    """正在执行 + 排队中的任务快照（派单窗轮询用，不依赖 SSE 信号）"""
+    try:
+        import orchestrator as orch
+        return {"code": 200, "msg": "ok", "data": orch.running_tasks()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"运行任务查询失败: {str(e)}")
 
 
 @app.get("/api/orch/roles")

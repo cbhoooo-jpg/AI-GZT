@@ -68,6 +68,33 @@ def is_fast_lane(type_name: str) -> bool:
     return normalize_type(type_name) in FAST_LANE
 
 
+def parse_cards(text: str) -> list:
+    """解析回复里的**所有**【派发】块（同一轮可写多张任务单，一人一张）。
+
+    返回 list[dict]，每项在 parse_card 结果基础上补 `_raw`（该块原文，含首尾标记），
+    供多单派发时各派各的内容。解析不到的块直接跳过。
+    """
+    body = str(text or "")
+    out = []
+    if CARD_OPEN not in body:
+        return out
+    pos = 0
+    while True:
+        start = body.find(CARD_OPEN, pos)
+        if start < 0:
+            break
+        end = body.find(CARD_CLOSE, start + len(CARD_OPEN))
+        if end < 0:
+            break
+        block_text = body[start:end + len(CARD_CLOSE)]
+        card = parse_card(block_text)
+        if isinstance(card, dict):
+            card["_raw"] = block_text.strip()
+            out.append(card)
+        pos = end + len(CARD_CLOSE)
+    return out
+
+
 def parse_card(text: str) -> Optional[Dict[str, Any]]:
     """从主控回复里解析【派发】块。
 
