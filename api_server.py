@@ -1132,6 +1132,31 @@ def _select_dispatch_payload(round_texts, full_clean: str, pool, mode: str = "ro
     return full_clean, "full"
 
 
+def _build_running_tasks_block() -> str:
+    """主控上下文里的「进行中任务」段:让主控知道哪些角色正在忙。
+
+    数据来自 orchestrator.running_tasks()（进程内在跑的任务集合）。
+    空列表也显式写一句，避免主控误以为"没在跑"而重复派发。
+    """
+    try:
+        items = _orch.running_tasks()
+    except Exception:
+        items = []
+    lines = ["", "========== 进行中任务 =========="]
+    if not items:
+        lines.append("当前没有正在执行的任务")
+    else:
+        for t in items:
+            _m, _s = divmod(int(t.get("elapsed_sec") or 0), 60)
+            lines.append(
+                f"#{t.get('task_id')} {t.get('persona') or '未知角色'} · "
+                f"{t.get('project') or 'default'} · 已运行 {_m}m{_s:02d}s"
+            )
+        lines.append("（以上角色正在执行任务:不要重复派同一任务;派发前先判断是否需要等其完成）")
+    lines.append("==================================")
+    return "\n".join(lines) + "\n"
+
+
 def _strip_naked_tool_json(text: str) -> str:
     """【M1·根因修复】剥离"无标记包裹的裸工具调用对象"文本块。
 
@@ -2235,6 +2260,11 @@ async def chat(req: ChatRequest):
             sys_tail += project_context_prompt
         sys_tail += _roles_block
         sys_tail += "\n" + _rule_anchor + "\n"
+    # 【2026-12-04】注入「进行中任务」:主控据此避让忙碌角色、回答"在跑什么"。
+    try:
+        sys_tail += _build_running_tasks_block()
+    except Exception as _rbe:
+        print(f"⚠️ 进行中任务注入失败（不影响主对话）: {_rbe}")
     # 【历史对话】不再拼成字符串塞进 system（原「最近N轮对话」段已删除），
     # 改为下方 conv_msgs 构造的真实 user/assistant 消息对，保证历史在前、身份规则在后紧邻生成
 

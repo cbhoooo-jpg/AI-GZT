@@ -3231,6 +3231,39 @@ def _run_task_impl(task_id: str, forced_slot: Optional[int] = None) -> None:
 
 # ============================ 任务执行入口（B0 度量包装） ============================
 
+def running_tasks() -> List[Dict[str, Any]]:
+    """正在执行的任务快照（供主控上下文注入:哪些角色在忙）。"""
+    out: List[Dict[str, Any]] = []
+    try:
+        with _RUNNING_LOCK:
+            ids = list(_RUNNING_TASKS)
+    except Exception:
+        return out
+    for tid in ids:
+        try:
+            m = get_task(tid) or {}
+            slot = m.get("dev_slot")
+            persona = ""
+            if slot:
+                try:
+                    from model_registry import get_slot_config
+                    persona = str((get_slot_config(int(slot)) or {}).get("persona_name") or "")
+                except Exception:
+                    persona = ""
+            started = float(m.get("metrics_started_at") or m.get("created_at") or 0)
+            out.append({
+                "task_id": str(tid),
+                "slot": slot,
+                "persona": persona,
+                "project": str(m.get("project_name") or ""),
+                "type": str(m.get("type") or ""),
+                "elapsed_sec": int(max(0, time.time() - started)) if started else 0,
+            })
+        except Exception:
+            continue
+    return out
+
+
 def _run_task(task_id: str, forced_slot: Optional[int] = None) -> None:
     """执行入口:转调 _run_task_impl，并在 finally 里落一行度量。
 
