@@ -1093,6 +1093,45 @@ SSE_CONNECTIONS = {}
 # T-1572 加固:已知标记前缀白名单（工具执行结果 / 🔹 指令N执行结果），全/半角冒号由后续判据处理
 _TAG_PFX_RE = re.compile(r'^\s*(?:🔹\s*)?(?:工具执行结果|指令\d+执行结果)')
 
+def _clean_dispatch_text(text: str) -> str:
+    """派发文本统一净化:轮次标记 / 编辑可视化块 / 工具调用块 / 裸工具调用 JSON。
+
+    与 /api/chat 派发处的净化口径一致，供「按轮挑选」时复用（2026-12-04）。
+    """
+    t = str(text or "")
+    t = re.sub(r'【第\d+轮交互】\s*\n?AI输出[:\uFF1A]\s*', '', t)
+    t = re.sub(r'🔧 \*\*修改操作[\uFF1A:][^\n]*\*\*[\s\S]*?(?=\{\s*\n?\s*"(?:__template_version|name)"\s*:|🔧 \*\*修改操作[\uFF1A:]|【第\d+轮交互】|【工具调用|\Z)', '', t)
+    t = re.sub(r'【工具调用[^\n]*】[\s\S]*?【工具调用[^\n]*】\s*', '', t)
+    t = re.sub(r'\n{3,}', '\n\n', t).strip()
+    return _strip_naked_tool_json(t).strip()
+
+
+def _select_dispatch_payload(round_texts, full_clean: str, pool, mode: str = "round"):
+    """从本轮各轮文本中挑选派发载荷:优先「含任务单或行首@角色」的最近一轮。
+
+    返回 (payload, source)。source 形如 round#N 或 full，便于日志与度量排障。
+    - 只看净化后的轮文本，避免工具块里的 @ 被误判；
+    - 单轮少于 200 字符视为收尾话跳过（信息量不足）；
+    - 找不到或 mode=full 时回退整段净化文本。
+    """
+    if str(mode).lower() == "full" or not round_texts:
+        return full_clean, "full"
+    try:
+        for idx in range(len(round_texts) - 1, -1, -1):
+            cand = _clean_dispatch_text(round_texts[idx])
+            if not cand:
+                continue
+            # 有任务单的轮直接采用（任务单本身结构完整，短也有效）；
+            # 只靠行首 @角色 的轮要求 ≥120 字符，避免"好的 @开发"这类空指令。
+            if "【派发】" in cand:
+                return cand, f"round#{idx + 1}"
+            if len(cand) >= 120 and _orch.extract_dispatch_mentions(cand, pool) is not None:
+                return cand, f"round#{idx + 1}"
+    except Exception as e:
+        print(f"[Dispatch] 按轮挑选失败，回退整段: {e}")
+    return full_clean, "full"
+
+
 def _strip_naked_tool_json(text: str) -> str:
     """【M1·根因修复】剥离"无标记包裹的裸工具调用对象"文本块。
 
@@ -2252,6 +2291,11 @@ async def chat(req: ChatRequest):
                     conv_msgs.append({"role": _m["role"], "content": _m["content"]})
     conv_msgs.append({"role": "user", "content": content_list if use_direct_mode else content_list[0]['text']})
 
+    # 【2026-12-04】按轮留存本轮的模型原文，供派发时挑选「含任务单/@角色」的那一轮。
+    #   原实现把多轮文本 + 工具调用 JSON 全量累积进 response 后整段派发，
+    #   次级模型会照抄前面的格式；这里只用于挑选，不改落盘与展示口径。
+    _round_texts = []
+
     # 从槽位配置读取每轮回复最大次数（承接页面「回复上限」语义 max_reply_rounds），缺失时回退 20
     config = load_config()
     max_tool_calls = int(_slot_cfg.get("max_reply_rounds", 20) or 20) if _slot_cfg else int(config.get("max_reply_rounds", 20) or 20)
@@ -2656,6 +2700,7 @@ async def chat(req: ChatRequest):
                         add_operation_log("工具执行", f'❌ 工具指令生成失败：工具名称{tool_name}或参数不合法')
             
             response += current_response + "\n" # 换行分隔指令:同步保留本轮AI原文（含工具调用原文）
+            _round_texts.append(str(current_response or ""))
             # 追加当前轮AI输出到结构化记忆
             structured_content += f"【第{current_round}轮交互】\nAI输出:{current_response}\n"
             current_round += 1
@@ -3832,30 +3877,33 @@ async def chat(req: ChatRequest):
         _resp_txt = str(response or "")
         # 【P2·根因修复 + R7 口径统一】派发前净化:检测与投递均改用净化版 _resp_txt_clean；
         #   目的:避免"轮次标记 + 工具调用原文 + 前几轮全文 + edit_file 可视化块"污染检测与次级对话窗口。
-        import re as _re_disp
-        _resp_txt_clean = _re_disp.sub(r'【第\d+轮交互】\s*\n?AI输出[:\uFF1A]\s*', '', _resp_txt)
-        # 【R8·根因修复】剥离 edit_file 可视化块（🔧 修改操作标记 + 其后被改内容），避免块内含「行首@角色」的正文被派发检测误判；
-        #   结束边界:下一个裸工具JSON块 / 下一可视化块 / 轮次标记 / 工具调用块 / 文末。
-        #   ⚠️ 冒号用正则 Unicode 转义 [\uFF1A:]（全角 U+FF1A + 半角 :）—— 规避编辑工具对全角字符的归一化，真实生产者 L2224 用全角「:」必命中。
-        _resp_txt_clean = _re_disp.sub(r'🔧 \*\*修改操作[\uFF1A:][^\n]*\*\*[\s\S]*?(?=\{\s*\n?\s*"(?:__template_version|name)"\s*:|🔧 \*\*修改操作[\uFF1A:]|【第\d+轮交互】|【工具调用|\Z)', '', _resp_txt_clean)
-        _resp_txt_clean = _re_disp.sub(r'【工具调用[^\n]*】[\s\S]*?【工具调用[^\n]*】\s*', '', _resp_txt_clean)
-        _resp_txt_clean = _re_disp.sub(r'\n{3,}', '\n\n', _resp_txt_clean).strip()
-        # 【M3·根因修复】剥离"无标记包裹的裸工具调用对象"，避免其原样派发进次级对话窗口
-        #   净化后为空则回退原文兜底，避免派发出空需求
-        _resp_txt_clean = _strip_naked_tool_json(_resp_txt_clean).strip() or _resp_txt.strip()
+        #   净化规则已抽到 _clean_dispatch_text（与「按轮挑选」共用同一把尺子）。
+        _resp_txt_clean = _clean_dispatch_text(_resp_txt) or _resp_txt.strip()
         print(f"[DISPATCH-DIAG] enter sid={req.session_id} resp_len={len(_resp_txt)}")
         if _resp_txt.strip():
             _pool = _orch.build_role_pool()
             print(f"[DISPATCH-DIAG] pool_len={len(_pool)} slots={[it.get('slot') for it in _pool]}")
-            # 【R7·根因修复】派发检测改用净化版 _resp_txt_clean（与 :3275 投递口径统一）:块内@角色不再误命中；块外合法派发行净化后保留，不误伤。
+            # 【2026-12-04】按轮挑选派发文本:只派「含【派发】任务单或行首@角色」的那一轮（从后往前取最近）。
+            #   依据是内容特征而非位置:任务单可能不在最后一轮（最后一轮常是收尾话）。
+            #   轮文本同样要净化后再判断，避免工具块里的 @ 被误当派发。
+            #   config.dispatch.payload_mode = full 可一键回退到整段派发。
+            _payload = _resp_txt_clean
+            _payload_src = "full"
+            try:
+                _pmode = str((load_config().get("dispatch") or {}).get("payload_mode") or "round").lower()
+            except Exception:
+                _pmode = "round"
+            _payload, _payload_src = _select_dispatch_payload(_round_texts, _resp_txt_clean, _pool, _pmode)
+            print(f"[Dispatch] payload={_payload_src} len={len(_payload)}")
+            # 【R7·根因修复】派发检测改用净化版（与投递口径统一）:块内@角色不再误命中；块外合法派发行净化后保留，不误伤。
             # 【B1】任务单先解析一次，派发定槽与后续校验共用（解析失败按旧逻辑，零回归）
             _card = None
             try:
                 _tc = task_card
-                _card = _tc.parse_card(_resp_txt_clean) if _tc is not None else None
+                _card = _tc.parse_card(_payload) if _tc is not None else None
             except Exception as _ce:
                 print(f"[Dispatch] 任务单解析失败（按旧逻辑派发）: {_ce}")
-            _slot = _orch.extract_dispatch_mentions(_resp_txt_clean, _pool)
+            _slot = _orch.extract_dispatch_mentions(_payload, _pool)
             # 【2026-12-04】兜底定槽:正文没有行首 @角色 时，用任务单里的「派给:角色」定槽。
             #   根因:派发只依赖 @角色 一个约定，模型换行/全角/口头描述就会静默丢任务。
             if _slot is None and isinstance(_card, dict):
@@ -3905,9 +3953,10 @@ async def chat(req: ChatRequest):
                         pass
                 # 【B2】带走"派发前问了几轮"，用于确认预算度量；取完清零
                 _turns_before = int(_MAIN_TURNS_SINCE_DISPATCH.pop(req.session_id, 0) or 0)
-                _disp = _orch.submit_by_mention(_resp_txt_clean, req.session_id, forced_slot=_slot,
+                _disp = _orch.submit_by_mention(_payload, req.session_id, forced_slot=_slot,
                                                 project_name=current_project_name, card=_card,
-                                                main_turns=_turns_before)
+                                                main_turns=_turns_before,
+                                                payload_len=len(_payload))
                 _dispatched = True
                 print(f"[DISPATCH-DIAG] submit ok={_disp.get('ok')} msg={_disp.get('msg')} task_id={_disp.get('task_id')}")
                 print(f"[Dispatch] mention派发 slot={_slot} ok={_disp.get('ok')} task_id={_disp.get('task_id')} main_turns={_turns_before}")

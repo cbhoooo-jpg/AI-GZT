@@ -3239,6 +3239,7 @@ def _run_task(task_id: str, forced_slot: Optional[int] = None) -> None:
                     verify_passed=int(_m.get("verify_passed", 0) or 0),
                     verify_failed=int(_m.get("verify_failed", 0) or 0),
                     interrupt_overridden=bool(_m.get("interrupt_overridden", False)),
+                    payload_len=int(_m.get("payload_len", 0) or 0),
                     wall_ms=int((time.time() - _t0) * 1000),
                 )
             except Exception as _me:
@@ -3313,7 +3314,8 @@ def submit_by_mention(requirement: str, session_id: str = "default",
                       forced_slot: Optional[int] = None,
                       project_name: str = "default",
                       card: Optional[Dict[str, Any]] = None,
-                      main_turns: int = 0) -> Dict[str, Any]:
+                      main_turns: int = 0,
+                      payload_len: int = 0) -> Dict[str, Any]:
     """按 mention 派发（甲-2）:由 @角色 命中槽位直接定槽，跳过 _route_by_main。
 
     - project_name（新增,可选）:任务归属项目名，透传 create_task，实现次级对话按项目隔离；
@@ -3336,6 +3338,12 @@ def submit_by_mention(requirement: str, session_id: str = "default",
     if not any(int(it["slot"]) == forced and it.get("available", True) for it in pool):
         return {"ok": False, "msg": f"目标槽位不可用:{forced}"}
     meta = create_task(req, session_id, project_name, card=card, main_turns=main_turns)
+    # 【2026-12-04】记录实际派发文本长度（按轮挑选后应明显小于整段），供度量对比
+    if payload_len:
+        try:
+            _set_task_fields(meta["task_id"], payload_len=int(payload_len))
+        except Exception:
+            pass
     # 原样派发:把主控回复原文整段送进目标模型窗口（不加系统包装头/槽位号/轮次标记）
     # 【方案C·串台修复】透传 project_name → 通道键 sec_{forced}_{项目}，与前端建连 URL 严格对应
     # 【2026-10-25 派单代次】gen=task_id:每次派单必得新 task_id（_new_task_id 单调递增、永不复用），
