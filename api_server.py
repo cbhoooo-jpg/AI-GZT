@@ -4074,7 +4074,8 @@ async def _chat_impl(req: ChatRequest):
                 _dispatched = True
             # 【2026-12-04】兜底定槽:正文没有行首 @角色 时，用任务单里的「派给:角色」定槽。
             #   根因:派发只依赖 @角色 一个约定，模型换行/全角/口头描述就会静默丢任务。
-            if _slot is None and isinstance(_card, dict):
+            #   ⚠️ 多单已派发时必须跳过本兜底，否则会按第一张单再派一次整段文本 → 同一角色收到两次。
+            if _slot is None and not _multi_done and isinstance(_card, dict):
                 _assignee = str(_card.get("assignee") or "").strip()
                 if _assignee:
                     try:

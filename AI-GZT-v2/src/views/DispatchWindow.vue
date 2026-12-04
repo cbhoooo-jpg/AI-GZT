@@ -86,6 +86,13 @@ function genUid(): string {
   _uidSeq += 1
   return 'dw_' + Date.now().toString(36) + '_' + _uidSeq
 }
+
+/** 剥掉 SSE 帧可能残留的 `data:` 前缀（后端部分通道会带），否则 JSON.parse 全失败 → 卡片空白 */
+function stripDataPrefix(raw: string): string {
+  let s = String(raw ?? '')
+  if (s.startsWith('data:')) s = s.slice(s.startsWith('data: ') ? 6 : 5)
+  return s.trim()
+}
 function stateText(t: DwTask): string {
   if (t.state === 'queued') return '排队中'
   if (t.state === 'done') return '已完成'
@@ -190,7 +197,7 @@ function openChannel(t: DwTask): void {
     const raw = String(ev.data ?? '')
     if (!raw) return
     let pkt: any
-    try { pkt = JSON.parse(raw) } catch { return }
+    try { pkt = JSON.parse(stripDataPrefix(raw)) } catch { return }
     const type = String(pkt.type || '')
     const content = String(pkt.content || '')
     if (type === 'sec_replay_begin' || type === 'sec_replay_end') return
