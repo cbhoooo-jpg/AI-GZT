@@ -79,6 +79,96 @@ _TASK_LOCK = threading.RLock()
 #   避免在某角色任务执行中插一条提醒、诱发主控再派一个角色造成互相干扰。
 _RUNNING_TASKS: set = set()
 _RUNNING_LOCK = threading.Lock()
+
+# ---------------- 槽位队列（2026-12-04 A 方案） ----------------
+# 同一槽位同一时刻只跑一个任务；不同槽位可并行，但总并发不超过 runtime.max_concurrency。
+# 排队中的任务 meta 标 queued=True、状态名"排队中"，计时从真正开始时起算。
+_SLOT_RUNNING: Dict[int, str] = {}          # slot -> task_id
+_SLOT_QUEUES: Dict[int, List[str]] = {}     # slot -> [task_id, ...]
+_SLOT_LOCK = threading.RLock()
+_MAX_SLOT_QUEUE = 3                          # 单槽位排队上限（超出拒绝）
+
+
+def _max_concurrency() -> int:
+    try:
+        from model_registry import get_runtime
+        return max(1, int(get_runtime().get("max_concurrency", 3) or 3))
+    except Exception:
+        return 3
+
+
+def _acquire_slot(task_id: str, slot: int) -> str:
+    """占槽位:返回 started（已占）/ queued（已排队）/ full（排队满被拒）。"""
+    slot = int(slot)
+    with _SLOT_LOCK:
+        busy = _SLOT_RUNNING.get(slot) is not None
+        global_full = len(_SLOT_RUNNING) >= _max_concurrency()
+        if not busy and not global_full:
+            _SLOT_RUNNING[slot] = str(task_id)
+            return "started"
+        q = _SLOT_QUEUES.setdefault(slot, [])
+        if len(q) >= _MAX_SLOT_QUEUE:
+            return "full"
+        q.append(str(task_id))
+        return "queued"
+
+
+def _queue_position(slot: int, task_id: str) -> int:
+    with _SLOT_LOCK:
+        q = _SLOT_QUEUES.get(int(slot)) or []
+        try:
+            return q.index(str(task_id)) + 1
+        except ValueError:
+            return 0
+
+
+def _release_slot(slot: Optional[int], task_id: str) -> List[Any]:
+    """释放槽位并返回可以启动的 [(task_id, slot), ...]（可能有多个槽位同时腾出）。"""
+    launches: List[Any] = []
+    with _SLOT_LOCK:
+        if slot is not None:
+            try:
+                s = int(slot)
+                if _SLOT_RUNNING.get(s) == str(task_id):
+                    _SLOT_RUNNING.pop(s, None)
+            except Exception:
+                pass
+        cap = _max_concurrency()
+        for s in list(_SLOT_QUEUES.keys()):
+            if len(_SLOT_RUNNING) >= cap:
+                break
+            if _SLOT_RUNNING.get(s) is not None:
+                continue
+            q = _SLOT_QUEUES.get(s) or []
+            if not q:
+                continue
+            nxt = q.pop(0)
+            _SLOT_RUNNING[s] = nxt
+            launches.append((nxt, s))
+            if not q:
+                _SLOT_QUEUES.pop(s, None)
+    return launches
+
+
+def _launch_queued(task_id: str, slot: int) -> None:
+    """把排队任务真正拉起:刷新计时 → 推派单事件 → 起线程。"""
+    try:
+        meta = get_task(task_id) or {}
+        now = time.time()
+        _set_task_fields(task_id,
+                         deadline_at=now + _limits()["task_timeout_sec"],
+                         metrics_started_at=now,
+                         queued=False)
+        advance(task_id, STATE_DISPATCH_PENDING, f"队列出队，开始执行（槽位 {slot}）")
+        push_secondary_event(meta.get("session_id", "default"), "dispatch",
+                             str(meta.get("requirement") or ""),
+                             slot=int(slot), project=str(meta.get("project_name") or "default"),
+                             gen=str(task_id))
+        threading.Thread(target=_run_task, args=(task_id, int(slot)),
+                         daemon=True, name=f"orch-{task_id}").start()
+        print(f"[Orchestrator] 队列出队启动:task={task_id} slot={slot}")
+    except Exception as e:
+        print(f"[Orchestrator] 队列出队启动失败: {e}")
 _SSE_PUSHER: Optional[Callable[[str, dict], None]] = None
 _SSE_LOCK = threading.Lock()
 _PROBE_CACHE: Dict[int, Dict[str, Any]] = {}
@@ -3258,9 +3348,34 @@ def running_tasks() -> List[Dict[str, Any]]:
                 "project": str(m.get("project_name") or ""),
                 "type": str(m.get("type") or ""),
                 "elapsed_sec": int(max(0, time.time() - started)) if started else 0,
+                "queued": False,
             })
         except Exception:
             continue
+    # 排队中的任务也一并列出（供主控上下文显示"排队中"）
+    try:
+        with _SLOT_LOCK:
+            _q_snapshot = [(s, list(q)) for s, q in _SLOT_QUEUES.items() if q]
+    except Exception:
+        _q_snapshot = []
+    for _s, _q in _q_snapshot:
+        for _i, _tid in enumerate(_q, 1):
+            try:
+                m = get_task(_tid) or {}
+                persona = ""
+                try:
+                    from model_registry import get_slot_config
+                    persona = str((get_slot_config(int(_s)) or {}).get("persona_name") or "")
+                except Exception:
+                    persona = ""
+                out.append({
+                    "task_id": str(_tid), "slot": _s, "persona": persona,
+                    "project": str(m.get("project_name") or ""),
+                    "type": str(m.get("type") or ""),
+                    "elapsed_sec": 0, "queued": True, "position": _i,
+                })
+            except Exception:
+                continue
     return out
 
 
@@ -3306,6 +3421,15 @@ def _run_task(task_id: str, forced_slot: Optional[int] = None) -> None:
                 )
             except Exception as _me:
                 print(f"[Orchestrator] 度量记录失败（不影响任务）: {_me}")
+        # 【2026-12-04 A 方案】释放槽位并拉起排队任务（可能同时腾出多个槽位）
+        try:
+            _mm = get_task(task_id) or {}
+            _rel_slot = _mm.get("dev_slot")
+            _launches = _release_slot(int(_rel_slot) if _rel_slot else None, task_id)
+            for _nid, _ns in _launches:
+                _launch_queued(_nid, _ns)
+        except Exception as _re:
+            print(f"[Orchestrator] 槽位释放/出队失败（不影响已完成任务）: {_re}")
 
 
 # ============================ 超时守护（硬终止②,兜住线程外挂） ============================
@@ -3322,6 +3446,9 @@ def tick_timeout() -> List[str]:
         if not isinstance(meta, dict):
             continue
         if meta.get("state_name") in TERMINAL_STATES:
+            continue
+        # 【2026-12-04 A 方案】排队中的任务不计超时（计时从真正开始执行起算）
+        if meta.get("queued"):
             continue
         if now > float(meta.get("deadline_at", 0) or 0):
             tid = str(meta.get("task_id", name))
@@ -3406,6 +3533,28 @@ def submit_by_mention(requirement: str, session_id: str = "default",
             _set_task_fields(meta["task_id"], payload_len=int(payload_len))
         except Exception:
             pass
+    # 【2026-12-04 A 方案】先占槽位:忙则排队，排队满则拒绝；计时从真正开始时起算。
+    _acq = _acquire_slot(meta["task_id"], forced)
+    if _acq == "full":
+        finalize(meta["task_id"], "已驳回", f"槽位{forced}排队已满（上限{_MAX_SLOT_QUEUE}）")
+        return {"ok": False, "task_id": meta["task_id"], "forced_slot": forced,
+                "msg": f"槽位{forced}排队已满（上限{_MAX_SLOT_QUEUE}），请稍后或换角色",
+                "role_pool": pool}
+    if _acq == "queued":
+        _pos = _queue_position(forced, meta["task_id"])
+        advance(meta["task_id"], STATE_DISPATCH_PENDING,
+                f"排队中（槽位 {forced}·第 {_pos} 位）", state_name="排队中", queued=True)
+        print(f"[Orchestrator] 槽位{forced} 忙，任务 {meta['task_id']} 排队第 {_pos} 位", flush=True)
+        return {"ok": True, "task_id": meta["task_id"], "queued": True, "position": _pos,
+                "state": "排队中", "forced_slot": forced, "role_pool": pool}
+    # 占位成功:刷新超时起点（排队时间不计入任务超时）
+    try:
+        _now = time.time()
+        _set_task_fields(meta["task_id"],
+                         deadline_at=_now + _limits()["task_timeout_sec"],
+                         metrics_started_at=_now, queued=False)
+    except Exception:
+        pass
     # 原样派发:把主控回复原文整段送进目标模型窗口（不加系统包装头/槽位号/轮次标记）
     # 【方案C·串台修复】透传 project_name → 通道键 sec_{forced}_{项目}，与前端建连 URL 严格对应
     # 【2026-10-25 派单代次】gen=task_id:每次派单必得新 task_id（_new_task_id 单调递增、永不复用），
@@ -3415,7 +3564,7 @@ def submit_by_mention(requirement: str, session_id: str = "default",
                          project=project_name, gen=str(meta["task_id"]))
     threading.Thread(target=_run_task, args=(meta["task_id"], forced),
                      daemon=True, name=f"orch-{meta['task_id']}").start()
-    return {"ok": True, "task_id": meta["task_id"],
+    return {"ok": True, "task_id": meta["task_id"], "queued": False,
             "state": meta["state_name"], "forced_slot": forced, "role_pool": pool}
 
 def query_task(task_id: str) -> Dict[str, Any]:

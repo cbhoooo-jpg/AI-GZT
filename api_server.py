@@ -1147,6 +1147,12 @@ def _build_running_tasks_block() -> str:
         lines.append("当前没有正在执行的任务")
     else:
         for t in items:
+            if t.get("queued"):
+                lines.append(
+                    f"#{t.get('task_id')} {t.get('persona') or '未知角色'} · "
+                    f"{t.get('project') or 'default'} · 排队中（第 {t.get('position') or '?'} 位）"
+                )
+                continue
             _m, _s = divmod(int(t.get("elapsed_sec") or 0), 60)
             lines.append(
                 f"#{t.get('task_id')} {t.get('persona') or '未知角色'} · "
