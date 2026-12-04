@@ -75,6 +75,10 @@ L2_SINGLE_COUNT = 10
 # ---------------- 模块级状态 ----------------
 _IO_LOCK = threading.RLock()
 _TASK_LOCK = threading.RLock()
+# 【2026-12-04】正在执行的任务集合:用于"沉淀箱提醒"等旁路通知的抑制，
+#   避免在某角色任务执行中插一条提醒、诱发主控再派一个角色造成互相干扰。
+_RUNNING_TASKS: set = set()
+_RUNNING_LOCK = threading.Lock()
 _SSE_PUSHER: Optional[Callable[[str, dict], None]] = None
 _SSE_LOCK = threading.Lock()
 _PROBE_CACHE: Dict[int, Dict[str, Any]] = {}
@@ -241,7 +245,16 @@ def append_digest(task_id: str, report: str, project: str = "",
             except Exception as _de:
                 print(f"[Orchestrator] 仓库侧沉淀写入失败（不影响收尾）: {_de}")
         # ---- 单个项目攒够 5 条提醒一次批量入库 ----
-        if _n > 0 and _n % 5 == 0 and session_id:
+        # 【2026-12-04】仅在"没有其它任务在跑"时才提醒:
+        #   否则提醒会插进正在执行的任务中间，诱发主控立刻再派一个角色，
+        #   造成两个角色并行、派单窗口互相顶替（实测 10:00 那次）。
+        _others_running = 0
+        try:
+            with _RUNNING_LOCK:
+                _others_running = len([t for t in _RUNNING_TASKS if t != str(task_id)])
+        except Exception:
+            _others_running = 0
+        if _n > 0 and _n % 5 == 0 and session_id and _others_running == 0:
             try:
                 import digest_box as _db
                 _msg = (f"@主控 「{project or '全局'}」沉淀箱已积压 {_n} 条"
@@ -249,6 +262,8 @@ def append_digest(task_id: str, report: str, project: str = "",
                 push_secondary_to_main(session_id, "系统", _msg, str(task_id), slot=0)
             except Exception as _pe:
                 print(f"[Orchestrator] 沉淀批量提醒推送失败（不影响收尾）: {_pe}")
+        elif _n > 0 and _n % 5 == 0 and _others_running:
+            print(f"[Orchestrator] 沉淀箱已积压 {_n} 条，但有 {_others_running} 个任务在执行，暂不提醒")
     except Exception as e:
         print(f"[Orchestrator] 沉淀写入失败（不影响收尾）: {e}")
 
@@ -2074,8 +2089,12 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
                 temperature=temperature, max_tokens=max_tokens,
             )
         except Exception as e:
-            accumulated.append(f"❌ 模型调用失败:{str(e)[:200]}")
-            break
+            # 【2026-12-04 修正】模型调用失败必须上抛:
+            #   原实现把 "❌ 模型调用失败…" 当作正常回报返回，导致 _run_task 走验收重试、
+            #   最终标成「已闭环」（实测 T-3182 六秒"完成"，401 被完全吞掉）。
+            #   上抛后由 _run_task 的 except 统一收尾为「已中止」并回报主控。
+            print(f"[Orchestrator] 模型调用失败(slot={slot}): {str(e)[:200]}")
+            raise
         cur = str(text or "")
         reasoning = str(reasoning or "")
         # 降级兜底:若流式回调未产生任何增量（模型端不支持 stream / 中途异常已降级整段），
@@ -3220,8 +3239,18 @@ def _run_task(task_id: str, forced_slot: Optional[int] = None) -> None:
     """
     _t0 = time.time()
     try:
+        with _RUNNING_LOCK:
+            _RUNNING_TASKS.add(str(task_id))
+    except Exception:
+        pass
+    try:
         _run_task_impl(task_id, forced_slot)
     finally:
+        try:
+            with _RUNNING_LOCK:
+                _RUNNING_TASKS.discard(str(task_id))
+        except Exception:
+            pass
         if orch_metrics is not None:
             try:
                 _m = get_task(task_id) or {}

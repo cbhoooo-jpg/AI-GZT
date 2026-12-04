@@ -108,7 +108,7 @@
                 "video_editor"
             ],
             "api_url": "https://api.moark.com/v1",
-            "model_name": "deepseek-v4.1-flash",
+            "model_name": "DeepSeek-V4.1-Flash-1017",
             "api_key": "",
             "timeout": 200,
             "temperature": 0.5,
@@ -132,7 +132,7 @@
                 "video_editor"
             ],
             "api_url": "https://api.moark.com/v1",
-            "model_name": "deepseek-v4.1-flash",
+            "model_name": "DeepSeek-V4.1-Flash-1017",
             "api_key": "",
             "timeout": 200,
             "temperature": 0.5,
