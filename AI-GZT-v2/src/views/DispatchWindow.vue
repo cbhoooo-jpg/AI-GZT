@@ -133,27 +133,37 @@ function scrollBottom(): void {
 
 /** 每张卡的内容容器（按 gen 存），用于卡片内自动贴底 */
 const cardBodies: Record<string, HTMLElement | null> = {}
+/** 贴底开关（按 gen）:默认跟随；只有用户手动上翻才置 false，滚回底部自动恢复 */
+const stickFlags: Record<string, boolean> = {}
+let outerStick = true
+
 function setCardBody(gen: string, el: unknown): void {
-  cardBodies[gen] = (el as HTMLElement) || null
+  const e = (el as HTMLElement) || null
+  cardBodies[gen] = e
+  if (stickFlags[gen] === undefined) stickFlags[gen] = true
+  if (e && !e.onscroll) {
+    // 用户手动滚动时更新"是否跟随"；程序滚动到底部时也会命中 nearBottom → 自动恢复跟随
+    e.onscroll = () => { stickFlags[gen] = nearBottom(e) }
+  }
 }
 
-/** 是否已经停在底部附近（若用户手动上翻看历史，就不要把他拽回来） */
+/** 是否已经停在底部附近 */
 function nearBottom(el: HTMLElement): boolean {
   return el.scrollHeight - el.scrollTop - el.clientHeight < 48
 }
 
-/** 卡片内贴底 + 外层列表贴底（各自独立判断，尊重手动滚动） */
+/** 卡片内贴底 + 外层列表贴底（跟随开关独立，尊重手动上翻） */
 function stickToBottom(gen?: string): void {
   nextTick(() => {
     const outer = listRef.value
-    if (outer && nearBottom(outer)) outer.scrollTop = outer.scrollHeight
+    if (outer && outerStick) outer.scrollTop = outer.scrollHeight
     if (gen) {
       const inner = cardBodies[gen]
-      if (inner && nearBottom(inner)) inner.scrollTop = inner.scrollHeight
+      if (inner && stickFlags[gen] !== false) inner.scrollTop = inner.scrollHeight
     } else {
       for (const g of order.value) {
         const inner = cardBodies[g]
-        if (inner && nearBottom(inner)) inner.scrollTop = inner.scrollHeight
+        if (inner && stickFlags[g] !== false) inner.scrollTop = inner.scrollHeight
       }
     }
   })
@@ -179,6 +189,8 @@ function removeTask(gen: string): void {
   for (const s of Object.keys(activeBySlot)) {
     if (activeBySlot[Number(s)] === gen) delete activeBySlot[Number(s)]
   }
+  delete cardBodies[gen]
+  delete stickFlags[gen]
   stickToBottom()
 }
 
@@ -304,6 +316,8 @@ function onSignal(ev: MessageEvent): void {
 }
 
 onMounted(() => {
+  const outer = listRef.value
+  if (outer) outer.onscroll = () => { outerStick = nearBottom(outer) }
   try {
     signalEs = new EventSource('/api/chat/stream/sec_dispatch_signal?fast=1')
     signalEs.onmessage = onSignal
