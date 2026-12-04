@@ -158,7 +158,8 @@ def _launch_queued(task_id: str, slot: int) -> None:
         _set_task_fields(task_id,
                          deadline_at=now + _limits()["task_timeout_sec"],
                          metrics_started_at=now,
-                         queued=False)
+                         queued=False,
+                         dev_slot=int(slot))
         advance(task_id, STATE_DISPATCH_PENDING, f"队列出队，开始执行（槽位 {slot}）")
         push_secondary_event(meta.get("session_id", "default"), "dispatch",
                              str(meta.get("requirement") or ""),
@@ -3552,7 +3553,11 @@ def submit_by_mention(requirement: str, session_id: str = "default",
         _now = time.time()
         _set_task_fields(meta["task_id"],
                          deadline_at=_now + _limits()["task_timeout_sec"],
-                         metrics_started_at=_now, queued=False)
+                         metrics_started_at=_now, queued=False,
+                         # 【2026-12-04 修正】槽位必须在此刻落库:
+                         #   派单窗按 running_tasks() 的 dev_slot 连 SSE 通道，
+                         #   若等任务线程走到 _run_task_impl 才写，窗口会拿到 0 → 连 sec_0 空通道 → 卡片永远空白。
+                         dev_slot=int(forced))
     except Exception:
         pass
     # 原样派发:把主控回复原文整段送进目标模型窗口（不加系统包装头/槽位号/轮次标记）

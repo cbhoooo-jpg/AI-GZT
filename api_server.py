@@ -1330,6 +1330,23 @@ def _strip_naked_tool_json(text: str) -> str:
 # 用途:切页/断线时SSE增量被丢弃，前端切回后按query据此补齐缺口（记忆库与生成完整，仅前端展示链路丢包）
 SESSION_LAST_OUTPUT = {}
 
+def _sse_frame(payload) -> str:
+    """统一 SSE 帧格式:无论上游传 dict 还是已带 "data: " 的字符串，都只输出一层 data:。
+
+    背景:次级通道实测出现 "data: data: {...}" 双层前缀，各客户端都得自己剥；
+    在出口统一收敛，避免每个新客户端重复踩坑。
+    """
+    if isinstance(payload, str):
+        s = payload
+    else:
+        s = json.dumps(payload, ensure_ascii=False)
+    s = s.replace("\n", "\\n").replace("\r", "\\r")
+    while s.startswith("data:"):
+        s = s[6:] if s.startswith("data: ") else s[5:]
+        s = s.lstrip()
+    return f"data: {s}\n\n"
+
+
 def push_sse_message(session_id: str, data: dict):
     """线程安全的SSE消息推送，支持在子线程中调用，解决TestClient跨事件循环无法唤醒主循环Queue的问题"""
     global global_event_loop
@@ -4185,7 +4202,7 @@ async def chat_stream(session_id: str, request: Request, fast: bool = False):
                     # 前端据此进入"回放期"（期间不做整段重建式合并，保护逐字气泡不被旧落盘内容顶掉）。
                     _begin = json.dumps({"type": "sec_replay_begin", "total": len(_rev)},
                                         ensure_ascii=False).replace('\n', '\\n').replace('\r', '\\r')
-                    yield f"data: {_begin}\n\n"
+                    yield _sse_frame(_begin)
                     # 【回放节奏真实化·重写】按事件类型分速回放（替换原"固定 5ms / 超 300 条压到 1.5s"口径）:
                     #   · ai_output_stream / ai_reasoning / think（逐字正文与思考）→ 18ms/条（≈55 字/秒，接近真人打字节奏）；
                     #   · dispatch / report / ai_output / secondary_summary（结构性节点）→ 5ms/条；
@@ -4228,7 +4245,7 @@ async def chat_stream(session_id: str, request: Request, fast: bool = False):
                             _base = _IV_TEXT if _et in _text_kinds else _IV_META
                             _iv = max(_IV_FLOOR, _base * _scale)
                             _es = json.dumps(_ev, ensure_ascii=False).replace('\n', '\\n').replace('\r', '\\r')
-                            yield f"data: {_es}\n\n"
+                            yield _sse_frame(_es)
                             # 【方案A·回放提速】分发节奏分支:
                             #   · _iv > 0（默认 fast=False）→ 走原有单条 sleep 节奏，观感完全不变；
                             #   · _iv == 0（fast=True）→ 每 50 条 sleep(0)，避免一次性大量 yield 把
@@ -4246,12 +4263,12 @@ async def chat_stream(session_id: str, request: Request, fast: bool = False):
                     for _pd in _pending_live:
                         try:
                             _ps = json.dumps(_pd, ensure_ascii=False).replace('\n', '\\n').replace('\r', '\\r')
-                            yield f"data: {_ps}\n\n"
+                            yield _sse_frame(_ps)
                         except Exception:
                             continue
                     # 【回放节奏真实化·新增】下发"回放结束"标记，前端据此解除保护并做一次最终对齐。
                     _end = json.dumps({"type": "sec_replay_end"}, ensure_ascii=False).replace('\n', '\\n').replace('\r', '\\r')
-                    yield f"data: {_end}\n\n"
+                    yield _sse_frame(_end)
                 elif _snap0 and (_snap0.get("query") or _snap0.get("reasoning") or _snap0.get("output")):
                     # 兼容老会话（本次改动前产生的快照无 events 字段）→ 退回单条 sec_snapshot 补齐
                     _replay = {
@@ -4262,7 +4279,7 @@ async def chat_stream(session_id: str, request: Request, fast: bool = False):
                         "done": bool(_snap0.get("done")),
                     }
                     _rs = json.dumps(_replay, ensure_ascii=False).replace('\n', '\\n').replace('\r', '\\r')
-                    yield f"data: {_rs}\n\n"
+                    yield _sse_frame(_rs)
             except Exception as _re:
                 print(f"[SSE] 次级快照重放失败（已忽略，不影响实时流）: {_re}")
         try:
