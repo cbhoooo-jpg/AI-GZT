@@ -44,15 +44,20 @@ _TAG_MAP = {
     "包含": "contains", "contains": "contains",
     "不包含": "not_contains", "not_contains": "not_contains",
     "计数": "count", "count": "count",
+    "行数≤": "lines_max", "行数<=": "lines_max", "lines_max": "lines_max",
+    "行数≥": "lines_min", "行数>=": "lines_min", "lines_min": "lines_min",
     "行数": "lines", "lines": "lines",
     "一致": "same", "same": "same",
     "无文件": "no_files", "no_files": "no_files",
+    "命令含": "cmd_contains", "命令输出含": "cmd_contains", "cmd_contains": "cmd_contains",
+    "命令不含": "cmd_not_contains", "命令输出不含": "cmd_not_contains", "cmd_not_contains": "cmd_not_contains",
     "命令": "cmd", "cmd": "cmd",
     "人工": "manual", "manual": "manual",
 }
 _TAG_RE = re.compile(
-    r"^(文件|包含|不包含|计数|行数|一致|无文件|命令|人工|file|contains|not_contains|count|lines|same|no_files|cmd|manual)\s*[|｜:：]\s*(.*)$",
-    re.I)
+    r"^(行数≤|行数≥|行数<=|行数>=|命令输出不含|命令输出含|命令不含|命令含|无文件|不包含|计数|行数|一致|文件|包含|命令|人工"
+    r"|lines_max|lines_min|cmd_not_contains|cmd_contains|no_files|not_contains|count|lines|same|file|contains|cmd|manual)"
+    r"\s*[|｜:：]\s*(.*)$", re.I)
 
 
 def parse_assertions(verify_text: str) -> List[Dict[str, Any]]:
@@ -100,6 +105,27 @@ def parse_assertions(verify_text: str) -> List[Dict[str, Any]]:
                                   "expect": expect, "raw": seg})
                     continue
             items.append({"type": "manual", "arg": seg, "raw": seg})
+            continue
+        if kind in ("lines_max", "lines_min"):
+            parts = arg.rsplit("::", 1)
+            if len(parts) == 2:
+                try:
+                    expect = int(parts[1].strip())
+                except (TypeError, ValueError):
+                    expect = None
+                if expect is not None:
+                    items.append({"type": kind, "path": parts[0].strip(),
+                                  "expect": expect, "raw": seg})
+                    continue
+            items.append({"type": "manual", "arg": seg, "raw": seg})
+            continue
+        if kind in ("cmd_contains", "cmd_not_contains"):
+            if "::" in arg:
+                cmd, needle = arg.split("::", 1)
+                items.append({"type": kind, "cmd": cmd.strip(),
+                              "needle": needle.strip(), "raw": seg})
+            else:
+                items.append({"type": "manual", "arg": seg, "raw": seg})
             continue
         if kind == "lines":
             parts = arg.rsplit("::", 1)
@@ -181,7 +207,7 @@ def _run_cmd(cmd: str, cwd: str) -> Dict[str, Any]:
                            capture_output=True, text=True, encoding="utf-8", errors="ignore")
         out = ((r.stdout or "") + (r.stderr or "")).strip()
         tail = out[-600:] if out else ""
-        return {"ok": r.returncode == 0,
+        return {"ok": r.returncode == 0, "rc": r.returncode, "out": out[:20000],
                 "detail": (f"退出码 {r.returncode}" + (f"：{tail}" if tail else ""))}
     except subprocess.TimeoutExpired:
         return {"ok": False, "detail": f"超时（>{_CMD_TIMEOUT}s）"}
@@ -311,6 +337,38 @@ def run(assertions: List[Dict[str, Any]], base_dir: str) -> Dict[str, Any]:
                     except Exception as e:
                         item["ok"] = False
                         item["detail"] = f"扫描失败:{str(e)[:120]}"
+            elif kind in ("lines_max", "lines_min"):
+                p = _resolve(base, a.get("path", ""))
+                expect = int(a.get("expect", 0))
+                if not p or not os.path.isfile(p):
+                    item["ok"] = False
+                    item["detail"] = "文件不存在或路径非法"
+                else:
+                    try:
+                        with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                            n = len(f.read().splitlines())
+                        item["ok"] = (n <= expect) if kind == "lines_max" else (n >= expect)
+                        op = "≤" if kind == "lines_max" else "≥"
+                        item["detail"] = f"实际 {n} 行（要求 {op}{expect}）"
+                    except Exception as e:
+                        item["ok"] = False
+                        item["detail"] = f"读取失败:{str(e)[:120]}"
+            elif kind in ("cmd_contains", "cmd_not_contains"):
+                if not base or not os.path.isdir(base):
+                    item["ok"] = None
+                    item["detail"] = "项目目录不存在，无法执行命令"
+                else:
+                    r = _run_cmd(a.get("cmd", ""), base)
+                    if r.get("ok") is None:
+                        item["ok"] = None
+                        item["detail"] = str(r.get("detail") or "")
+                    else:
+                        needle = str(a.get("needle", ""))
+                        out = str(r.get("out") or "")
+                        hit = bool(needle) and needle in out
+                        item["ok"] = hit if kind == "cmd_contains" else (not hit)
+                        item["detail"] = (f"退出码 {r.get('rc')}；"
+                                          f"{'输出含' if hit else '输出不含'}「{needle[:40]}」")
             elif kind == "cmd":
                 if not base or not os.path.isdir(base):
                     item["ok"] = False

@@ -80,6 +80,26 @@ def main():
     r = one("一致|only-one")
     check("same 缺右值退化为人工", r["skipped"] == 1, r)
 
+    # ---- 第二阶段:比较型行数 + 命令输出 ----
+    r = one("行数≤|主线.md::3")
+    check("lines_max 通过", r["passed"] == 1, r)
+    r = one("行数≤|主线.md::2")
+    check("lines_max 失败", r["failed"] == 1, r)
+    r = one("行数≥|主线.md::3")
+    check("lines_min 通过", r["passed"] == 1, r)
+    r = one("行数≥|主线.md::4")
+    check("lines_min 失败", r["failed"] == 1, r)
+
+    r = one("命令含|echo hello::hello")
+    check("cmd_contains 通过", r["passed"] == 1, r)
+    r = one("命令含|echo hello::world")
+    check("cmd_contains 失败", r["failed"] == 1, r)
+    r = one("命令不含|echo hello::world")
+    check("cmd_not_contains 通过", r["passed"] == 1, r)
+    r = one("命令不含|echo hello::hello")
+    check("cmd_not_contains 失败", r["failed"] == 1, r)
+    r = one("命令含|del x::y")
+    check("非白名单命令退化为人工", r["skipped"] == 1, r)
     print(f"\n合计 PASS={ok} FAIL={fail}")
     return 0 if fail == 0 else 1
 
