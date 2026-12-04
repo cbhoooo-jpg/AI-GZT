@@ -59,6 +59,10 @@ TERMINAL_STATES = ("已闭环", "已驳回", "已中止", "超时中止")
 # 硬终止默认参数（可由 models_config.json 顶层 runtime 节覆盖,不硬编码）
 _DEFAULT_LIMITS = {"max_rework": 2, "task_timeout_sec": 1800, "sub_session_rounds": 6}
 
+# 每次派发给次级模型的固定回报要求（系统侧追加，不占提示词字数预算）
+_REPORT_FOOTER = ("\n\n【系统回报要求】回报正文的最后必须单独一行写 @主控（或 @玲珑），"
+                  "否则系统会判定为「任务中断」并按中止处理。")
+
 # ---------------- 标记头模板（P0:主模型区分"用户说的"与"模型说的"的唯一依据） ----------------
 DISPATCH_HEADER_TPL = "[主控派发|目标:{target}|任务 #{task_id}|轮次 {round_no}/{round_total}]"
 REPORT_HEADER_TPL = "[模型回报|来自:{sender}|任务 #{task_id}|第 {round_no} 轮]"
@@ -3001,7 +3005,9 @@ def _run_task_impl(task_id: str, forced_slot: Optional[int] = None) -> None:
 
         # ---- 1 开发中 ----
         advance(task_id, STATE_DEV_RUNNING, f"派发开发（槽位 {dev_slot}）")
-        dev_prompt = _build_dev_prompt(meta)
+        # 【2026-12-04】系统级回报要求:不占提示词字数，但保证每个角色都被明确要求结尾写 @主控。
+        #   根因:实测 4 个任务干完活却漏写 @玲珑，被中断判定误伤（验收 3/3 仍标已中止）。
+        dev_prompt = _build_dev_prompt(meta) + _REPORT_FOOTER
         # 项目名（物理隔离依据）+ 主控人设名（前缀用），取值失败一律回退，不影响派发
         _proj = str(meta.get("project_name", "") or "")
         _mp = "玲珑"
@@ -3069,7 +3075,7 @@ def _run_task_impl(task_id: str, forced_slot: Optional[int] = None) -> None:
                   f"自动重试 {_attempt}/{_max_rework}")
             try:
                 dev_messages = _build_secondary_messages(
-                    dev_slot, _proj, verifier.retry_prompt(_verify_res, dev_prompt))
+                    dev_slot, _proj, verifier.retry_prompt(_verify_res, dev_prompt) + _REPORT_FOOTER)
             except Exception as _rpe:
                 print(f"[Orchestrator] 重试提示构造失败，停止重试: {_rpe}")
                 break
@@ -3149,6 +3155,24 @@ def _run_task_impl(task_id: str, forced_slot: Optional[int] = None) -> None:
         #   _on_secondary_interrupt 在检测点完成「次级窗口气泡 + @主控 报警」双推送，
         #   此处**不得重复推送**，否则主控会收到两份报警（噪音）。
         _interrupted = bool(_interrupts)
+        # 【2026-12-04 修正】有客观验收且全部通过 → 不按「中断」处理:
+        #   根因:中断判定是「末轮无工具且无 @主控」，但模型常常干完活只是漏写 @玲珑，
+        #   实测 T-3156 验收 3/3 全过却仍被判「已中止」，属误判。
+        #   原则:验收器已证明事实成立时，代码不该再据"少写一句话"推翻结论。
+        _verified_ok = bool(
+            _verify_res and _verify_res.get("total")
+            and _verify_res.get("failed", 0) == 0
+            and _verify_res.get("passed", 0) > 0
+        )
+        if _interrupted and _verified_ok:
+            print(f"[Orchestrator] 任务 #{task_id} 被判中断，但验收 "
+                  f"{_verify_res.get('passed')}/{_verify_res.get('total')} 全过 → 按已完成处理")
+            try:
+                _set_task_fields(task_id, interrupt_overridden=True)
+            except Exception:
+                pass
+            _interrupted = False
+            _interrupts.clear()  # 报警此时已发出、撤不回；这里只保证终态与真实产出一致
         _abnormal = bool(_TC_OPEN in str(dev_report or "")) or _interrupted
         if _interrupted:
             # 已推送过报警 → 只补一条汇总到开发自身窗口，便于回溯本轮为何中止
@@ -3214,6 +3238,7 @@ def _run_task(task_id: str, forced_slot: Optional[int] = None) -> None:
                     verify_total=int(_m.get("verify_total", 0) or 0),
                     verify_passed=int(_m.get("verify_passed", 0) or 0),
                     verify_failed=int(_m.get("verify_failed", 0) or 0),
+                    interrupt_overridden=bool(_m.get("interrupt_overridden", False)),
                     wall_ms=int((time.time() - _t0) * 1000),
                 )
             except Exception as _me:
