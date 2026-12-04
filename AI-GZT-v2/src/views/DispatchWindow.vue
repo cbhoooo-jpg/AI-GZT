@@ -16,7 +16,7 @@
           <span class="dw-card-title">#{{ t.gen }} · {{ t.persona || ('槽' + t.slot) }} · {{ t.project }}</span>
           <span class="dw-card-state">{{ stateText(t) }}</span>
         </div>
-        <div class="dw-card-body">
+        <div class="dw-card-body" :ref="(el) => setCardBody(t.gen, el)">
           <div
             v-for="(m, i) in t.messages"
             :key="m.uid || i"
@@ -131,6 +131,34 @@ function scrollBottom(): void {
   })
 }
 
+/** 每张卡的内容容器（按 gen 存），用于卡片内自动贴底 */
+const cardBodies: Record<string, HTMLElement | null> = {}
+function setCardBody(gen: string, el: unknown): void {
+  cardBodies[gen] = (el as HTMLElement) || null
+}
+
+/** 是否已经停在底部附近（若用户手动上翻看历史，就不要把他拽回来） */
+function nearBottom(el: HTMLElement): boolean {
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 48
+}
+
+/** 卡片内贴底 + 外层列表贴底（各自独立判断，尊重手动滚动） */
+function stickToBottom(gen?: string): void {
+  nextTick(() => {
+    const outer = listRef.value
+    if (outer && nearBottom(outer)) outer.scrollTop = outer.scrollHeight
+    if (gen) {
+      const inner = cardBodies[gen]
+      if (inner && nearBottom(inner)) inner.scrollTop = inner.scrollHeight
+    } else {
+      for (const g of order.value) {
+        const inner = cardBodies[g]
+        if (inner && nearBottom(inner)) inner.scrollTop = inner.scrollHeight
+      }
+    }
+  })
+}
+
 function scheduleHideIfIdle(): void {
   if (orderedTasks.value.length > 0) return
   if (hideTimer !== null) window.clearTimeout(hideTimer)
@@ -151,7 +179,7 @@ function removeTask(gen: string): void {
   for (const s of Object.keys(activeBySlot)) {
     if (activeBySlot[Number(s)] === gen) delete activeBySlot[Number(s)]
   }
-  scrollBottom()
+  stickToBottom()
 }
 
 function trimCards(): void {
@@ -172,6 +200,7 @@ function ensureTask(gen: string, slot: number, project: string, persona: string,
     tasks.value[gen] = t
     order.value.push(gen)
     trimCards()
+    stickToBottom(gen)
     notifyShow()
   }
   return t
@@ -186,7 +215,7 @@ function appendMsg(t: DwTask, type: string, content: string, stream = false): vo
     t.messages.push({ type, content, uid: genUid() })
   }
   t.updatedAt = Date.now()
-  scrollBottom()
+  stickToBottom(t.gen)
 }
 
 function openChannel(t: DwTask): void {
