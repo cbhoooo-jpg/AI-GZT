@@ -1457,6 +1457,18 @@ if __name__ == "__main__":
             #   把旧任务 report（sec_2_x）与活跃窗口（sec_3_x）判为不同窗口 → 误关新窗口 → 破坏上轮 V3。
             #   故本轮为无损加强:记录 + 日志，判定结果与上轮完全一致（防吞窗能力零退化）。
             _dispatch_active_win = [0, '']
+            # 【2026-12-04 B 方案·派单窗多卡】window_mode:
+            #   multi（默认）:窗内按任务堆卡，由前端在"全部任务收口"后发 local://dispatch-hide 统一隐藏；
+            #                  Python 不再按单条 report 隐藏（否则第一张卡完成就会关窗）。
+            #   single         :回退到旧行为（收到 report 即隐藏）。
+            try:
+                import json as _json_dw
+                with open(os.path.join(_BASE_DIR, "config.json"), "r", encoding="utf-8") as _f_dw:
+                    _dw_cfg = (_json_dw.load(_f_dw) or {}).get("dispatch") or {}
+                _dispatch_multi_mode = [str(_dw_cfg.get("window_mode") or "multi").lower() != "single"]
+            except Exception:
+                _dispatch_multi_mode = [True]
+            print(f"[FLOAT-DISPATCH] 派单窗模式:{'multi(多卡)' if _dispatch_multi_mode[0] else 'single(单窗)'}", flush=True)
 
             class DispatchWebPage(_DW_PAGE_CLS):
                 def createWindow(self, window_type):
@@ -1475,6 +1487,15 @@ if __name__ == "__main__":
                     # 零依赖（不需要 qwebchannel.js），与 main.py 既有 local://open-ai-workbench 同款拦截范式。
                     try:
                         _u = url.toString()
+                        # 【2026-12-04 多卡模式】前端在"全部任务收口"后发 hide 协议统一隐藏
+                        if _u.startswith('local://dispatch-hide') or _u.startswith('ai-gzt-dispatch://hide'):
+                            try:
+                                from PySide6.QtCore import QTimer as _QTimer_h
+                                _QTimer_h.singleShot(0, _dispatch_bridge._on_hide)
+                                print("[FLOAT-DISPATCH] 📪 前端请求隐藏窗口（全部任务已收口）", flush=True)
+                            except Exception as _e_h:
+                                print(f"[FLOAT-DISPATCH] ⚠️ 隐藏窗口失败: {_e_h}", flush=True)
+                            return False
                         # 【FLOAT-006】双协议命中:local://dispatch-notify（主，项目已验证可行）
                         #                    + ai-gzt-dispatch://notify（兜底，P1 原路径，兼容保留）
                         if _u.startswith('local://dispatch-notify') or _u.startswith('ai-gzt-dispatch://'):
@@ -1748,7 +1769,12 @@ if __name__ == "__main__":
                                 #   · 正常派单流程:代次天然一致 → 行为与改动前完全一致（V4 零回归）。
                                 _rgen = str(data.get("gen") or "")
                                 _agen = str(_dispatch_active_gen[0] or "")
-                                if _rgen and _agen and _rgen != _agen:
+                                if _dispatch_multi_mode[0]:
+                                    # 多卡模式:单条 report 不关窗，等前端确认"全部任务收口"后
+                                    # 发 local://dispatch-hide 统一隐藏。
+                                    print(f"[FLOAT-DISPATCH] 多卡模式:收到 gen={_rgen or '-'} 的收尾，"
+                                          f"保留窗口（等前端统一收口）", flush=True)
+                                elif _rgen and _agen and _rgen != _agen:
                                     # 【2026-10-26 无损加强】日志带上活跃窗口 slot/project，便于真机定位
                                     #   （判定结果与上轮完全一致:仍只按代次跳过 hide，不因槽位差异多关一次）
                                     print(f"[FLOAT-DISPATCH] 🛡️ [Python·进程内] 旧代次收尾已跳过隐藏:"

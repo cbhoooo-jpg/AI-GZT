@@ -606,45 +606,118 @@ _SERVER_PORT: int = 0
 _EVENT_LOOP_THREAD_ID: int = 0
 
 
-def wake_main(text: str, sender: str = "", task_id: str = "") -> None:
-    """次级 @主控 → 唤醒主控模型跑一轮（把回报作为"一条用户提交"打进 /api/chat 主链路）
+# ---- B:回报合并队列（主控回合串行 + 5 秒合并窗口，2026-12-04） ----
+_WAKE_QUEUE: Dict[str, list] = {}
+_WAKE_LOCK = threading.Lock()
+_WAKE_WORKERS: Dict[str, threading.Thread] = {}
 
-    - 复用 scheduler_manager 现成 HTTP 自调用范式（同 /api/chat 自调用写法，端口动态读取）;
-    - 上下文与人手对话天然同源: /api/chat 内部走 load_global_history + 全链路装配，
-      且 append_main_context 已把本回报写入同一历史文件 → 主控看到的视图与人手一致;
-    - session_id 用主会话 "default"（与前端主控页一致，前端能在主控页看到唤醒交互）;
-    - 无兜底: 调用失败仅打印，不重试、不降级（按用户口径:测试期能立刻发现链路断开）;
-    - 来源标识: 保持现状 header 口径 "[来自{sender}|任务 #{task_id}]"，拼在 query 前，
-      不新增字段、不改存历史逻辑（零侵入）。
+# 主控回合锁:同一会话同时只允许一轮 /api/chat 在跑（用户消息与回报唤醒共用）
+_MAIN_TURN_LOCKS: Dict[str, Any] = {}
+_MAIN_TURN_LOCKS_GUARD = threading.Lock()
+
+
+def _get_main_turn_lock(session_id: str):
+    key = str(session_id or "default")
+    with _MAIN_TURN_LOCKS_GUARD:
+        lk = _MAIN_TURN_LOCKS.get(key)
+        if lk is None:
+            lk = asyncio.Lock()
+            _MAIN_TURN_LOCKS[key] = lk
+        return lk
+
+
+def _wake_merge_seconds() -> int:
+    """合并窗口秒数（默认 5，可由 config.dispatch.wake_merge_seconds 覆盖）。"""
+    try:
+        v = (load_config().get("dispatch") or {}).get("wake_merge_seconds", 5)
+        return max(1, min(60, int(v)))
+    except Exception:
+        return 5
+
+
+def _format_wake_batch(batch: list) -> str:
+    """把一批回报合成一条提交:单条保持原格式，多条用汇总格式。"""
+    if not batch:
+        return ""
+    if len(batch) == 1:
+        it = batch[0]
+        head = f"[来自{it['sender']}|任务 #{it['task_id']}]" if (it['sender'] or it['task_id']) else ""
+        return (head + "\n\n" + it["text"]) if head else it["text"]
+    lines = [f"【任务回报汇总·{len(batch)} 条】"]
+    for i, it in enumerate(batch, 1):
+        lines.append(f"（{i}）来自{it['sender']}｜任务 #{it['task_id']}")
+        lines.append(str(it["text"])[:2000])
+    return "\n".join(lines)[:8000]
+
+
+def _enqueue_main_wake(text: str, sender: str = "", task_id: str = "",
+                       session_id: str = "default") -> None:
+    """回报进队列（不直接唤醒）:由 worker 在合并窗口后统一提交。"""
+    body = str(text or "").strip()
+    if not body:
+        return
+    key = str(session_id or "default")
+    with _WAKE_LOCK:
+        q = _WAKE_QUEUE.setdefault(key, [])
+        if task_id:
+            # 同一任务只留最新一条，避免多次 report 堆成噪音
+            q[:] = [it for it in q if it.get("task_id") != str(task_id)]
+        q.append({"text": body, "sender": str(sender or ""),
+                  "task_id": str(task_id or ""), "ts": time.time()})
+        t = _WAKE_WORKERS.get(key)
+        if t is None or not t.is_alive():
+            t = threading.Thread(target=_wake_worker, args=(key,), daemon=True, name=f"wake-{key}")
+            _WAKE_WORKERS[key] = t
+            t.start()
+
+
+def _wake_worker(session_id: str) -> None:
+    """等待合并窗口 → 取一批 → 自调用 /api/chat（由回合锁保证不与用户消息并发）。"""
+    time.sleep(_wake_merge_seconds())
+    while True:
+        with _WAKE_LOCK:
+            batch = _WAKE_QUEUE.get(session_id) or []
+            _WAKE_QUEUE[session_id] = []
+        if not batch:
+            with _WAKE_LOCK:
+                if not (_WAKE_QUEUE.get(session_id) or []):
+                    _WAKE_WORKERS.pop(session_id, None)
+                    return
+            continue
+        port = int(_SERVER_PORT or 0)
+        if port <= 0:
+            print("[Wake] 端口未注入，丢弃本批回报")
+            return
+        query = _format_wake_batch(batch)
+        try:
+            import httpx
+            httpx.post(
+                f"http://127.0.0.1:{port}/api/chat",
+                json={"query": query, "session_id": session_id, "attachments": []},
+                timeout=300,
+            )
+            print(f"[Wake] 已提交回报汇总 {len(batch)} 条（合并窗口 {_wake_merge_seconds()}s）", flush=True)
+        except Exception as e:
+            print(f"[Wake] 回报汇总唤醒失败: {e}")
+
+
+def wake_main(text: str, sender: str = "", task_id: str = "") -> None:
+    """次级 @主控 → 唤醒主控模型跑一轮
+
+    【2026-12-04 B 方案改动】不再直接 httpx 自调用，而是进「回报合并队列」:
+      1. 同一会话的主控回合由 asyncio 锁串行，回报不会和用户消息并发跑两轮;
+      2. 5 秒窗口内到达的多条回报合并成一条，主控只多跑一轮;
+      3. 用户消息不抢占，等当前回合结束后自然轮到。
     """
     body = str(text or "").strip()
     if not body:
         return
-    # 【防自唤醒死锁】本函数是同步 httpx 自调用 /api/chat（timeout=300），
-    #   只能在后台线程里调用；若当前线程就是事件循环线程，直接拒绝，
-    #   否则会把整个服务卡死到超时（2026-12-04 实测事故）。
+    # 【防自唤醒死锁】只能在后台线程里调用；事件循环线程内直接拒绝。
     if _EVENT_LOOP_THREAD_ID and threading.get_ident() == _EVENT_LOOP_THREAD_ID:
         print("[Wake] 拒绝在事件循环线程内唤醒主控（会死锁）")
         return
-    port = int(_SERVER_PORT or 0)
-    if port <= 0:
-        print("[Wake] 唤醒主控失败:端口未注入（服务尚未启动?）")
-        return
-    header = f"[来自{sender}|任务 #{task_id}]" if (sender or task_id) else ""
-    query = f"{header}\n\n{body}" if header else body
-    try:
-        import httpx
-        httpx.post(
-            f"http://127.0.0.1:{port}/api/chat",
-            json={
-                "query": query,
-                "session_id": "default",
-                "attachments": [],
-            },
-            timeout=300,
-        )
-    except Exception as e:
-        print(f"[Wake] 唤醒主控失败: {e}")
+    # 端口未注入时仍入队，worker 会等到端口可用或丢弃并打日志
+    _enqueue_main_wake(body, sender, task_id, "default")
 
 # 检测端口是否被占用
 def is_port_used(port: int) -> bool:
@@ -2005,6 +2078,19 @@ system_prompt: str = """你是资深全栈开发工程师，一个严谨的分�
 # 兼容原有对话接口，保证工作台内聊天功能正常
 @app.post("/api/chat")
 async def chat(req: ChatRequest):
+    """主控回合入口（B 方案 2026-12-04）:同一会话串行执行。
+
+    用户消息与「次级回报唤醒」共用同一把会话锁:
+    - 回报唤醒由 _wake_worker 在后台线程发起，若当前有回合在跑会排队等待;
+    - 用户消息不抢占，等当前回合结束后自然轮到（按用户拍板口径）。
+    这样从根上消除"两个主控回合并发执行"导致的双派发/历史交错。
+    """
+    _lk = _get_main_turn_lock(req.session_id)
+    async with _lk:
+        return await _chat_impl(req)
+
+
+async def _chat_impl(req: ChatRequest):
     global CURRENT_PROJECT
     # 【PERF-002 阶段二·返工】原此处局部 import asyncio 冗余（全局 L15 已导入），已删除，避免 symtable 误报 is_local=True
     # ⚠️ 工具清单同步提醒（新增工具必须同步，缺一处即故障）
