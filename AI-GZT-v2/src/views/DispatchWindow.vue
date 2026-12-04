@@ -87,11 +87,15 @@ function genUid(): string {
   return 'dw_' + Date.now().toString(36) + '_' + _uidSeq
 }
 
-/** 剥掉 SSE 帧可能残留的 `data:` 前缀（后端部分通道会带），否则 JSON.parse 全失败 → 卡片空白 */
+/** 剥掉 SSE 帧可能残留的 `data:` 前缀（后端部分通道路径会双重包装 → 循环剥到底） */
 function stripDataPrefix(raw: string): string {
-  let s = String(raw ?? '')
-  if (s.startsWith('data:')) s = s.slice(s.startsWith('data: ') ? 6 : 5)
-  return s.trim()
+  let s = String(raw ?? '').trim()
+  let guard = 0
+  while (s.startsWith('data:') && guard < 6) {
+    s = s.slice(s.startsWith('data: ') ? 6 : 5).trim()
+    guard += 1
+  }
+  return s
 }
 function stateText(t: DwTask): string {
   if (t.state === 'queued') return '排队中'
