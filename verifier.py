@@ -5,10 +5,15 @@
 
     验收:文件|src/a.py; 包含|src/a.py::def main; 命令|python -m pytest -q; 人工|按钮文案
 
-- `文件|路径`        文件存在（路径相对项目根）
-- `包含|路径::文本`  文件内容包含指定文本
-- `命令|命令`        退出码为 0 视为通过（走白名单，禁 shell 元字符）
-- `人工|说明`        代码判不了，留给审查/用户（记为 skipped，不算失败）
+- `文件|路径`            文件存在（路径相对项目根）
+- `包含|路径::文本`      文件内容包含指定文本
+- `不包含|路径::文本`    文件存在且**不含**该文本（"只改原行不新增"类断言）
+- `计数|路径::文本::N`   文本在文件中出现 **N 次**（N=0 即"清零/无命中"）
+- `行数|路径::N`         文件行数等于 N（"行数不变/仅 +1"类断言）
+- `一致|路径A::路径B`    两文件内容一致（忽略换行符差异；"归档件与源一致"）
+- `无文件|目录::通配`    目录下无匹配文件（如 `无文件|.::*.bak`，"无残留"）
+- `命令|命令`            退出码为 0 视为通过（走白名单，禁 shell 元字符）
+- `人工|说明`            代码判不了，留给审查/用户（记为 skipped，不算失败）
 
 设计原则（与"代码不代判闭环"的口径一致）:
 - 代码只判**事实**（存在/包含/退出码），不判质量与意图；
@@ -17,6 +22,7 @@
 - 全部异常吞掉，验收失败不抛，只把结论交给上层决定是否重试。
 """
 
+import glob as _glob
 import os
 import re
 import subprocess
@@ -36,10 +42,17 @@ _CMD_TIMEOUT = 120
 _TAG_MAP = {
     "文件": "file", "file": "file",
     "包含": "contains", "contains": "contains",
+    "不包含": "not_contains", "not_contains": "not_contains",
+    "计数": "count", "count": "count",
+    "行数": "lines", "lines": "lines",
+    "一致": "same", "same": "same",
+    "无文件": "no_files", "no_files": "no_files",
     "命令": "cmd", "cmd": "cmd",
     "人工": "manual", "manual": "manual",
 }
-_TAG_RE = re.compile(r"^(文件|包含|命令|人工|file|contains|cmd|manual)\s*[|｜:：]\s*(.*)$", re.I)
+_TAG_RE = re.compile(
+    r"^(文件|包含|不包含|计数|行数|一致|无文件|命令|人工|file|contains|not_contains|count|lines|same|no_files|cmd|manual)\s*[|｜:：]\s*(.*)$",
+    re.I)
 
 
 def parse_assertions(verify_text: str) -> List[Dict[str, Any]]:
@@ -65,6 +78,58 @@ def parse_assertions(verify_text: str) -> List[Dict[str, Any]]:
                               "needle": needle.strip(), "raw": seg})
             else:
                 items.append({"type": "manual", "arg": seg, "raw": seg})
+            continue
+        if kind == "not_contains":
+            if "::" in arg:
+                path, needle = arg.split("::", 1)
+                items.append({"type": "not_contains", "path": path.strip(),
+                              "needle": needle.strip(), "raw": seg})
+            else:
+                items.append({"type": "manual", "arg": seg, "raw": seg})
+            continue
+        if kind == "count":
+            parts = arg.split("::")
+            if len(parts) >= 3:
+                try:
+                    expect = int(parts[-1].strip())
+                except (TypeError, ValueError):
+                    expect = None
+                if expect is not None:
+                    items.append({"type": "count", "path": parts[0].strip(),
+                                  "needle": "::".join(parts[1:-1]).strip(),
+                                  "expect": expect, "raw": seg})
+                    continue
+            items.append({"type": "manual", "arg": seg, "raw": seg})
+            continue
+        if kind == "lines":
+            parts = arg.rsplit("::", 1)
+            if len(parts) == 2:
+                try:
+                    expect = int(parts[1].strip())
+                except (TypeError, ValueError):
+                    expect = None
+                if expect is not None:
+                    items.append({"type": "lines", "path": parts[0].strip(),
+                                  "expect": expect, "raw": seg})
+                    continue
+            items.append({"type": "manual", "arg": seg, "raw": seg})
+            continue
+        if kind == "same":
+            if "::" in arg:
+                left, right = arg.split("::", 1)
+                items.append({"type": "same", "left": left.strip(),
+                              "right": right.strip(), "raw": seg})
+            else:
+                items.append({"type": "manual", "arg": seg, "raw": seg})
+            continue
+        if kind == "no_files":
+            if "::" in arg:
+                where, pattern = arg.split("::", 1)
+                items.append({"type": "no_files", "dir": where.strip(),
+                              "pattern": pattern.strip() or "*", "raw": seg})
+            else:
+                items.append({"type": "no_files", "dir": arg.strip(),
+                              "pattern": "*", "raw": seg})
             continue
         if kind == "file":
             items.append({"type": "file", "path": arg, "raw": seg})
@@ -160,6 +225,92 @@ def run(assertions: List[Dict[str, Any]], base_dir: str) -> Dict[str, Any]:
                     except Exception as e:
                         item["ok"] = False
                         item["detail"] = f"读取失败:{str(e)[:120]}"
+            elif kind == "not_contains":
+                p = _resolve(base, a.get("path", ""))
+                needle = str(a.get("needle", ""))
+                if not p or not os.path.isfile(p):
+                    item["ok"] = False
+                    item["detail"] = "文件不存在或路径非法"
+                elif not needle:
+                    item["ok"] = None
+                    item["detail"] = "未给文本"
+                else:
+                    try:
+                        with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                            content = f.read()
+                        item["ok"] = needle not in content
+                        item["detail"] = "未出现（通过）" if item["ok"] else f"仍出现:{needle[:60]}"
+                    except Exception as e:
+                        item["ok"] = False
+                        item["detail"] = f"读取失败:{str(e)[:120]}"
+            elif kind == "count":
+                p = _resolve(base, a.get("path", ""))
+                needle = str(a.get("needle", ""))
+                expect = int(a.get("expect", 0))
+                if not p or not os.path.isfile(p):
+                    item["ok"] = False
+                    item["detail"] = "文件不存在或路径非法"
+                elif not needle:
+                    item["ok"] = None
+                    item["detail"] = "未给计数文本"
+                else:
+                    try:
+                        with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                            content = f.read()
+                        actual = content.count(needle)
+                        item["ok"] = actual == expect
+                        item["detail"] = f"实际出现 {actual} 次（期望 {expect}）"
+                    except Exception as e:
+                        item["ok"] = False
+                        item["detail"] = f"读取失败:{str(e)[:120]}"
+            elif kind == "lines":
+                p = _resolve(base, a.get("path", ""))
+                expect = int(a.get("expect", 0))
+                if not p or not os.path.isfile(p):
+                    item["ok"] = False
+                    item["detail"] = "文件不存在或路径非法"
+                else:
+                    try:
+                        with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                            n = len(f.read().splitlines())
+                        item["ok"] = n == expect
+                        item["detail"] = f"实际 {n} 行（期望 {expect}）"
+                    except Exception as e:
+                        item["ok"] = False
+                        item["detail"] = f"读取失败:{str(e)[:120]}"
+            elif kind == "same":
+                pl = _resolve(base, a.get("left", ""))
+                pr = _resolve(base, a.get("right", ""))
+                if not pl or not pr or not (os.path.isfile(pl) and os.path.isfile(pr)):
+                    item["ok"] = False
+                    item["detail"] = "一方文件不存在或路径非法"
+                else:
+                    try:
+                        def _read_norm(fp):
+                            with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                                return f.read().replace("\r\n", "\n").replace("\r", "\n").strip()
+                        item["ok"] = _read_norm(pl) == _read_norm(pr)
+                        item["detail"] = "一致" if item["ok"] else "内容存在差异"
+                    except Exception as e:
+                        item["ok"] = False
+                        item["detail"] = f"读取失败:{str(e)[:120]}"
+            elif kind == "no_files":
+                d = _resolve(base, a.get("dir", "") or ".")
+                pattern = str(a.get("pattern") or "*")
+                if not d or not os.path.isdir(d):
+                    item["ok"] = False
+                    item["detail"] = "目录不存在或路径非法"
+                else:
+                    try:
+                        hits = [m for m in _glob.glob(os.path.join(d, pattern), recursive=True)
+                                if os.path.isfile(m)]
+                        item["ok"] = not hits
+                        item["detail"] = ("无匹配文件（通过）" if not hits
+                                          else f"命中 {len(hits)} 个:" + ", ".join(
+                                              os.path.basename(x) for x in hits[:5]))
+                    except Exception as e:
+                        item["ok"] = False
+                        item["detail"] = f"扫描失败:{str(e)[:120]}"
             elif kind == "cmd":
                 if not base or not os.path.isdir(base):
                     item["ok"] = False
