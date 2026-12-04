@@ -1124,9 +1124,16 @@ def _strip_naked_tool_json(text: str) -> str:
         # 约束1b（T-1572）:候选起点同行之前若是「参数名:值」形态（冒号前不含中文），说明该对象是
         #   参数行内的 JSON 值而非裸工具调用对象 → 跳过不删（防 T-1569 补全后参数值含模板版本字段被误剥）；
         #   已知标记前缀（如「工具执行结果:」「🔹 指令N执行结果:」）不属参数行，仍照常剥离。
-        _pfx = out[out.rfind("\n", 0, start if start >= 0 else 0) + 1:start] if start >= 0 else ""
+        # 【2026-12-04 修正】原实现要求「{」与字段同行，导致 L2698 写入的缩进版裸 JSON
+        #   （{ 换行 两个空格 "__template_version": …）整块漏剥并原样派发给次级模型。
+        #   现允许「{ 与字段之间只有空白（含换行）」，但必须同时满足工具调用签名
+        #   （含 "name" 且含 "parameters"/"arguments"），避免误删正文里的普通 JSON。
+        _pfx = out[out.rfind("\n", 0, start) + 1:start] if start >= 0 else ""
         _is_param_line = (":" in _pfx or "\uFF1A" in _pfx) and not _TAG_PFX_RE.match(_pfx)
-        if start < 0 or "\n" in out[start:pos] or (pos - start) > 200 or _is_param_line:
+        _between = out[start + 1:pos] if start >= 0 else ""
+        _same_line = start >= 0 and "\n" not in _between
+        _ws_only = start >= 0 and _between.strip() == ""
+        if start < 0 or (pos - start) > 200 or _is_param_line or not (_same_line or _ws_only):
             search_from = pos + len(key)
             continue
         depth = 0
@@ -1161,6 +1168,14 @@ def _strip_naked_tool_json(text: str) -> str:
         if ("【第" in segment and "轮交互】" in segment) or "工具执行结果" in segment:
             search_from = pos + len(key)
             continue
+        # 约束4（2026-12-04）:跨行候选必须带工具调用签名（name + parameters/arguments），
+        #   否则可能只是正文里恰好提到模板版本字段的普通 JSON → 跳过不删。
+        if not _same_line:
+            _has_name = '"name"' in segment
+            _has_params = ('"parameters"' in segment) or ('"arguments"' in segment)
+            if not (_has_name and _has_params):
+                search_from = pos + len(key)
+                continue
         out = out[:start] + out[end:]
         search_from = start   # 删除成功后从删除点继续搜索后续残留
     while "\n\n\n" in out:
