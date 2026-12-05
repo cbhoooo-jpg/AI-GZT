@@ -253,11 +253,14 @@ async function pollActive(): Promise<void> {
         openChannel(t)
       }
     }
+    // 页面不可见时浏览器会节流 setTimeout → 直接从列表移除，不靠延时
+    const hiddenNow = typeof document !== 'undefined' && document.visibilityState === 'hidden'
     for (const g of order.value.slice()) {
       const t = tasks.value[g]
       if (t && !live.has(g) && (t.state === 'running' || t.state === 'queued')) {
         t.state = 'done'
         if (t.closeTimer !== null) window.clearTimeout(t.closeTimer)
+        if (hiddenNow) { removeTask(g); continue }
         t.closeTimer = window.setTimeout(() => removeTask(g), KEEP_DONE_MS)
       }
     }

@@ -1664,6 +1664,54 @@ if __name__ == "__main__":
                 # 【FLOAT-014】把隐藏函数挂到信号桥:后台线程只 emit 信号，真正 hide 在主线程槽 _on_hide 内执行
                 _dispatch_bridge._hide_fn = _hide_dispatch_window
 
+                # 【2026-12-05 兜底收口】前端定时器在窗口不聚焦/系统空闲时会被浏览器节流（1次/分钟甚至冻结），
+                #   导致"任务已结束、主控也没再派发，但卡片不删、派单窗一直挂着"。
+                #   这里用 Qt 主线程定时器兜底:连续 2 次(约4s)无运行/排队任务、且窗口已显示 >6s,就主动隐藏。
+                try:
+                    from PySide6.QtCore import QTimer as _QTimerIdle
+                    import time as _time_idle
+                    _dw_idle_state = {"visible": False, "shown_at": 0.0, "empty_ticks": 0}
+
+                    def _dw_idle_tick():
+                        try:
+                            if not dispatch_window.isVisible():
+                                _dw_idle_state["visible"] = False
+                                return
+                            if not _dw_idle_state["visible"]:
+                                _dw_idle_state["visible"] = True
+                                _dw_idle_state["shown_at"] = _time_idle.time()
+                                _dw_idle_state["empty_ticks"] = 0
+                                return
+                            if not _dispatch_multi_mode[0]:
+                                return
+                            try:
+                                import orchestrator as _orch_idle
+                                busy = bool(_orch_idle.running_tasks())
+                            except Exception:
+                                return
+                            if busy:
+                                _dw_idle_state["empty_ticks"] = 0
+                                return
+                            _dw_idle_state["empty_ticks"] += 1
+                            if (_dw_idle_state["empty_ticks"] >= 2
+                                    and (_time_idle.time() - _dw_idle_state["shown_at"]) > 6):
+                                print("[FLOAT-DISPATCH] ⏱️ [Python] 无进行中任务，主动收口派单窗", flush=True)
+                                try:
+                                    _dispatch_bridge._on_hide()
+                                except Exception:
+                                    dispatch_window.hide()
+                                _dw_idle_state["visible"] = False
+                                _dw_idle_state["empty_ticks"] = 0
+                        except Exception as _e_idle:
+                            print(f"[FLOAT-DISPATCH] ⚠️ 空闲收口检查异常: {_e_idle}", flush=True)
+
+                    _dw_idle_timer = _QTimerIdle(dispatch_window)
+                    _dw_idle_timer.timeout.connect(_dw_idle_tick)
+                    _dw_idle_timer.start(2000)
+                    print("[FLOAT-DISPATCH] ⏱️ Python 侧空闲收口定时器已启动（2s 检查）", flush=True)
+                except Exception as _e_timer:
+                    print(f"[FLOAT-DISPATCH] ⚠️ 空闲收口定时器启动失败: {_e_timer}", flush=True)
+
                 def _python_dispatch_subscriber():
                     """后台守护线程:常驻订阅 sec_dispatch_signal，异常自动重连（不静默）。"""
                     import json as _json
