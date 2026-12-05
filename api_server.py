@@ -4074,7 +4074,7 @@ async def _chat_impl(req: ChatRequest):
                     try:
                         _disp2 = _orch.submit_by_mention(
                             _req2, req.session_id, forced_slot=_s2,
-                            project_name=current_project_name, card=_cc,
+                            project_name=(str(_cc.get("project") or "").strip() or current_project_name), card=_cc,
                             main_turns=_turns_multi, payload_len=len(_req2))
                         print(f"[Dispatch] 多单派发 #{_ci}: slot={_s2} 角色={_asg} "
                               f"任务={(_disp2 or {}).get('task_id')} 排队={(_disp2 or {}).get('queued')}")
@@ -4114,14 +4114,29 @@ async def _chat_impl(req: ChatRequest):
                 # 【P2·根因修复】投递净化版文本（不含轮次标记与工具调用原文块），避免次级被主控中间态污染
                 if _card is None:
                     # 【B1】任务单缺失:仍按旧链路派发（不阻断），只留痕 + 计数。
-                    # ⚠️ 严禁在此调用 push_secondary_to_main / wake_main:
-                    #   本函数运行在 uvicorn 事件循环线程，而 wake_main 是同步 httpx 自调用 /api/chat
-                    #   （timeout=300），会占住事件循环导致自调用永远排不上 → 整个工作台卡死。
+                    # 【2026-12-05】先尝试自动补一张"最小任务单":从文本里识别"写入/生成 + 路径"，
+                    #   生成 文件|/目录| 断言，让旧链路派发也至少有客观验收（识别不到则保持原样）。
+                    _auto_card = None
                     try:
-                        add_operation_log("编排", f"派发缺少【派发】任务单，已按旧链路执行（slot={_slot}）", "warn")
+                        _auto_card = task_card.auto_card_from_text(_payload) if task_card is not None else None
                     except Exception:
-                        pass
-                    print(f"[Dispatch] 缺少任务单，按旧链路派发 slot={_slot}（仅留痕，不唤醒主控）")
+                        _auto_card = None
+                    if _auto_card:
+                        _card = _auto_card
+                        try:
+                            add_operation_log("编排", f"旧链路派发已自动补最小验收：{_auto_card.get('verify')}", "info")
+                        except Exception:
+                            pass
+                        print(f"[Dispatch] 旧链路派发，自动补最小验收: {_auto_card.get('verify')}")
+                    else:
+                        # ⚠️ 严禁在此调用 push_secondary_to_main / wake_main:
+                        #   本函数运行在 uvicorn 事件循环线程，而 wake_main 是同步 httpx 自调用 /api/chat
+                        #   （timeout=300），会占住事件循环导致自调用永远排不上 → 整个工作台卡死。
+                        try:
+                            add_operation_log("编排", f"派发缺少【派发】任务单，已按旧链路执行（slot={_slot}）", "warn")
+                        except Exception:
+                            pass
+                        print(f"[Dispatch] 缺少任务单，按旧链路派发 slot={_slot}（仅留痕，不唤醒主控）")
                 # 【B1 修正 2026-12-04】快车道只约束「流程环节」，不禁止「角色身份」:
                 #   排查/小改可以派给审查或文档作为执行者（例:让审查岗回报其任务状态），
                 #   之前的角色硬拦截把这类合法派发整条丢掉，属设计错误，已取消。
@@ -4139,8 +4154,11 @@ async def _chat_impl(req: ChatRequest):
                         pass
                 # 【B2】带走"派发前问了几轮"，用于确认预算度量；取完清零
                 _turns_before = int(_MAIN_TURNS_SINCE_DISPATCH.pop(req.session_id, 0) or 0)
+                # 【2026-12-05】跨项目派发:任务单写了「项目:xxx」就按目标项目归属，否则用当前项目
+                _task_project = (str((_card or {}).get("project") or "").strip()
+                                 or current_project_name)
                 _disp = _orch.submit_by_mention(_payload, req.session_id, forced_slot=_slot,
-                                                project_name=current_project_name, card=_card,
+                                                project_name=_task_project, card=_card,
                                                 main_turns=_turns_before,
                                                 payload_len=len(_payload))
                 _dispatched = True

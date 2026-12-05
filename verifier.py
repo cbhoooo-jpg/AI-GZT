@@ -41,6 +41,7 @@ _CMD_TIMEOUT = 120
 
 _TAG_MAP = {
     "文件": "file", "file": "file",
+    "目录": "dir", "文件夹": "dir", "dir": "dir",
     "包含": "contains", "contains": "contains",
     "不包含": "not_contains", "not_contains": "not_contains",
     "计数": "count", "count": "count",
@@ -55,8 +56,8 @@ _TAG_MAP = {
     "人工": "manual", "manual": "manual",
 }
 _TAG_RE = re.compile(
-    r"^(行数≤|行数≥|行数<=|行数>=|命令输出不含|命令输出含|命令不含|命令含|无文件|不包含|计数|行数|一致|文件|包含|命令|人工"
-    r"|lines_max|lines_min|cmd_not_contains|cmd_contains|no_files|not_contains|count|lines|same|file|contains|cmd|manual)"
+    r"^(行数≤|行数≥|行数<=|行数>=|命令输出不含|命令输出含|命令不含|命令含|无文件|不包含|计数|行数|一致|文件|目录|文件夹|包含|命令|人工"
+    r"|lines_max|lines_min|cmd_not_contains|cmd_contains|no_files|not_contains|count|lines|same|file|dir|contains|cmd|manual)"
     r"\s*[|｜:：]\s*(.*)$", re.I)
 
 
@@ -157,6 +158,9 @@ def parse_assertions(verify_text: str) -> List[Dict[str, Any]]:
                 items.append({"type": "no_files", "dir": arg.strip(),
                               "pattern": "*", "raw": seg})
             continue
+        if kind == "dir":
+            items.append({"type": "dir", "path": arg, "raw": seg})
+            continue
         if kind == "file":
             items.append({"type": "file", "path": arg, "raw": seg})
         elif kind == "cmd":
@@ -233,6 +237,14 @@ def run(assertions: List[Dict[str, Any]], base_dir: str) -> Dict[str, Any]:
                 else:
                     item["ok"] = os.path.isfile(p)
                     item["detail"] = p if item["ok"] else f"文件不存在:{p}"
+            elif kind == "dir":
+                p = _resolve(base, a.get("path", ""))
+                if not p:
+                    item["ok"] = False
+                    item["detail"] = "路径非法或越界"
+                else:
+                    item["ok"] = os.path.isdir(p)
+                    item["detail"] = p if item["ok"] else f"目录不存在:{p}"
             elif kind == "contains":
                 p = _resolve(base, a.get("path", ""))
                 needle = str(a.get("needle", ""))

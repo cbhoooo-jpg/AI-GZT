@@ -77,5 +77,15 @@ d = orchestrator._extract_digest(rep)
 check("沉淀-结论", d["conclusion"] == "根因是 X", d)
 check("沉淀-档案", d["archive"] == "项目文档/x.md", d)
 
+# ---- 2026-12-05:项目字段 + 旧链路自动补最小验收 ----
+c = parse_card("【派发】\n类型:小改\n项目:文件生成\n目标:x\n验收:人工|核\n【/派发】")
+check("任务单项目字段", c is not None and c.get("project") == "文件生成", c)
+a1 = task_card.auto_card_from_text("写入 D:/AI仓库文件夹/文件生成/项目文档/归档区/2026-12/ 并更新索引")
+check("自动补目录断言", a1 is not None and a1["verify"].startswith("目录|"), a1)
+a2 = task_card.auto_card_from_text("生成报告到 D:/AI仓库文件夹/文件生成/项目文档/报告.md")
+check("自动补文件断言", a2 is not None and a2["verify"].startswith("文件|"), a2)
+a3 = task_card.auto_card_from_text("只读核验 D:/AI仓库文件夹/文件生成/项目文档/项目主线.md 的行数")
+check("只读不生成断言", a3 is None, a3)
+
 print(f"\n合计 PASS={ok} FAIL={fail}")
 sys.exit(0 if fail == 0 else 1)

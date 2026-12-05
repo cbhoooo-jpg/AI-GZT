@@ -8,7 +8,59 @@
 4. **验收必填**：没有验收字段的任务单视为不合格，回退到旧逻辑并在返回值里给出原因。
 """
 
+import os
+import re
 from typing import Any, Dict, Optional
+
+# 旧链路（只写 @角色、没写任务单）自动补最小验收用:
+# 只有"写意图 + 具体路径"同时出现才生成断言，避免把只读任务误判成"文件不存在"。
+_WRITE_INTENT_RE = re.compile(r"(写入|写到|生成|创建|新建|归档|保存到|落到|输出到)")
+_PATH_TOKEN_RE = re.compile(r"[A-Za-z]:[\\/][^\s，。；、`'\")\]}>]+")
+
+
+def _classify_path(path: str) -> str:
+    """粗分文件/目录:有短扩展名 → 文件；以斜杠结尾或无扩展名 → 目录。"""
+    p = str(path or "").rstrip("\\/")
+    name = os.path.basename(p)
+    if "." in name:
+        ext = name.rsplit(".", 1)[1]
+        if 1 <= len(ext) <= 6 and ext.isalnum():
+            return "file"
+    return "dir"
+
+
+def auto_card_from_text(text: str, max_paths: int = 2) -> Optional[Dict[str, Any]]:
+    """旧链路兜底:从派发文本里提炼"最小任务单"（只用于验收，不改变流程通道）。
+
+    规则:路径前 40 字内出现写意图词才采纳（最多 max_paths 条）；
+    提炼不到路径时返回 None（调用方保持原样并留痕）。
+    """
+    body = str(text or "")
+    if not body:
+        return None
+    picked = []
+    for m in _PATH_TOKEN_RE.finditer(body):
+        path = m.group(0).rstrip("，。；、")
+        if path in picked:
+            continue
+        prefix = body[max(0, m.start() - 40):m.start()]
+        if not _WRITE_INTENT_RE.search(prefix):
+            continue
+        kind = _classify_path(path)
+        picked.append((kind, path))
+        if len(picked) >= max_paths:
+            break
+    if not picked:
+        return None
+    verify = ";".join((f"目录|{p}" if k == "dir" else f"文件|{p}") for k, p in picked)
+    return {
+        "type": "小改",
+        "lane": "标准道",
+        "verify": verify,
+        "goal": "（旧链路派发，未写任务单）按原指令执行",
+        "auto": True,
+        "raw": "（自动补的最小验收：仅校验产出路径存在）",
+    }
 
 CARD_OPEN = "【派发】"
 CARD_CLOSE = "【/派发】"
@@ -41,6 +93,10 @@ _FIELD_ALIASES = {
     "派给": "assignee", "交给": "assignee", "指派": "assignee",
     "执行": "assignee", "执行者": "assignee", "角色": "assignee",
     "负责人": "assignee", "assign": "assignee", "assignee": "assignee",
+    # 【2026-12-05】跨项目派发:任务单可显式声明目标项目（默认用当前工作台项目）。
+    #   根因:主控让文档去处理「文件生成」项目的沉淀箱，meta.project_name 却被记成当前项目
+    #   「动画视频引擎」→ 度量分组、沉淀分流都会错位。
+    "项目": "project", "项目名": "project", "目标项目": "project", "project": "project",
 }
 
 
@@ -151,6 +207,9 @@ def render_card(card: Dict[str, Any]) -> str:
         f"范围:{str(card.get('scope') or '').strip() or '（未限定）'}",
         f"产出:{str(card.get('output') or '').strip() or '（未指定）'}",
     ]
+    _proj = str(card.get("project") or "").strip()
+    if _proj:
+        lines.insert(2, f"项目:{_proj}")
     depends = str(card.get("depends") or "").strip()
     if depends:
         lines.append(f"依赖:{depends}")

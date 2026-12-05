@@ -101,6 +101,13 @@ def main():
     check("cmd_not_contains 失败", r["failed"] == 1, r)
     r = one("命令含|del x::y")
     check("非白名单命令退化为人工", r["skipped"] == 1, r)
+
+    # ---- 目录断言 ----
+    r = one("目录|sub")
+    check("dir 通过", r["passed"] == 1, r)
+    r = one("目录|不存在目录")
+    check("dir 失败", r["failed"] == 1, r)
+
     print(f"\n合计 PASS={ok} FAIL={fail}")
     return 0 if fail == 0 else 1
 
