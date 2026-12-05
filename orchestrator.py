@@ -2306,6 +2306,11 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
         try:
             # 流式入口:同一次调用里同时拿到「正文 + 真思考」（避免为拿思考再调一次模型）
             # CTX-ORDER-001:传组装后的消息（head + conv + tail），累积区 conv 不动
+            try:
+                import cache_diag as _cd_sec
+                _cd_sec.record(slot, session_id, _call_msgs, tag="secondary")
+            except Exception:
+                pass
             text, reasoning = _call_model_stream(
                 slot, _call_msgs,
                 on_reasoning=_on_reasoning_chunk, on_content=_on_content_chunk,

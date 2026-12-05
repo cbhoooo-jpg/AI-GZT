@@ -2466,6 +2466,11 @@ async def _chat_impl(req: ChatRequest):
             from model_registry import get_client as _get_slot_client
             _slot_client = _get_slot_client(_slot_no)
             _slot_max_tokens = int(_slot_cfg.get("max_tokens", 0) or 0)
+            try:
+                import cache_diag as _cd_main
+                _cd_main.record(getattr(req, "model_slot", 1), req.session_id, messages, tag="main")
+            except Exception:
+                pass
             _slot_call_kwargs = {
                 "model": _slot_cfg.get("model_name", ""),
                 "messages": messages,
