@@ -1,0 +1,116 @@
+<template>
+  <LayoutPageO0x2f>
+    <div class="stats-wrap">
+      <div class="stats-hd">
+        <h2 class="stats-title">统计看板</h2>
+        <button class="stats-btn" type="button" @click="loadAll">刷新</button>
+      </div>
+
+      <div class="stats-card">
+        <div class="stats-card-hd">
+          <span>编排度量</span>
+          <span class="stats-note">任务数 / 中止率 / 平均耗时 / 验收 / 重试 / 载荷</span>
+        </div>
+        <div class="stats-chips">
+          <template v-if="metrics && metrics.total">
+            <span class="chip">任务 {{ metrics.total }}</span>
+            <span class="chip" :class="{ warn: metrics.abort_rate > 10 }">中止率 {{ metrics.abort_rate }}%</span>
+            <span class="chip">平均 {{ metrics.avg_wall_min }}min</span>
+            <span class="chip">验收 {{ metrics.verify_passed }}/{{ metrics.verify_total }}</span>
+            <span class="chip" :class="{ warn: metrics.verify_failed > 0 }">失败 {{ metrics.verify_failed }}</span>
+            <span class="chip">重试 {{ metrics.rework_rate }}%</span>
+            <span class="chip">载荷 {{ metrics.payload_avg }}字</span>
+          </template>
+          <span v-else class="chip">暂无数据</span>
+        </div>
+      </div>
+
+      <div class="stats-card">
+        <div class="stats-card-hd">
+          <span>模型消耗与缓存</span>
+          <span class="stats-note">输入/输出为 token；命中率为 API 真实值，标注「估算」表示渠道未返回缓存字段</span>
+        </div>
+        <div class="usage-row usage-row-head">
+          <span>模型</span><span>调用</span><span>输入</span><span>输出</span><span>缓存命中</span>
+        </div>
+        <div v-for="u in usage.slots" :key="u.slot" class="usage-row">
+          <span>{{ u.slot }} · {{ u.model || '（次级）' }}</span>
+          <span>{{ u.calls }}</span>
+          <span>{{ u.prompt_tokens }}</span>
+          <span>{{ u.completion_tokens }}</span>
+          <span :class="{ 'usage-warn': u.cache_hit_rate !== null && u.cache_hit_rate < 50 }">
+            {{ u.cache_hit_rate === null ? '—' : u.cache_hit_rate + '%' }}
+            <em v-if="u.cache_hit_source === 'est'" class="est">估算</em>
+          </span>
+        </div>
+        <div v-if="!usage.slots.length" class="usage-empty">暂无用量（跑几轮对话或任务后出现）</div>
+      </div>
+    </div>
+  </LayoutPageO0x2f>
+</template>
+
+<script setup lang="ts">
+import { onMounted, ref } from 'vue'
+import LayoutPageO0x2f from '@/layouts/LayoutPageO0x2f.vue'
+import { get } from '@/api/request'
+
+interface MetricsSummary {
+  total: number
+  abort_rate: number
+  avg_wall_min: number
+  verify_total: number
+  verify_passed: number
+  verify_failed: number
+  rework_rate: number
+  payload_avg: number
+}
+interface UsageRow {
+  slot: number
+  model: string
+  calls: number
+  prompt_tokens: number
+  completion_tokens: number
+  cache_hit_rate: number | null
+  cache_hit_source?: string
+}
+
+const metrics = ref<MetricsSummary | null>(null)
+const usage = ref<{ slots: UsageRow[] }>({ slots: [] })
+
+async function loadMetrics() {
+  try {
+    metrics.value = await get<MetricsSummary>('/api/orch/metrics')
+  } catch { /* 忽略 */ }
+}
+async function loadUsage() {
+  try {
+    const d = await get<{ slots: UsageRow[] }>('/api/orch/usage')
+    usage.value = d || { slots: [] }
+  } catch { /* 忽略 */ }
+}
+function loadAll() {
+  loadMetrics()
+  loadUsage()
+}
+
+onMounted(loadAll)
+</script>
+
+<style scoped>
+.stats-wrap { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+.stats-hd { display: flex; align-items: center; justify-content: space-between; }
+.stats-title { font-size: 16px; color: #1f2a3d; }
+.stats-btn { font-size: 12px; padding: 4px 12px; border: 1px solid #cfd8e6; background: #fff; border-radius: 6px; cursor: pointer; }
+.stats-card { border: 1px solid #e5eaf2; border-radius: 8px; overflow: hidden; background: #fff; }
+.stats-card-hd { display: flex; align-items: center; gap: 10px; padding: 10px 12px; background: #f7f9fc; }
+.stats-card-hd > span:first-child { font-size: 13px; font-weight: 600; color: #334155; }
+.stats-note { font-size: 11px; color: #8a94a6; }
+.stats-chips { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px; }
+.chip { font-size: 12px; color: #334155; border: 1px solid #e2e8f2; border-radius: 12px; padding: 2px 10px; }
+.chip.warn { color: #b23b3b; border-color: #f0c9c9; background: #fff5f5; }
+.usage-row { display: grid; grid-template-columns: 1.8fr 0.6fr 1fr 1fr 1.1fr; padding: 7px 12px; font-size: 12px; color: #334155; border-top: 1px solid #eef2f8; }
+.usage-row-head { background: #fbfcfe; color: #8a94a6; font-size: 11px; }
+.usage-warn { color: #b23b3b; font-weight: 600; }
+.est { font-size: 10px; color: #8a94a6; margin-left: 4px; font-style: normal; }
+.usage-empty { padding: 14px; font-size: 12px; color: #8a94a6; text-align: center; }
+</style>

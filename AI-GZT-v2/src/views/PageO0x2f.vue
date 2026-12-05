@@ -17,6 +17,7 @@
         <button class="box-button-poots" type="button" @click="goPage4()" :class="{ 'lc-nav-active': route.path === '/4' }">系统配置</button>
         <button class="box-button-v4ho7" type="button" @click="goPage5()" :class="{ 'lc-nav-active': route.path === '/5' }">备份</button>
         <button class="box-button-wr90q" type="button" @click="goPage6()" :class="{ 'lc-nav-active': route.path === '/6' }">日志</button>
+      <button class="box-button-wr90q" type="button" @click="goPage11()" :class="{ 'lc-nav-active': route.path === '/11' }">统计看板</button>
         <button class="box-button-0ihym" type="button" @click="goPage7()" :class="{ 'lc-nav-active': route.path === '/7' }">任务</button>
         <button class="box-button-zjopk" type="button" @click="goPage8()" :class="{ 'lc-nav-active': route.path === '/8' }">插件</button>
         <button class="box-button-e327z" type="button" @click="goPage9()" :class="{ 'lc-nav-active': route.path === '/9' }">记忆</button>
@@ -677,6 +678,10 @@ function goPage9() {
 
 function goPage10() {
   router.push('/10')
+}
+
+function goPage11() {
+  router.push('/11')
 }
 
 /** ===== 选择项目:加载列表（照搬 chat_ui.html 的 loadProjectList） ===== */

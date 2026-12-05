@@ -86,3 +86,45 @@ def record(slot, session_id: str, messages, tag: str = "") -> None:
             print(f"[CacheDiag] 记录失败（不影响主流程）: {e}")
         except Exception:
             pass
+
+def estimate_by_slot() -> dict:
+    """按槽位用「最长公共前缀」估算缓存命中率（API 不返回缓存字段时兜底）。
+
+    返回 {slot: {"calls": n, "hit_rate": 0-100, "avg_prefix_chars": n}}
+    """
+    try:
+        if not os.path.exists(_LOG_FILE):
+            return {}
+        rows = []
+        with open(_LOG_FILE, encoding="utf-8") as f:
+            for ln in f:
+                try:
+                    rows.append(json.loads(ln))
+                except Exception:
+                    continue
+        rows = [r for r in rows if r.get("msg_hashes")]
+        groups = {}
+        for r in rows:
+            groups.setdefault(int(r.get("slot") or 0), []).append(r)
+        out = {}
+        for slot, rs in groups.items():
+            hits = []
+            for i in range(1, len(rs)):
+                a = rs[i - 1].get("msg_hashes") or []
+                b = rs[i].get("msg_hashes") or []
+                n = 0
+                for x, y in zip(a, b):
+                    if x != y:
+                        break
+                    n += 1
+                common = sum((rs[i].get("msg_lens") or [])[:n])
+                total = sum(rs[i].get("msg_lens") or []) or 1
+                hits.append(common / total)
+            out[slot] = {
+                "calls": len(rs),
+                "hit_rate": round(sum(hits) * 100.0 / len(hits), 1) if hits else None,
+                "avg_prefix_chars": sum(r.get("prefix_len", 0) for r in rs) // max(1, len(rs)),
+            }
+        return out
+    except Exception:
+        return {}

@@ -67,6 +67,12 @@ export const routes = [
     meta: { title: '9' },
   },
   {
+    path: '/11',
+    name: '11',
+    component: () => import('@/views/11.vue'),
+    meta: { title: '统计看板' },
+  },
+  {
     path: '/10',
     name: '10',
     component: () => import('@/views/10.vue'),

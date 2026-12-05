@@ -8,40 +8,6 @@
   <div class="box-div-y3bin">
     <div class="box-div-b4hzb">
       <div class="box-div-4m7th">
-        <div class="metrics-strip">
-          <span class="metrics-title">编排度量</span>
-          <template v-if="metrics && metrics.total">
-            <span class="metrics-chip">任务 {{ metrics.total }}</span>
-            <span class="metrics-chip" :class="{ warn: metrics.abort_rate > 10 }">中止率 {{ metrics.abort_rate }}%</span>
-            <span class="metrics-chip">平均 {{ metrics.avg_wall_min }}min</span>
-            <span class="metrics-chip">验收 {{ metrics.verify_passed }}/{{ metrics.verify_total }}</span>
-            <span class="metrics-chip" :class="{ warn: metrics.verify_failed > 0 }">失败 {{ metrics.verify_failed }}</span>
-            <span class="metrics-chip">重试 {{ metrics.rework_rate }}%</span>
-            <span class="metrics-chip">载荷 {{ metrics.payload_avg }}字</span>
-          </template>
-          <span v-else class="metrics-chip">暂无度量数据</span>
-          <button class="metrics-refresh" type="button" @click="loadMetrics">刷新</button>
-        </div>
-        <div class="usage-panel">
-          <div class="usage-hd">
-            <span class="usage-title">模型消耗与缓存</span>
-            <span class="usage-note">输入/输出为 token；命中率来自 API 返回的缓存命中字段（次级为估算）</span>
-            <button class="metrics-refresh" type="button" @click="loadUsage">刷新</button>
-          </div>
-          <div class="usage-row usage-row-head">
-            <span>模型</span><span>调用</span><span>输入</span><span>输出</span><span>缓存命中</span>
-          </div>
-          <div v-for="u in usage.slots" :key="u.slot" class="usage-row">
-            <span>{{ u.slot }} · {{ u.model || '-' }}</span>
-            <span>{{ u.calls }}</span>
-            <span>{{ u.prompt_tokens }}</span>
-            <span>{{ u.completion_tokens }}</span>
-            <span :class="{ 'usage-warn': u.cache_hit_rate !== null && u.cache_hit_rate < 50 }">
-              {{ u.cache_hit_rate === null ? '—' : u.cache_hit_rate + '%' }}
-            </span>
-          </div>
-          <div v-if="!usage.slots.length" class="usage-empty">暂无用量数据（跑几轮对话/任务后出现）</div>
-        </div>
         <div class="box-div-nm567">
           <h2 class="box-h2-uady6">操作日志</h2>
           <button class="box-button-ytudm" type="button" @click="handleClear">清空日志</button>

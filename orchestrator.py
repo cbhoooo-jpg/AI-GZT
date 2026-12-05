@@ -3464,7 +3464,16 @@ def _run_task_impl(task_id: str, forced_slot: Optional[int] = None) -> None:
         elif _abnormal:
             finalize(task_id, "已中止", f"模型输出截断(未完成):#{task_id}")
         else:
-            finalize(task_id, "已闭环", f"开发回报完成:#{task_id}")
+            # 【2026-12-05】验收失败要留痕:终态仍是「已闭环」（不改变数值语义），
+            #   但 note 与 meta 明确写出"N 项未过"，避免"验收失败看起来像成功"。
+            _vf = int((_verify_res or {}).get("failed", 0) or 0)
+            _note = f"开发回报完成:#{task_id}" + (f"（验收未过 {_vf} 项）" if _vf else "")
+            finalize(task_id, "已闭环", _note)
+            if _vf:
+                try:
+                    _set_task_fields(task_id, verify_ok=False)
+                except Exception:
+                    pass
         return
 
 # ============================ 任务执行入口（B0 度量包装） ============================

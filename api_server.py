@@ -5183,7 +5183,20 @@ async def orch_usage():
     """模型用量与缓存命中看板数据（真实 usage 优先，次级为估算）。"""
     try:
         import usage_stats as _us
-        return {"code": 200, "msg": "ok", "data": _us.summary()}
+        data = _us.summary()
+        # 【2026-12-05】渠道不返回缓存字段时，用前缀诊断的 LCP 估算兜底（标注 source=est）
+        try:
+            import cache_diag as _cd
+            est = _cd.estimate_by_slot()
+        except Exception:
+            est = {}
+        for d in data.get("slots", []):
+            if not d.get("cache_hit_tokens") and not d.get("cache_miss_tokens"):
+                e = est.get(int(d.get("slot") or 0))
+                if e and e.get("hit_rate") is not None:
+                    d["cache_hit_rate"] = e["hit_rate"]
+                    d["cache_hit_source"] = "est"
+        return {"code": 200, "msg": "ok", "data": data}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"用量聚合失败: {str(e)}")
 
