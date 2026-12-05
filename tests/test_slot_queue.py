@@ -64,5 +64,8 @@ check("路径重叠-前缀不算", O._paths_overlap("D:/a/b", "D:/a/bc") is Fals
 check("角色匹配容忍前导@", O.match_role_slot(
     [{"slot": 2, "persona_name": "开发", "display_name": "开发", "available": True}], "@开发") == 2)
 
+
+check("包含断言取纯路径", O._task_paths({"verify": "包含|D:/a/b.md::文本"}) == ["D:/a/b.md"], O._task_paths({"verify": "包含|D:/a/b.md::文本"}))
+
 print(f"\n合计 PASS={ok} FAIL={fail}")
 sys.exit(0 if fail == 0 else 1)

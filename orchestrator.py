@@ -113,7 +113,7 @@ def _task_paths(card: Optional[Dict[str, Any]]) -> List[str]:
     raw = " ".join(str(card.get(k) or "") for k in ("scope", "output", "verify", "goal"))
     out: List[str] = []
     for m in _PATH_TOKEN_RE.finditer(raw):
-        p = m.group(0).rstrip("，。；、")
+        p = m.group(0).rstrip("，。；、").split("::")[0].strip()
         if p not in out:
             out.append(p)
     return out

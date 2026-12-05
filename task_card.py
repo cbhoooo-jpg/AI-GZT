@@ -40,7 +40,7 @@ def auto_card_from_text(text: str, max_paths: int = 2) -> Optional[Dict[str, Any
         return None
     picked = []
     for m in _PATH_TOKEN_RE.finditer(body):
-        path = m.group(0).rstrip("，。；、")
+        path = m.group(0).rstrip("，。；、").split("::")[0].strip()
         if path in picked:
             continue
         prefix = body[max(0, m.start() - 40):m.start()]
