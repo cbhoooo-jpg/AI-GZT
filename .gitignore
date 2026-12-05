@@ -147,3 +147,5 @@ tools/_tts_text.txt
 tools/_gen_tts.ps1
 # ASR 模型下载后生成的运行时版本标记，不入库
 version.txt
+# 配置/数据备份文件（本地保留，不入库）
+*.bak_*
