@@ -38,6 +38,7 @@ _TEST_FILES = [
     "tests/test_verifier_ext.py",
     "tests/test_slot_queue.py",
     "tests/test_context_builder.py",
+    "tests/test_msg_ledger.py",
     "tests/test_imports.py",
 ]
 
@@ -163,7 +164,8 @@ hidden_imports = [
     'orch_metrics',         # 【B0】编排度量（orchestrator 顶层 import，显式登记不依赖自动扫描）
     'cache_diag',
     'usage_stats',
-    'context_builder',     # 【上下文】动态 import，显式登记          # 【用量看板】动态 import，显式登记           # 【缓存诊断】动态 import，显式登记
+    'context_builder',
+    'msg_ledger',          # 【上下文账本】动态 import，显式登记     # 【上下文】动态 import，显式登记          # 【用量看板】动态 import，显式登记           # 【缓存诊断】动态 import，显式登记
     'digest_box',           # 【B2】沉淀箱（orchestrator/api_server 函数内延迟 import）
     'verifier',             # 【B3】验收器（orchestrator 顶层 import）
     # === FastAPI/Starlette/Web服务依赖的标准库模块（因第三方库被exclude，静态分析无法识别，强制收集） ===

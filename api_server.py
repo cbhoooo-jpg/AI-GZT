@@ -2404,6 +2404,20 @@ async def _chat_impl(req: ChatRequest):
         except Exception as _he:
             print(f"⚠️ 历史记忆文本块构造失败（不影响主对话）: {_he}")
             _history_text = ""
+    # 【方案B 2026-12-06】消息账本优先:直接复用上一轮实际发送的消息（含工具结果），
+    #   让"新一轮请求 = 上一轮请求 + 新消息"，缓存前缀才能连续命中。
+    _ledger_on = bool(_ctx_cfg.get("ledger", True))
+    if _ledger_on and _inject_order != "old":
+        try:
+            import msg_ledger as _ml
+            _lm = _ml.load(current_project_name, req.session_id)
+            if _lm:
+                _real_msgs = _lm
+                _history_text = ""   # 账本已含历史，不再拼摘要文本
+                print(f"[CTX] 账本历史 {len(_lm)} 条 / {sum(len(str(m.get('content') or '')) for m in _lm)} 字符")
+        except Exception as _le:
+            print(f"⚠️ 账本读取失败（回退重建）: {_le}")
+
     _persona_block = ""
     if _persona_prompt:
         _persona_block += f"========== 模型人设（{_persona_name or _slot_cfg.get('display_name', '')}）==========\n{_persona_prompt}\n==================================\n"
@@ -3956,6 +3970,16 @@ async def _chat_impl(req: ChatRequest):
             response = error_msg
             # P0-4: 致命错误必须跳出while，否则下一轮带着异常上下文继续推理，造成任务假死/中途断流
             break
+
+    # 【方案B】保存本轮实际发送的消息（含工具结果），供下一轮原样复用
+    try:
+        if _ledger_on and _inject_order != "old":
+            import msg_ledger as _ml2
+            _saved = _ml2.save(current_project_name, req.session_id, conv_msgs,
+                               max_chars=int(_ctx_cfg.get("ledger_max_chars", 120000) or 120000))
+            print(f"[CTX] 账本已保存 {_saved} 条")
+    except Exception as _lse:
+        print(f"⚠️ 账本保存失败（不影响对话）: {_lse}")
 
     # 【2026-12-05】真实用量落盘（stream_options.include_usage 生效时才有）
     try:
