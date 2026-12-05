@@ -2407,6 +2407,15 @@ async def _chat_impl(req: ChatRequest):
     # 【方案B 2026-12-06】消息账本优先:直接复用上一轮实际发送的消息（含工具结果），
     #   让"新一轮请求 = 上一轮请求 + 新消息"，缓存前缀才能连续命中。
     _ledger_on = bool(_ctx_cfg.get("ledger", True))
+    # 【2026-12-06】按 token 预算换算字符上限:窗口 × 60% ÷ (1 字符≈1.6 token)
+    try:
+        _win_tokens = int(_ctx_cfg.get("context_window_tokens", 0) or 0)
+        _ledger_max_cfg = int(_ctx_cfg.get("ledger_max_chars", 400000) or 400000)
+        _ledger_budget = (min(_ledger_max_cfg, int(_win_tokens * 0.6 * 1.6))
+                          if _win_tokens > 0 else _ledger_max_cfg)
+        print(f"[CTX] 账本预算 {_ledger_budget} 字符（窗口 {_win_tokens or '未配置'} token）")
+    except Exception:
+        _ledger_budget = 400000
     if _ledger_on and _inject_order != "old":
         try:
             import msg_ledger as _ml
@@ -2554,7 +2563,9 @@ async def _chat_impl(req: ChatRequest):
     response = ""
     last_tool_calls = [] # 记录最近2次工具调用，检测重复调用死循环
     consecutive_errors = 0 # 连续错误计数，超过2次自动停止
-    _usage_snapshot = None  # 本次调用 usage（stream_options.include_usage 时才有）
+    _usage_snapshot = None  # 最近一次 usage
+    # 【2026-12-06】按次累加:一轮可能有多回工具调用，之前只记最后一次导致用量被低估
+    _usage_total = {"prompt": 0, "completion": 0, "hit": 0, "miss": 0, "calls": 0}
     current_round = 1  # 记录当前交互轮次
     structured_content = ""  # 存储结构化的交互内容，用于记忆写入
     while current_calls < max_tool_calls:
@@ -2613,10 +2624,28 @@ async def _chat_impl(req: ChatRequest):
                 if _reasoning_on and ("reasoning_effort" in _emsg or "extra_body" in _emsg or "thinking" in _emsg):
                     _slot_call_kwargs.pop("extra_body", None)
                     _dropped = True
-                if not _dropped:
+                if _dropped:
+                    print(f"⚠️ 部分调用参数不被支持，已去掉后重试:{_emsg[:120]}")
+                    output_stream = await _create_stream_with(_slot_call_kwargs)
+                elif any(k in _emsg.lower() for k in
+                         ("context length", "context_length", "maximum context", "too long",
+                          "context window", "tokens exceed")):
+                    # 【2026-12-06】超窗自动压缩:保留 system + 最近 40 条，砍半账本后重试一次
+                    _all_msgs = list(_slot_call_kwargs.get("messages") or [])
+                    _sys_msgs = [m for m in _all_msgs if isinstance(m, dict) and m.get("role") == "system"]
+                    _tail_msgs = _all_msgs[-40:] if len(_all_msgs) > 40 else _all_msgs
+                    _slot_call_kwargs["messages"] = _sys_msgs + _tail_msgs
+                    try:
+                        import msg_ledger as _mlc
+                        _mlc.save(current_project_name, req.session_id,
+                                  _slot_call_kwargs["messages"],
+                                  max_chars=max(20000, int(_ledger_budget * 0.5)))
+                    except Exception:
+                        pass
+                    print(f"⚠️ 上下文超窗，已压缩到 {len(_slot_call_kwargs['messages'])} 条后重试:{_emsg[:120]}")
+                    output_stream = await _create_stream_with(_slot_call_kwargs)
+                else:
                     raise
-                print(f"⚠️ 部分调用参数不被支持，已去掉后重试:{_emsg[:120]}")
-                output_stream = await _create_stream_with(_slot_call_kwargs)
 
             current_response = ""
             current_calls += 1
@@ -2660,6 +2689,19 @@ async def _chat_impl(req: ChatRequest):
                     _u = chunk.get("usage")
                 if _u:
                     _usage_snapshot = _u
+                    try:
+                        def _ug(obj, key):
+                            v = getattr(obj, key, None)
+                            if v is None and isinstance(obj, dict):
+                                v = obj.get(key)
+                            return int(v or 0)
+                        _usage_total["prompt"] += _ug(_u, "prompt_tokens")
+                        _usage_total["completion"] += _ug(_u, "completion_tokens")
+                        _usage_total["hit"] += _ug(_u, "prompt_cache_hit_tokens")
+                        _usage_total["miss"] += _ug(_u, "prompt_cache_miss_tokens")
+                        _usage_total["calls"] += 1
+                    except Exception:
+                        pass
                 _choices = getattr(chunk, "choices", None)
                 if _choices is None and isinstance(chunk, dict):
                     _choices = chunk.get("choices") or []
@@ -3980,30 +4022,27 @@ async def _chat_impl(req: ChatRequest):
                 conv_msgs.append({"role": "assistant", "content": _final_txt})
             import msg_ledger as _ml2
             _saved = _ml2.save(current_project_name, req.session_id, conv_msgs,
-                               max_chars=int(_ctx_cfg.get("ledger_max_chars", 120000) or 120000))
+                               max_chars=_ledger_budget)
             print(f"[CTX] 账本已保存 {_saved} 条")
     except Exception as _lse:
         print(f"⚠️ 账本保存失败（不影响对话）: {_lse}")
 
     # 【2026-12-05】真实用量落盘（stream_options.include_usage 生效时才有）
     try:
-        if _usage_snapshot is not None:
+        if _usage_total["calls"] > 0:
             import usage_stats as _us
-            def _uget(obj, key):
-                v = getattr(obj, key, None)
-                if v is None and isinstance(obj, dict):
-                    v = obj.get(key)
-                return int(v or 0)
             _us.record(
                 slot=_slot_no,
                 model=str(_slot_cfg.get("model_name", "")),
-                prompt_tokens=_uget(_usage_snapshot, "prompt_tokens"),
-                completion_tokens=_uget(_usage_snapshot, "completion_tokens"),
-                cache_hit=_uget(_usage_snapshot, "prompt_cache_hit_tokens"),
-                cache_miss=_uget(_usage_snapshot, "prompt_cache_miss_tokens"),
+                prompt_tokens=_usage_total["prompt"],
+                completion_tokens=_usage_total["completion"],
+                cache_hit=_usage_total["hit"],
+                cache_miss=_usage_total["miss"],
                 source="api",
                 session_id=req.session_id,
             )
+            print(f"[Usage] 本轮 {_usage_total['calls']} 次调用累计: "
+                  f"in={_usage_total['prompt']} out={_usage_total['completion']}")
     except Exception as _ue:
         print(f"[UsageStats] 主控用量记录失败（忽略）: {_ue}")
 

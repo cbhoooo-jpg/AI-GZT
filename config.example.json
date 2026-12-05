@@ -41,6 +41,7 @@
         "real_history_max_chars": 80000,
         "inject_project_files": false,
         "ledger": true,
-        "ledger_max_chars": 120000
+        "ledger_max_chars": 400000,
+        "context_window_tokens": 1000000
     }
 }
