@@ -1954,6 +1954,47 @@ def _brief_history_answer(ans: str, max_chars: int = 500) -> str:
     return f"{ans[:half]}\n……（中略，共{len(ans)}字）……\n{ans[-half:]}"
 
 
+# 【2026-12-05 方案A·缓存友好】历史锚点:窗口起点一旦确定就固定，新消息只追加；
+#   只有总字符超预算时才整体压缩一次（重设锚点），避免"滑动窗口"让前缀每轮都变。
+_CTX_ANCHOR_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "ctx_anchor.json") if not getattr(sys, "frozen", False) else os.path.join(os.path.dirname(sys.executable), "logs", "ctx_anchor.json")
+_CTX_ANCHOR = {}
+_CTX_ANCHOR_LOADED = False
+
+
+def _ctx_anchor_get(session_id: str, total: int, rounds_keep: int) -> int:
+    global _CTX_ANCHOR, _CTX_ANCHOR_LOADED
+    if not _CTX_ANCHOR_LOADED:
+        try:
+            import json as _json_a
+            if os.path.exists(_CTX_ANCHOR_FILE):
+                _CTX_ANCHOR = _json_a.load(open(_CTX_ANCHOR_FILE, encoding="utf-8")) or {}
+        except Exception:
+            _CTX_ANCHOR = {}
+        _CTX_ANCHOR_LOADED = True
+    try:
+        v = int(_CTX_ANCHOR.get(str(session_id)))
+        if 0 <= v <= total:
+            return v
+    except Exception:
+        pass
+    # 首次:锚到"最近 rounds_keep 轮"的起点
+    start = max(0, total - int(rounds_keep))
+    _ctx_anchor_set(session_id, start)
+    return start
+
+
+def _ctx_anchor_set(session_id: str, start: int) -> None:
+    global _CTX_ANCHOR
+    try:
+        _CTX_ANCHOR[str(session_id)] = int(max(0, start))
+        os.makedirs(os.path.dirname(_CTX_ANCHOR_FILE), exist_ok=True)
+        import json as _json_b
+        with open(_CTX_ANCHOR_FILE, "w", encoding="utf-8") as f:
+            _json_b.dump(_CTX_ANCHOR, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
 def _build_history_text(session_history: list, skip_last: int = 0) -> str:
     """方案B:历史记忆转文本块（倒序，最新在前），与向量召回一起放 tail 前部。
 
@@ -2317,13 +2358,25 @@ async def _chat_impl(req: ChatRequest):
     _real_rounds = int(_ctx_cfg.get("real_history_rounds", 6) or 6)
     _real_max_chars = int(_ctx_cfg.get("real_history_max_chars", 60000) or 60000)
     _real_msgs = []
+    _anchor = 0
     if _real_hist_on:
         try:
             import context_builder as _cb
-            _real_msgs = _cb.build_real_history_msgs(session_history, rounds=_real_rounds,
+            _total = len(session_history or [])
+            _anchor = _ctx_anchor_get(req.session_id, _total, _real_rounds)
+            _slice = list(session_history or [])[_anchor:]
+            _real_msgs = _cb.build_real_history_msgs(_slice, rounds=10 ** 6,
                                                      max_chars=_real_max_chars)
-            print(f"[CTX] 真实历史 {len(_real_msgs)} 条 / {sum(len(m['content']) for m in _real_msgs)} 字符"
-                  f"（rounds={_real_rounds}）")
+            _chars = sum(len(m["content"]) for m in _real_msgs)
+            # 超预算 → 整体压缩一次:锚点重新落到最近 N 轮（此后又稳定追加）
+            if _chars > _real_max_chars and _total > _real_rounds:
+                _anchor = max(0, _total - _real_rounds)
+                _ctx_anchor_set(req.session_id, _anchor)
+                _real_msgs = _cb.build_real_history_msgs(list(session_history)[_anchor:],
+                                                         rounds=10 ** 6, max_chars=_real_max_chars)
+                _chars = sum(len(m["content"]) for m in _real_msgs)
+                print(f"[CTX] 历史超预算，已压缩并重设锚点 anchor={_anchor}")
+            print(f"[CTX] 真实历史 {len(_real_msgs)} 条 / {_chars} 字符（anchor={_anchor}）")
         except Exception as _cb_err:
             print(f"⚠️ 真实历史构造失败（回退摘要）: {_cb_err}")
             _real_msgs = []
@@ -2335,7 +2388,7 @@ async def _chat_impl(req: ChatRequest):
     if _inject_order != "old":
         try:
             _history_text = _build_history_text(
-                session_history, skip_last=(_real_rounds if _real_msgs else 0))
+                (list(session_history or [])[:_anchor] if (_real_msgs and _anchor > 0) else session_history))
         except Exception as _he:
             print(f"⚠️ 历史记忆文本块构造失败（不影响主对话）: {_he}")
             _history_text = ""
