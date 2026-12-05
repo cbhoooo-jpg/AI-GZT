@@ -15,7 +15,7 @@ from typing import Any, Dict, Optional
 # 旧链路（只写 @角色、没写任务单）自动补最小验收用:
 # 只有"写意图 + 具体路径"同时出现才生成断言，避免把只读任务误判成"文件不存在"。
 _WRITE_INTENT_RE = re.compile(r"(写入|写到|生成|创建|新建|归档|保存到|落到|输出到)")
-_PATH_TOKEN_RE = re.compile(r"[A-Za-z]:[\\/][^\s，。；、`'\")\]}>]+")
+_PATH_TOKEN_RE = re.compile(r"[A-Za-z]:[\\/][^\s，。；、`'\")\]}>;；|]+")
 
 
 def _classify_path(path: str) -> str:

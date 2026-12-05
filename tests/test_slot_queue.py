@@ -53,5 +53,12 @@ O._set_task_fields(meta["task_id"], queued=False, deadline_at=1)
 killed2 = O.tick_timeout()
 check("取消排队标记后会被判超时", meta["task_id"] in killed2, killed2)
 
+
+# ---- B4-lite:依赖解析 / 路径冲突 ----
+check("依赖解析去重排序", O.extract_dep_ids("依赖 T-1, t-2；T-1") == ["T-1", "T-2"], O.extract_dep_ids("依赖 T-1, t-2；T-1"))
+check("路径提取", O._task_paths({"scope": "D:/a/b.md;D:/c"}) == ["D:/a/b.md", "D:/c"], O._task_paths({"scope": "D:/a/b.md;D:/c"}))
+check("路径重叠-父子", O._paths_overlap("D:/a/b", "D:/a/b/c") is True)
+check("路径重叠-前缀不算", O._paths_overlap("D:/a/b", "D:/a/bc") is False)
+
 print(f"\n合计 PASS={ok} FAIL={fail}")
 sys.exit(0 if fail == 0 else 1)

@@ -4162,6 +4162,24 @@ async def _chat_impl(req: ChatRequest):
                                                 main_turns=_turns_before,
                                                 payload_len=len(_payload))
                 _dispatched = True
+                # 【2026-12-05 B4-lite】依赖等待 / 同文件冲突 → 显式留痕（不唤醒主控，避免事件循环死锁）
+                try:
+                    if (_disp or {}).get("waiting"):
+                        add_operation_log(
+                            "编排",
+                            f"任务 #{_disp.get('task_id')} 进入等待依赖：{','.join(_disp.get('deps') or [])}",
+                            "info")
+                    _cf = (_disp or {}).get("conflicts") or []
+                    if _cf:
+                        _desc = "；".join(
+                            f"{c.get('my_path')} 与 #{c.get('other_task')} 的 {c.get('other_path')}"
+                            for c in _cf[:3])
+                        add_operation_log(
+                            "编排",
+                            f"⚠️ 任务 #{_disp.get('task_id')} 与运行中任务路径有交集：{_desc}",
+                            "warning")
+                except Exception:
+                    pass
                 print(f"[DISPATCH-DIAG] submit ok={_disp.get('ok')} msg={_disp.get('msg')} task_id={_disp.get('task_id')}")
                 print(f"[Dispatch] mention派发 slot={_slot} ok={_disp.get('ok')} task_id={_disp.get('task_id')} main_turns={_turns_before}")
         else:
@@ -5112,7 +5130,8 @@ async def orch_running():
     """正在执行 + 排队中的任务快照（派单窗轮询用，不依赖 SSE 信号）"""
     try:
         import orchestrator as orch
-        return {"code": 200, "msg": "ok", "data": orch.running_tasks()}
+        return {"code": 200, "msg": "ok", "data": orch.running_tasks(),
+                "meta": {"max_concurrency": orch._max_concurrency()}}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"运行任务查询失败: {str(e)}")
 

@@ -88,6 +88,137 @@ _SLOT_QUEUES: Dict[int, List[str]] = {}     # slot -> [task_id, ...]
 _SLOT_LOCK = threading.RLock()
 _MAX_SLOT_QUEUE = 3                          # 单槽位排队上限（超出拒绝）
 
+# ---------------- B4-lite:依赖等待 + 同文件冲突（2026-12-05） ----------------
+# 任务单写「依赖:T-3220」时，前置未闭环 → 进入「等待依赖」，**不占槽位**；
+# 周期守护（start_timeout_guard）每轮调用 tick_dependencies() 检查并自动放行。
+_WAIT_DEPS: Dict[str, Dict[str, Any]] = {}
+_DEP_ID_RE = re.compile(r"T-\d+", re.I)
+_PATH_TOKEN_RE = re.compile(r"[A-Za-z]:[\\/][^\s，。；、`'\")\]}>;；|]+")
+
+
+def extract_dep_ids(text: str) -> List[str]:
+    """从「依赖」字段里提取任务号（去重、保序、统一大写）。"""
+    out: List[str] = []
+    for m in _DEP_ID_RE.finditer(str(text or "")):
+        tid = m.group(0).upper()
+        if tid not in out:
+            out.append(tid)
+    return out
+
+
+def _task_paths(card: Optional[Dict[str, Any]]) -> List[str]:
+    """取出任务单里出现的路径（范围/产出/验收/目标），用于冲突检测。"""
+    if not isinstance(card, dict):
+        return []
+    raw = " ".join(str(card.get(k) or "") for k in ("scope", "output", "verify", "goal"))
+    out: List[str] = []
+    for m in _PATH_TOKEN_RE.finditer(raw):
+        p = m.group(0).rstrip("，。；、")
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def _paths_overlap(a: str, b: str) -> bool:
+    """路径是否相同或互为父子目录（忽略大小写与尾斜杠）。"""
+    x = a.replace("\\", "/").rstrip("/").lower()
+    y = b.replace("\\", "/").rstrip("/").lower()
+    if not x or not y:
+        return False
+    return x == y or x.startswith(y + "/") or y.startswith(x + "/")
+
+
+def find_file_conflicts(task_id: str, card: Optional[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """检查本任务与当前运行中任务是否存在路径交集（只提示，不阻塞）。"""
+    mine = _task_paths(card)
+    if not mine:
+        return []
+    out: List[Dict[str, str]] = []
+    try:
+        with _RUNNING_LOCK:
+            ids = list(_RUNNING_TASKS)
+    except Exception:
+        return out
+    for tid in ids:
+        if str(tid) == str(task_id):
+            continue
+        try:
+            other_card = (get_task(tid) or {}).get("card") or {}
+        except Exception:
+            continue
+        for a in mine:
+            hit = next((b for b in _task_paths(other_card) if _paths_overlap(a, b)), "")
+            if hit:
+                out.append({"other_task": str(tid), "my_path": a, "other_path": hit})
+                break
+    return out
+
+
+def tick_dependencies() -> int:
+    """检查等待依赖的任务:前置全部闭环 → 自动占槽/排队启动；返回本轮放行数。"""
+    try:
+        with _SLOT_LOCK:
+            waiters = dict(_WAIT_DEPS)
+    except Exception:
+        return 0
+    launched = 0
+    for tid, info in waiters.items():
+        try:
+            meta = get_task(tid) or {}
+            if str(meta.get("state_name") or "") in TERMINAL_STATES:
+                with _SLOT_LOCK:
+                    _WAIT_DEPS.pop(tid, None)
+                continue
+            deps = [d for d in (info.get("deps") or []) if isinstance(d, str)]
+            pending = []
+            for d in deps:
+                dm = get_task(d)
+                if dm and str(dm.get("state_name") or "") not in TERMINAL_STATES:
+                    pending.append(d)
+            if pending:
+                # 长时间等不到依赖 → 中止，避免永久挂起（4 倍任务超时）
+                if time.time() - float(info.get("since") or 0) > _limits()["task_timeout_sec"] * 4:
+                    finalize(tid, "已中止", f"依赖等待超时:{','.join(pending)}")
+                    with _SLOT_LOCK:
+                        _WAIT_DEPS.pop(tid, None)
+                continue
+            slot = int(info.get("slot") or 0)
+            acq = _acquire_slot(tid, slot)
+            if acq == "full":
+                continue  # 槽位排队满，下一轮再试
+            with _SLOT_LOCK:
+                _WAIT_DEPS.pop(tid, None)
+            if acq == "started":
+                _start_waiting_task(tid, slot)
+            else:
+                pos = _queue_position(slot, tid)
+                advance(tid, STATE_DISPATCH_PENDING,
+                        f"排队中（槽位 {slot}·第 {pos} 位）", state_name="排队中", queued=True)
+            launched += 1
+        except Exception as e:
+            print(f"[Orchestrator] 依赖放行异常({tid}): {e}")
+    return launched
+
+
+def _start_waiting_task(task_id: str, slot: int) -> None:
+    """依赖满足后真正启动:刷新计时 → 推派单事件 → 起线程。"""
+    try:
+        meta = get_task(task_id) or {}
+        now = time.time()
+        _set_task_fields(task_id,
+                         deadline_at=now + _limits()["task_timeout_sec"],
+                         metrics_started_at=now, queued=False, dev_slot=int(slot))
+        advance(task_id, STATE_DISPATCH_PENDING, f"依赖已满足，开始执行（槽位 {slot}）")
+        push_secondary_event(meta.get("session_id", "default"), "dispatch",
+                             str(meta.get("requirement") or ""),
+                             slot=int(slot), project=str(meta.get("project_name") or "default"),
+                             gen=str(task_id))
+        threading.Thread(target=_run_task, args=(task_id, int(slot)),
+                         daemon=True, name=f"orch-{task_id}").start()
+        print(f"[Orchestrator] 依赖已满足，启动:{task_id} slot={slot}", flush=True)
+    except Exception as e:
+        print(f"[Orchestrator] 依赖放行启动失败({task_id}): {e}")
+
 
 def _max_concurrency() -> int:
     try:
@@ -3466,6 +3597,10 @@ def start_timeout_guard(interval: int = 30) -> threading.Thread:
                 tick_timeout()
             except Exception as e:
                 print(f"[Orchestrator] 超时守护异常: {e}")
+            try:
+                tick_dependencies()
+            except Exception as e:
+                print(f"[Orchestrator] 依赖守护异常: {e}")
             time.sleep(max(5, int(interval or 30)))
     t = threading.Thread(target=_loop, daemon=True, name="orch-timeout-guard")
     t.start()
@@ -3534,6 +3669,33 @@ def submit_by_mention(requirement: str, session_id: str = "default",
             _set_task_fields(meta["task_id"], payload_len=int(payload_len))
         except Exception:
             pass
+    # 【2026-12-05 B4-lite】依赖前置:任务单写「依赖:T-xxxx」且前置未闭环 → 等待，不占槽位
+    _dep_ids: List[str] = []
+    try:
+        _dep_ids = extract_dep_ids((card or {}).get("depends") if isinstance(card, dict) else "")
+    except Exception:
+        _dep_ids = []
+    _pending_deps = []
+    for _d in _dep_ids:
+        _dm = get_task(_d)
+        if _dm and str(_dm.get("state_name") or "") not in TERMINAL_STATES:
+            _pending_deps.append(_d)
+    if _pending_deps:
+        try:
+            with _SLOT_LOCK:
+                _WAIT_DEPS[str(meta["task_id"])] = {
+                    "slot": int(forced), "deps": _pending_deps, "since": time.time()}
+        except Exception:
+            pass
+        advance(meta["task_id"], STATE_DISPATCH_PENDING,
+                f"等待依赖:{','.join(_pending_deps)}", state_name="等待依赖", queued=True)
+        print(f"[Orchestrator] 任务 {meta['task_id']} 等待依赖 {_pending_deps}（不占槽位）", flush=True)
+        return {"ok": True, "task_id": meta["task_id"], "waiting": True,
+                "deps": _pending_deps, "forced_slot": forced, "role_pool": pool}
+    # 【2026-12-05 B4-lite】同文件冲突提示（只提示，不阻塞）
+    _conflicts = find_file_conflicts(meta["task_id"], card)
+    if _conflicts:
+        print(f"[Orchestrator] ⚠️ 任务 {meta['task_id']} 与运行中任务路径有交集: {_conflicts}", flush=True)
     # 【2026-12-04 A 方案】先占槽位:忙则排队，排队满则拒绝；计时从真正开始时起算。
     _acq = _acquire_slot(meta["task_id"], forced)
     if _acq == "full":
@@ -3547,7 +3709,8 @@ def submit_by_mention(requirement: str, session_id: str = "default",
                 f"排队中（槽位 {forced}·第 {_pos} 位）", state_name="排队中", queued=True)
         print(f"[Orchestrator] 槽位{forced} 忙，任务 {meta['task_id']} 排队第 {_pos} 位", flush=True)
         return {"ok": True, "task_id": meta["task_id"], "queued": True, "position": _pos,
-                "state": "排队中", "forced_slot": forced, "role_pool": pool}
+                "state": "排队中", "forced_slot": forced, "role_pool": pool,
+                "conflicts": _conflicts}
     # 占位成功:刷新超时起点（排队时间不计入任务超时）
     try:
         _now = time.time()
@@ -3570,7 +3733,8 @@ def submit_by_mention(requirement: str, session_id: str = "default",
     threading.Thread(target=_run_task, args=(meta["task_id"], forced),
                      daemon=True, name=f"orch-{meta['task_id']}").start()
     return {"ok": True, "task_id": meta["task_id"], "queued": False,
-            "state": meta["state_name"], "forced_slot": forced, "role_pool": pool}
+            "state": meta["state_name"], "forced_slot": forced, "role_pool": pool,
+            "conflicts": _conflicts}
 
 def query_task(task_id: str) -> Dict[str, Any]:
     """查询单任务:meta 快照 + 开发/审查次级会话全文"""
