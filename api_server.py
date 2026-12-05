@@ -2308,35 +2308,45 @@ async def _chat_impl(req: ChatRequest):
     memory_prompt = "\n【历史关联记忆召回】召回记忆作为参考\n" + "\n".join([mem["content"] for mem in recall_result["memory_recall"]]) if recall_result["memory_recall"] else ""
     
     # 构造当前开发项目上下文Prompt（仅选中项目时生成，不占用会话轮数配额）
+    # 【2026-12-05】按用户口径取消「项目文件清单 + 绝对路径」注入:
+    #   早期这么做是因为模型不会主动查文件、常拼错路径；现在模型会自己 read_file/get_project_tree，
+    #   继续注入整份清单既占上下文又拖累缓存命中。
+    #   默认只保留一行"项目身份"（名称 + 根目录）；要恢复旧行为把 context.inject_project_files 设为 true。
+    _proj_files_on = bool((load_config().get("context") or {}).get("inject_project_files", False))
     project_context_prompt = ""
     if CURRENT_PROJECT.get("project_name"):
         project_root = os.path.normpath(CURRENT_PROJECT["project_root"]).replace("\\", "/")
         file_list = CURRENT_PROJECT.get("file_list", [])
-        # 生成所有文件的标准化绝对路径，统一/分隔符跨平台兼容
-        abs_file_list = []
-        for rel_path in file_list:
-            abs_path = os.path.normpath(os.path.join(project_root, rel_path)).replace("\\", "/")
-            # 二次兜底过滤:隔离清单变更后，即使 file_list 尚未重建，也不向 AI 上下文注入被隔离文件
-            if file_filter_config.is_isolated_path(abs_path):
-                continue
-            abs_file_list.append(abs_path)
-        # 拼接上下文内容
-        project_context_prompt = "\n========== 当前开发项目上下文 ==========\n"
-        project_context_prompt += f"当前开发项目名称:{CURRENT_PROJECT['project_name']}\n"
-        project_context_prompt += f"项目根目录完整绝对路径:{project_root}\n"
-        project_context_prompt += "项目文件清单（均为标准化绝对路径，可直接调用文件操作工具使用）:\n"
-        if not abs_file_list:
-            project_context_prompt += "✅ 当前为全局状态，如要进行项目开发请提醒用户选择相关项目，工作台使用项目隔离记忆方式\n"
+        if not _proj_files_on:
+            # 只保留一行项目身份（名称 + 根目录），不注入文件清单
+            project_context_prompt = (f"\n【当前项目】{CURRENT_PROJECT.get('project_name')}"
+                                      f"（根目录 {project_root}）\n")
         else:
-            # 文件数超过100个自动截断，避免占用过多上下文Token
-            if len(abs_file_list) > 100:
-                show_files = abs_file_list[:100]
-                project_context_prompt += "\n".join([f"- {p}" for p in show_files])
-                project_context_prompt += f"\n... 文件过多，仅显示前100个，可调用get_project_tree获取完整目录树\n"
+            # 生成所有文件的标准化绝对路径，统一/分隔符跨平台兼容
+            abs_file_list = []
+            for rel_path in file_list:
+                abs_path = os.path.normpath(os.path.join(project_root, rel_path)).replace("\\", "/")
+                # 二次兜底过滤:隔离清单变更后，即使 file_list 尚未重建，也不向 AI 上下文注入被隔离文件
+                if file_filter_config.is_isolated_path(abs_path):
+                    continue
+                abs_file_list.append(abs_path)
+            # 拼接上下文内容
+            project_context_prompt = "\n========== 当前开发项目上下文 ==========\n"
+            project_context_prompt += f"当前开发项目名称:{CURRENT_PROJECT['project_name']}\n"
+            project_context_prompt += f"项目根目录完整绝对路径:{project_root}\n"
+            project_context_prompt += "项目文件清单（均为标准化绝对路径，可直接调用文件操作工具使用）:\n"
+            if not abs_file_list:
+                project_context_prompt += "✅ 当前为全局状态，如要进行项目开发请提醒用户选择相关项目，工作台使用项目隔离记忆方式\n"
             else:
-                project_context_prompt += "\n".join([f"- {p}" for p in abs_file_list]) + "\n"
-        project_context_prompt += "💡 以上所有文件路径均为标准化绝对路径，统一使用/分隔符，可直接调用文件操作工具使用，无需自行拼接路径\n"
-        project_context_prompt += "==================================\n"
+                # 文件数超过100个自动截断，避免占用过多上下文Token
+                if len(abs_file_list) > 100:
+                    show_files = abs_file_list[:100]
+                    project_context_prompt += "\n".join([f"- {p}" for p in show_files])
+                    project_context_prompt += f"\n... 文件过多，仅显示前100个，可调用get_project_tree获取完整目录树\n"
+                else:
+                    project_context_prompt += "\n".join([f"- {p}" for p in abs_file_list]) + "\n"
+            project_context_prompt += "💡 以上所有文件路径均为标准化绝对路径，统一使用/分隔符，可直接调用文件操作工具使用，无需自行拼接路径\n"
+            project_context_prompt += "==================================\n"
 
     # 4. 拼接记忆到prompt
     # 【sys_tail / sys_head:inject_order 开关】

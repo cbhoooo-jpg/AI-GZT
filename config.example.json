@@ -38,6 +38,7 @@
     "context": {
         "real_history": true,
         "real_history_rounds": 8,
-        "real_history_max_chars": 80000
+        "real_history_max_chars": 80000,
+        "inject_project_files": false
     }
 }
