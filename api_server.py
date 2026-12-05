@@ -3974,6 +3974,10 @@ async def _chat_impl(req: ChatRequest):
     # 【方案B】保存本轮实际发送的消息（含工具结果），供下一轮原样复用
     try:
         if _ledger_on and _inject_order != "old":
+            # 补：最终回答（不含工具调用的收尾文本）也要进账本，否则下一轮只看到工具结果
+            _final_txt = str(current_response or "").strip()
+            if _final_txt and (not conv_msgs or conv_msgs[-1].get("role") != "assistant"):
+                conv_msgs.append({"role": "assistant", "content": _final_txt})
             import msg_ledger as _ml2
             _saved = _ml2.save(current_project_name, req.session_id, conv_msgs,
                                max_chars=int(_ctx_cfg.get("ledger_max_chars", 120000) or 120000))
