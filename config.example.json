@@ -31,13 +31,13 @@
         "max_saved_files": 50,
         "exec_cmd_timeout": 60,
         "aging_enabled": true,
-        "aging_keep_rounds": 4,
-        "aging_trigger_chars": 250000,
+        "aging_keep_rounds": 6,
+        "aging_trigger_chars": 450000,
         "aging_max_per_round": 3
     },
     "context": {
         "real_history": true,
-        "real_history_rounds": 6,
-        "real_history_max_chars": 60000
+        "real_history_rounds": 8,
+        "real_history_max_chars": 80000
     }
 }

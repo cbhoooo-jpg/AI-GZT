@@ -3,7 +3,7 @@
     "runtime": {
         "max_rework": 2,
         "task_timeout_sec": 2700,
-        "sub_session_rounds": 8
+        "sub_session_rounds": 10
     },
     "models": [
         {
@@ -20,7 +20,7 @@
             "timeout": 200,
             "temperature": 0.5,
             "max_tokens": 0,
-            "max_reply_rounds": 30,
+            "max_reply_rounds": 40,
             "max_chat_rounds": 15,
             "stream_output": true,
             "persona_name": "玲珑",
