@@ -34,5 +34,10 @@
         "aging_keep_rounds": 4,
         "aging_trigger_chars": 250000,
         "aging_max_per_round": 3
+    },
+    "context": {
+        "real_history": true,
+        "real_history_rounds": 6,
+        "real_history_max_chars": 60000
     }
 }

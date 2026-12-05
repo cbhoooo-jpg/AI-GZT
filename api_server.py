@@ -1954,7 +1954,7 @@ def _brief_history_answer(ans: str, max_chars: int = 500) -> str:
     return f"{ans[:half]}\n……（中略，共{len(ans)}字）……\n{ans[-half:]}"
 
 
-def _build_history_text(session_history: list) -> str:
+def _build_history_text(session_history: list, skip_last: int = 0) -> str:
     """方案B:历史记忆转文本块（倒序，最新在前），与向量召回一起放 tail 前部。
 
     - 输入:memory_cache 风格 [{"content": "用户问:...回答:...", "timestamp": 毫秒}]；
@@ -1963,8 +1963,10 @@ def _build_history_text(session_history: list) -> str:
     """
     if not session_history:
         return ""
+    # skip_last:最近 N 轮已改由真实消息承载，这里只拼"更早"的摘要
+    _src = session_history[:max(0, len(session_history) - int(skip_last or 0))] if skip_last else session_history
     items = []
-    for mem in reversed(session_history):
+    for mem in reversed(_src):
         if not isinstance(mem, dict):
             continue
         content = str(mem.get("content") or "").strip()
@@ -2305,12 +2307,35 @@ async def _chat_impl(req: ChatRequest):
         _orchestrator_cfg = {}
     _inject_order = str(_orchestrator_cfg.get("inject_order", "new") or "new")
 
+    # 【方案A 2026-12-05】上下文结构:最近 N 轮用真实消息（可缓存），更早的仍走摘要
+    _ctx_cfg = {}
+    try:
+        _ctx_cfg = load_config().get("context") or {}
+    except Exception:
+        _ctx_cfg = {}
+    _real_hist_on = bool(_ctx_cfg.get("real_history", True))
+    _real_rounds = int(_ctx_cfg.get("real_history_rounds", 6) or 6)
+    _real_max_chars = int(_ctx_cfg.get("real_history_max_chars", 60000) or 60000)
+    _real_msgs = []
+    if _real_hist_on:
+        try:
+            import context_builder as _cb
+            _real_msgs = _cb.build_real_history_msgs(session_history, rounds=_real_rounds,
+                                                     max_chars=_real_max_chars)
+            print(f"[CTX] 真实历史 {len(_real_msgs)} 条 / {sum(len(m['content']) for m in _real_msgs)} 字符"
+                  f"（rounds={_real_rounds}）")
+        except Exception as _cb_err:
+            print(f"⚠️ 真实历史构造失败（回退摘要）: {_cb_err}")
+            _real_msgs = []
+            _real_hist_on = False
+
     # 人设段
     # 【方案B】历史记忆文本块（倒序，最新在前）:new 时放 tail 前部；old 时历史回 messages
     _history_text = ""
     if _inject_order != "old":
         try:
-            _history_text = _build_history_text(session_history)
+            _history_text = _build_history_text(
+                session_history, skip_last=(_real_rounds if _real_msgs else 0))
         except Exception as _he:
             print(f"⚠️ 历史记忆文本块构造失败（不影响主对话）: {_he}")
             _history_text = ""
@@ -2360,6 +2385,12 @@ async def _chat_impl(req: ChatRequest):
         if req.system_prompt:
             sys_head += req.system_prompt
         sys_head += _fixed_block
+        if _real_msgs:
+            try:
+                import context_builder as _cb2
+                sys_head += "\n" + _cb2.real_history_marker() + "\n"
+            except Exception:
+                pass
         sys_tail = ""
         if _history_text.strip():
             sys_tail += _history_text + "\n"
@@ -2428,6 +2459,8 @@ async def _chat_impl(req: ChatRequest):
             for _m in current_session:
                 if isinstance(_m, dict) and _m.get("role") in ("user", "assistant") and _m.get("content"):
                     conv_msgs.append({"role": _m["role"], "content": _m["content"]})
+    if _real_msgs:
+        conv_msgs.extend(_real_msgs)
     conv_msgs.append({"role": "user", "content": content_list if use_direct_mode else content_list[0]['text']})
 
     # 【2026-12-04】按轮留存本轮的模型原文，供派发时挑选「含任务单/@角色」的那一轮。
