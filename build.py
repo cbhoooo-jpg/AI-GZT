@@ -38,6 +38,7 @@ _TEST_FILES = [
     "tests/test_verifier_ext.py",
     "tests/test_slot_queue.py",
     "tests/test_context_builder.py",
+    "tests/test_imports.py",
 ]
 
 

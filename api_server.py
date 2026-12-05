@@ -8,6 +8,7 @@ API服务层 V1.0
 4. 端口自动顺延，本地访问限制，安全可靠
 """
 import os
+import sys
 import mimetypes
 import json
 import socket
@@ -2363,7 +2364,8 @@ async def _chat_impl(req: ChatRequest):
         try:
             import context_builder as _cb
             _total = len(session_history or [])
-            _anchor = _ctx_anchor_get(req.session_id, _total, _real_rounds)
+            _ctx_key = f"{current_project_name}:{req.session_id}"  # 按项目+会话隔离锚点
+            _anchor = _ctx_anchor_get(_ctx_key, _total, _real_rounds)
             _slice = list(session_history or [])[_anchor:]
             _real_msgs = _cb.build_real_history_msgs(_slice, rounds=10 ** 6,
                                                      max_chars=_real_max_chars)
@@ -2371,7 +2373,7 @@ async def _chat_impl(req: ChatRequest):
             # 超预算 → 整体压缩一次:锚点重新落到最近 N 轮（此后又稳定追加）
             if _chars > _real_max_chars and _total > _real_rounds:
                 _anchor = max(0, _total - _real_rounds)
-                _ctx_anchor_set(req.session_id, _anchor)
+                _ctx_anchor_set(_ctx_key, _anchor)
                 _real_msgs = _cb.build_real_history_msgs(list(session_history)[_anchor:],
                                                          rounds=10 ** 6, max_chars=_real_max_chars)
                 _chars = sum(len(m["content"]) for m in _real_msgs)
