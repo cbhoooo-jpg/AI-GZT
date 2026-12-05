@@ -2323,6 +2323,16 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
             #   上抛后由 _run_task 的 except 统一收尾为「已中止」并回报主控。
             print(f"[Orchestrator] 模型调用失败(slot={slot}): {str(e)[:200]}")
             raise
+        # 【2026-12-05】次级用量估算（chat_with 不透出 usage，用字符数折算，标记 source=est）
+        try:
+            import usage_stats as _us_sec
+            _in_chars = sum(len(str(m.get("content") or "")) for m in (_call_msgs or []))
+            _us_sec.record(slot=slot, model="",
+                           prompt_tokens=int(_in_chars / 1.6),
+                           completion_tokens=int((len(str(text or "")) + len(str(reasoning or ""))) / 1.6),
+                           source="est", session_id=session_id)
+        except Exception:
+            pass
         cur = str(text or "")
         reasoning = str(reasoning or "")
         # 降级兜底:若流式回调未产生任何增量（模型端不支持 stream / 中途异常已降级整段），

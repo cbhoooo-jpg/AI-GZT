@@ -69,7 +69,8 @@ hidden_imports = [
     'orchestrator',         # 任务编排器（阶段4新增:api_server函数内延迟import，显式登记不依赖自动扫描，漏登记打包版必崩）
     'task_card',            # 【B1】任务单协议（api_server 顶层 import）
     'orch_metrics',         # 【B0】编排度量（orchestrator 顶层 import）
-    'cache_diag',           # 【缓存诊断】动态 import，显式登记
+    'cache_diag',
+    'usage_stats',          # 【用量看板】动态 import，显式登记           # 【缓存诊断】动态 import，显式登记
     'digest_box',           # 【B2】沉淀箱（函数内延迟 import）
     'verifier',             # 【B3】验收器（orchestrator 顶层 import）
     'media_reader',         # 媒体读取核心模块（阶段B新增:api_server/orchestrator函数内延迟import，显式登记不依赖自动扫描，漏登记则打包版读图/读视频必崩）

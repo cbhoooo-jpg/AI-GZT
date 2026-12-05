@@ -2442,6 +2442,7 @@ async def _chat_impl(req: ChatRequest):
     response = ""
     last_tool_calls = [] # 记录最近2次工具调用，检测重复调用死循环
     consecutive_errors = 0 # 连续错误计数，超过2次自动停止
+    _usage_snapshot = None  # 本次调用 usage（stream_options.include_usage 时才有）
     current_round = 1  # 记录当前交互轮次
     structured_content = ""  # 存储结构化的交互内容，用于记忆写入
     while current_calls < max_tool_calls:
@@ -2477,6 +2478,7 @@ async def _chat_impl(req: ChatRequest):
                 "temperature": float(_slot_cfg.get("temperature", 0.5) or 0.5),
                 "top_p": 0.9,
                 "stream": True,
+                "stream_options": {"include_usage": True},
                 "timeout": int(_slot_cfg.get("timeout", 200) or 200),
             }
             if _slot_max_tokens > 0:
@@ -2484,18 +2486,25 @@ async def _chat_impl(req: ChatRequest):
             if _reasoning_on:
                 # 双保险口径:方舟（doubao-seed 系）认 thinking；OpenAI 系认 reasoning_effort；互不认均为无害透传
                 _slot_call_kwargs["extra_body"] = {"thinking": {"type": "enabled"}, "reasoning_effort": "high"}
+            # 【2026-12-05】统一容错:任何可选参数（stream_options / extra_body）不被支持时，
+            #   去掉该参数原样重试一次，绝不因为"想统计用量"而让整轮对话失败。
+            async def _create_stream_with(kw):
+                return await asyncio.to_thread(lambda: _slot_client.chat.completions.create(**kw))
             try:
-                # 【FRONTEND-PERF-001 阶段一-改动2】原同步 httpx.Client 建连+等首包在事件循环内阻塞全站，
-                #   只把「建连拿 stream 对象」这一步丢线程池；后续 for chunk in output_stream 已由 _produce_chunks 后台线程接管，禁止再包。
-                output_stream = await asyncio.to_thread(lambda: _slot_client.chat.completions.create(**_slot_call_kwargs))
-            except TypeError as _reason_err:
-                # 兜底:客户端不认 thinking/reasoning_effort/extra_body → 去掉后原样重试一次（保证任何客户端都不再报错中断）
-                if _reasoning_on and ("reasoning_effort" in str(_reason_err) or "extra_body" in str(_reason_err) or "thinking" in str(_reason_err)):
-                    print(f"⚠️ 客户端不支持思考模式透传，已自动去掉该参数重试:{str(_reason_err)[:120]}")
+                output_stream = await _create_stream_with(_slot_call_kwargs)
+            except Exception as _call_err:
+                _emsg = str(_call_err)
+                _dropped = False
+                if "stream_options" in _emsg:
+                    _slot_call_kwargs.pop("stream_options", None)
+                    _dropped = True
+                if _reasoning_on and ("reasoning_effort" in _emsg or "extra_body" in _emsg or "thinking" in _emsg):
                     _slot_call_kwargs.pop("extra_body", None)
-                    output_stream = _slot_client.chat.completions.create(**_slot_call_kwargs)
-                else:
+                    _dropped = True
+                if not _dropped:
                     raise
+                print(f"⚠️ 部分调用参数不被支持，已去掉后重试:{_emsg[:120]}")
+                output_stream = await _create_stream_with(_slot_call_kwargs)
 
             current_response = ""
             current_calls += 1
@@ -2534,6 +2543,11 @@ async def _chat_impl(req: ChatRequest):
                     break
                 # 兼容 OpenAI SDK 对象（ChatCompletionChunk）与 dict 两种返回形态:SDK 对象属性访问优先，dict 下标兜底
                 # （切换 get_client(slot) 后返回的是 SDK 对象，chunk["choices"] 会抛 not subscriptable）
+                _u = getattr(chunk, "usage", None)
+                if _u is None and isinstance(chunk, dict):
+                    _u = chunk.get("usage")
+                if _u:
+                    _usage_snapshot = _u
                 _choices = getattr(chunk, "choices", None)
                 if _choices is None and isinstance(chunk, dict):
                     _choices = chunk.get("choices") or []
@@ -3721,7 +3735,7 @@ async def _chat_impl(req: ChatRequest):
                 else:
                     consecutive_errors = 0
                 # 达到错误上限直接停止
-                if consecutive_errors >=3:
+                if consecutive_errors >=5:   # 2026-12-05:3 太激进，改 5（50 次硬停仍在）
                     final_result = "\n".join([f"🔹 指令{i+1}执行结果：{res}" for i, res in enumerate(all_exec_results)])
                     # 追加工具执行结果到结构化记忆
                     structured_content += f"工具执行结果：{final_result}\n"
@@ -3844,6 +3858,28 @@ async def _chat_impl(req: ChatRequest):
             response = error_msg
             # P0-4: 致命错误必须跳出while，否则下一轮带着异常上下文继续推理，造成任务假死/中途断流
             break
+
+    # 【2026-12-05】真实用量落盘（stream_options.include_usage 生效时才有）
+    try:
+        if _usage_snapshot is not None:
+            import usage_stats as _us
+            def _uget(obj, key):
+                v = getattr(obj, key, None)
+                if v is None and isinstance(obj, dict):
+                    v = obj.get(key)
+                return int(v or 0)
+            _us.record(
+                slot=_slot_no,
+                model=str(_slot_cfg.get("model_name", "")),
+                prompt_tokens=_uget(_usage_snapshot, "prompt_tokens"),
+                completion_tokens=_uget(_usage_snapshot, "completion_tokens"),
+                cache_hit=_uget(_usage_snapshot, "prompt_cache_hit_tokens"),
+                cache_miss=_uget(_usage_snapshot, "prompt_cache_miss_tokens"),
+                source="api",
+                session_id=req.session_id,
+            )
+    except Exception as _ue:
+        print(f"[UsageStats] 主控用量记录失败（忽略）: {_ue}")
 
     # P0-4: done事件从循环内finally移到while外，整轮任务只推送一次
     # （原位置每轮工具调用都推done，前端误判任务结束提前关闭通道/熄灭能量条，是任务中断的核心原因之一）
@@ -5140,6 +5176,16 @@ async def orch_metrics_api(limit: int = 0):
         return {"code": 200, "msg": "ok", "data": _om.summary(int(limit or 0))}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"度量聚合失败: {str(e)}")
+
+
+@app.get("/api/orch/usage")
+async def orch_usage():
+    """模型用量与缓存命中看板数据（真实 usage 优先，次级为估算）。"""
+    try:
+        import usage_stats as _us
+        return {"code": 200, "msg": "ok", "data": _us.summary()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"用量聚合失败: {str(e)}")
 
 
 @app.get("/api/orch/running")

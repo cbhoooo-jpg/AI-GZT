@@ -22,6 +22,26 @@
           <span v-else class="metrics-chip">暂无度量数据</span>
           <button class="metrics-refresh" type="button" @click="loadMetrics">刷新</button>
         </div>
+        <div class="usage-panel">
+          <div class="usage-hd">
+            <span class="usage-title">模型消耗与缓存</span>
+            <span class="usage-note">输入/输出为 token；命中率来自 API 返回的缓存命中字段（次级为估算）</span>
+            <button class="metrics-refresh" type="button" @click="loadUsage">刷新</button>
+          </div>
+          <div class="usage-row usage-row-head">
+            <span>模型</span><span>调用</span><span>输入</span><span>输出</span><span>缓存命中</span>
+          </div>
+          <div v-for="u in usage.slots" :key="u.slot" class="usage-row">
+            <span>{{ u.slot }} · {{ u.model || '-' }}</span>
+            <span>{{ u.calls }}</span>
+            <span>{{ u.prompt_tokens }}</span>
+            <span>{{ u.completion_tokens }}</span>
+            <span :class="{ 'usage-warn': u.cache_hit_rate !== null && u.cache_hit_rate < 50 }">
+              {{ u.cache_hit_rate === null ? '—' : u.cache_hit_rate + '%' }}
+            </span>
+          </div>
+          <div v-if="!usage.slots.length" class="usage-empty">暂无用量数据（跑几轮对话/任务后出现）</div>
+        </div>
         <div class="box-div-nm567">
           <h2 class="box-h2-uady6">操作日志</h2>
           <button class="box-button-ytudm" type="button" @click="handleClear">清空日志</button>
@@ -110,6 +130,27 @@ interface MetricsSummary {
   interrupt_overridden: number
 }
 const metrics = ref<MetricsSummary | null>(null)
+
+interface UsageRow {
+  slot: number
+  model: string
+  calls: number
+  prompt_tokens: number
+  completion_tokens: number
+  cache_hit_tokens: number
+  cache_miss_tokens: number
+  cache_hit_rate: number | null
+}
+const usage = ref<{ slots: UsageRow[]; totals: Record<string, number | null> }>({ slots: [], totals: {} })
+
+async function loadUsage() {
+  try {
+    const data = await get<{ slots: UsageRow[]; totals: Record<string, number | null> }>('/api/orch/usage')
+    usage.value = data || { slots: [], totals: {} }
+  } catch {
+    // 看板不可用不影响日志页
+  }
+}
 
 async function loadMetrics() {
   try {
@@ -281,6 +322,7 @@ function getTypeClass(type: string) {
 onMounted(() => {
   loadLogs()
   loadMetrics()
+  loadUsage()
   startPolling()
   document.addEventListener('visibilitychange', handleVisibilityChange)
 })
@@ -697,4 +739,13 @@ onBeforeUnmount(() => {
   background: #ffffff;
   border-radius: 6px;
   cursor: pointer;
-}</style>
+}
+.usage-panel { margin-bottom: 12px; border: 1px solid #e5eaf2; border-radius: 8px; overflow: hidden; }
+.usage-hd { display: flex; align-items: center; gap: 10px; padding: 8px 12px; background: #f7f9fc; }
+.usage-title { font-size: 12px; font-weight: 600; color: #334155; }
+.usage-note { font-size: 11px; color: #8a94a6; }
+.usage-row { display: grid; grid-template-columns: 1.6fr 0.6fr 1fr 1fr 0.9fr; padding: 6px 12px; font-size: 12px; color: #334155; border-top: 1px solid #eef2f8; }
+.usage-row-head { background: #fbfcfe; color: #8a94a6; font-size: 11px; }
+.usage-warn { color: #b23b3b; font-weight: 600; }
+.usage-empty { padding: 12px; font-size: 12px; color: #8a94a6; text-align: center; }
+</style>
