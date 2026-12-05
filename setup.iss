@@ -22,9 +22,9 @@ SolidCompression=yes
 WizardStyle=modern
 
 ; 权限与架构
-PrivilegesRequired=admin
-ArchitecturesAllowed=x64
-ArchitecturesInstallIn64BitMode=x64
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 
 ; 卸载配置
 UninstallDisplayIcon={app}\AI_GZT.exe

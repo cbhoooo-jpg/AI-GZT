@@ -4,7 +4,8 @@ import os
 import sys
 import tempfile
 
-sys.path.insert(0, r"D:\AI仓库文件夹\AI智能助手")
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, _ROOT)
 import verifier as V
 
 ok = fail = 0

@@ -28,6 +28,90 @@ dis._get_const_info = _safe_get_const_info
 
 import PyInstaller.__main__
 
+# === 打包前置检查 / 占用重试（2026-12-05 CI） ===
+# 目的:①测试不过就不打包，避免"改坏了照样发版"；②杀软会短暂占用 build 中间产物，
+# 导致 update_exe_pe_checksum 权限失败 —— 统一清理+等待+重试一次。
+_SKIP_TESTS = "--skip-tests" in sys.argv
+_TEST_FILES = [
+    "tests/test_task_card.py",
+    "tests/test_verifier_b3.py",
+    "tests/test_verifier_ext.py",
+    "tests/test_slot_queue.py",
+]
+
+
+def _prebuild_checks() -> None:
+    """打包前跑单测；任一失败立即中止。"""
+    if _SKIP_TESTS:
+        print("⚠️ 已跳过打包前测试（--skip-tests）")
+        return
+    import subprocess
+    base = os.path.dirname(os.path.abspath(__file__))
+    print("🧪 打包前测试开始（失败即中止）...")
+    failed = []
+    for rel in _TEST_FILES:
+        p = os.path.join(base, rel)
+        if not os.path.exists(p):
+            failed.append((rel, "文件不存在"))
+            print(f"  ❌ {rel}: 文件不存在")
+            continue
+        r = subprocess.run([sys.executable, p], cwd=base, capture_output=True,
+                           text=True, encoding="utf-8", errors="ignore")
+        lines = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
+        summary = lines[-1] if lines else ""
+        if r.returncode != 0:
+            failed.append((rel, summary or f"退出码 {r.returncode}"))
+            print(f"  ❌ {rel}: {summary or r.returncode}")
+        else:
+            print(f"  ✅ {rel}: {summary}")
+    if failed:
+        print("\n❌ 打包前测试未通过，已中止打包：")
+        for rel, why in failed:
+            print(f"   - {rel}: {why}")
+        sys.exit(2)
+    print("✅ 打包前测试全部通过\n")
+
+
+def _clean_dir_with_retry(path: str, tries: int = 5) -> None:
+    """删除目录并重试（杀软/搜索索引会短暂占用 exe/pyd）。"""
+    import shutil
+    import time as _t
+    for i in range(tries):
+        if not os.path.exists(path):
+            return
+        try:
+            shutil.rmtree(path)
+            return
+        except PermissionError as e:
+            print(f"⚠️ 清理被占用（第{i + 1}/{tries}次）: {path} -> {e}")
+            _t.sleep(2)
+        except Exception as e:
+            print(f"⚠️ 清理失败（忽略）: {path} -> {e}")
+            return
+    print(f"⚠️ 清理仍未成功，继续打包: {path}")
+
+
+def _run_pyinstaller_with_retry(cmd_list) -> None:
+    """执行 PyInstaller；被占用时清理 build/dist 后重试一次。"""
+    import time as _t
+    try:
+        PyInstaller.__main__.run(cmd_list)
+    except Exception as e:
+        if "Permission" not in str(e) and "PermissionError" not in type(e).__name__:
+            raise
+        print(f"⚠️ 打包被占用（多为杀软扫描），清理后重试一次: {e}")
+        base = os.path.dirname(os.path.abspath(__file__))
+        _clean_dir_with_retry(os.path.join(base, "build", "AI_GZT"))
+        _clean_dir_with_retry(os.path.join(base, "dist", "AI_GZT"))
+        _t.sleep(3)
+        PyInstaller.__main__.run(cmd_list)
+
+
+# 仅跑测试不打包（CI / 本地快速校验）
+if "--checks-only" in sys.argv:
+    _prebuild_checks()
+    sys.exit(0)
+
 # 修复 Windows GBK 控制台下的 UnicodeEncodeError（emoji/中文 print 会崩）
 # 用户双击「一键打包.bat」时控制台默认 GBK，不加这段会在第一个 emoji print 处中断打包
 # 位置必须在第一个 print 之前（此处 import 区结束、BASE_DIR 之前，天然满足）
@@ -154,6 +238,7 @@ excludes = [
 for mod in excludes:
     cmd.append(f'--exclude-module={mod}')
 
+_prebuild_checks()
 print("🚀 开始执行打包，可能需要几分钟时间，请耐心等待...")
 print(f"📦 执行命令: PyInstaller {' '.join(cmd)}")
 
@@ -208,8 +293,8 @@ else:
     # PACK-TCL-FIX-001 B:同上
     print(f"❌ 未找到 Tk 核心运行时目录（需含 tk.tcl），中止打包。扫描候选: {_tcl_candidates}")
     sys.exit(1)
-# 执行打包
-PyInstaller.__main__.run(cmd)
+# 执行打包（被占用时自动清理重试一次）
+_run_pyinstaller_with_retry(cmd)
 
 # === PACK-TCL-FIX-001 C:产物后置校验（兜底闸门） ===
 # 任何上游原因（hook 覆盖、磁盘异常、PyInstaller 布局变更）导致的 Tcl/Tk 数据缺失，

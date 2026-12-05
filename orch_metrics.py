@@ -61,3 +61,57 @@ def recent(limit: int = 50) -> List[Dict[str, Any]]:
         return out
     except Exception:
         return []
+
+
+def summary(limit: int = 0) -> Dict[str, Any]:
+    """聚合度量（供 /api/orch/metrics 与报表使用）。
+
+    limit>0 时只看最近 N 条；limit<=0 看全部。
+    返回: total / closed / aborted / abort_rate / avg_wall_min /
+          verify_total / verify_passed / verify_failed / rework_tasks /
+          rework_rate / payload_avg / interrupt_overridden。
+    """
+    try:
+        if not os.path.exists(_METRICS_FILE):
+            return {"total": 0}
+        with open(_METRICS_FILE, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+        if limit and limit > 0:
+            lines = lines[-int(limit):]
+        rows = []
+        for ln in lines:
+            try:
+                rows.append(json.loads(ln))
+            except Exception:
+                continue
+        total = len(rows)
+        if not total:
+            return {"total": 0}
+        closed = sum(1 for r in rows if str(r.get("status") or "") == "已闭环")
+        aborted = total - closed
+        vt = sum(int(r.get("verify_total") or 0) for r in rows)
+        vp = sum(int(r.get("verify_passed") or 0) for r in rows)
+        vf = sum(int(r.get("verify_failed") or 0) for r in rows)
+        rework = sum(1 for r in rows if int(r.get("rework") or 0) > 0)
+        pl = [int(r.get("payload_len") or 0) for r in rows if int(r.get("payload_len") or 0) > 0]
+        wall = sum(int(r.get("wall_ms") or 0) for r in rows)
+        return {
+            "total": total,
+            "closed": closed,
+            "aborted": aborted,
+            "abort_rate": round(aborted * 100.0 / total, 1),
+            "avg_wall_min": round(wall / total / 60000.0, 1),
+            "verify_total": vt,
+            "verify_passed": vp,
+            "verify_failed": vf,
+            "rework_tasks": rework,
+            "rework_rate": round(rework * 100.0 / total, 1),
+            "payload_avg": (sum(pl) // len(pl)) if pl else 0,
+            "interrupt_overridden": sum(1 for r in rows if r.get("interrupt_overridden")),
+        }
+    except Exception as e:
+        try:
+            print(f"[Metrics] 聚合失败: {e}")
+        except Exception:
+            pass
+        return {"total": 0}

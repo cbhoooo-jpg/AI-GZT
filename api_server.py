@@ -5076,6 +5076,19 @@ async def orch_abort(req: Request):
         raise HTTPException(status_code=500, detail=f"编排任务中止失败: {str(e)}")
 
 
+@app.get("/api/orch/metrics")
+async def orch_metrics_api(limit: int = 0):
+    """编排度量聚合（任务数/中止率/验收/重试/载荷），供日志页看板与外部报表使用。
+
+    limit=0 表示全部历史；limit>0 只看最近 N 条。
+    """
+    try:
+        import orch_metrics as _om
+        return {"code": 200, "msg": "ok", "data": _om.summary(int(limit or 0))}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"度量聚合失败: {str(e)}")
+
+
 @app.get("/api/orch/running")
 async def orch_running():
     """正在执行 + 排队中的任务快照（派单窗轮询用，不依赖 SSE 信号）"""

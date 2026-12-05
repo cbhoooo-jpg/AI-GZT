@@ -8,6 +8,20 @@
   <div class="box-div-y3bin">
     <div class="box-div-b4hzb">
       <div class="box-div-4m7th">
+        <div class="metrics-strip">
+          <span class="metrics-title">编排度量</span>
+          <template v-if="metrics && metrics.total">
+            <span class="metrics-chip">任务 {{ metrics.total }}</span>
+            <span class="metrics-chip" :class="{ warn: metrics.abort_rate > 10 }">中止率 {{ metrics.abort_rate }}%</span>
+            <span class="metrics-chip">平均 {{ metrics.avg_wall_min }}min</span>
+            <span class="metrics-chip">验收 {{ metrics.verify_passed }}/{{ metrics.verify_total }}</span>
+            <span class="metrics-chip" :class="{ warn: metrics.verify_failed > 0 }">失败 {{ metrics.verify_failed }}</span>
+            <span class="metrics-chip">重试 {{ metrics.rework_rate }}%</span>
+            <span class="metrics-chip">载荷 {{ metrics.payload_avg }}字</span>
+          </template>
+          <span v-else class="metrics-chip">暂无度量数据</span>
+          <button class="metrics-refresh" type="button" @click="loadMetrics">刷新</button>
+        </div>
         <div class="box-div-nm567">
           <h2 class="box-h2-uady6">操作日志</h2>
           <button class="box-button-ytudm" type="button" @click="handleClear">清空日志</button>
@@ -79,6 +93,31 @@ interface LogItem {
 }
 
 const logList = ref<LogItem[]>([])
+
+/** 编排度量聚合（后端 /api/orch/metrics） */
+interface MetricsSummary {
+  total: number
+  closed: number
+  aborted: number
+  abort_rate: number
+  avg_wall_min: number
+  verify_total: number
+  verify_passed: number
+  verify_failed: number
+  rework_tasks: number
+  rework_rate: number
+  payload_avg: number
+  interrupt_overridden: number
+}
+const metrics = ref<MetricsSummary | null>(null)
+
+async function loadMetrics() {
+  try {
+    metrics.value = await get<MetricsSummary>('/api/orch/metrics')
+  } catch {
+    // 度量不可用不影响日志页
+  }
+}
 const keyword = ref('')
 const page = ref(1)
 const pageSize = ref(50)
@@ -241,6 +280,7 @@ function getTypeClass(type: string) {
 
 onMounted(() => {
   loadLogs()
+  loadMetrics()
   startPolling()
   document.addEventListener('visibilitychange', handleVisibilityChange)
 })
@@ -626,4 +666,35 @@ onBeforeUnmount(() => {
   white-space: nowrap;
   margin-left: 16px;
 }
-</style>
+
+.metrics-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  background: #f7f9fc;
+  border: 1px solid #e5eaf2;
+  border-radius: 8px;
+}
+.metrics-title { font-size: 12px; color: #666666; font-weight: 600; margin-right: 4px; }
+.metrics-chip {
+  font-size: 12px;
+  color: #334155;
+  background: #ffffff;
+  border: 1px solid #e2e8f2;
+  border-radius: 12px;
+  padding: 2px 8px;
+  white-space: nowrap;
+}
+.metrics-chip.warn { color: #b23b3b; border-color: #f0c9c9; background: #fff5f5; }
+.metrics-refresh {
+  margin-left: auto;
+  font-size: 12px;
+  padding: 3px 10px;
+  border: 1px solid #cfd8e6;
+  background: #ffffff;
+  border-radius: 6px;
+  cursor: pointer;
+}</style>
