@@ -4157,6 +4157,18 @@ async def _chat_impl(req: ChatRequest):
                 # 【2026-12-05】跨项目派发:任务单写了「项目:xxx」就按目标项目归属，否则用当前项目
                 _task_project = (str((_card or {}).get("project") or "").strip()
                                  or current_project_name)
+                # 校验:目标项目必须是仓库下真实存在的目录，否则回退当前项目（避免模型写描述性文字当项目名）
+                if _task_project != current_project_name:
+                    try:
+                        _cand = os.path.join(str(REPOSITORY_PATH or ""), _task_project)
+                        if not (REPOSITORY_PATH and os.path.isdir(_cand)):
+                            add_operation_log(
+                                "编排",
+                                f"任务单项目「{_task_project}」不是仓库下的有效目录，已回退当前项目「{current_project_name}」",
+                                "warning")
+                            _task_project = current_project_name
+                    except Exception:
+                        _task_project = current_project_name
                 _disp = _orch.submit_by_mention(_payload, req.session_id, forced_slot=_slot,
                                                 project_name=_task_project, card=_card,
                                                 main_turns=_turns_before,

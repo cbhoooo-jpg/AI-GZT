@@ -980,7 +980,8 @@ def build_role_pool(with_probe: bool = False) -> List[Dict[str, Any]]:
 def match_role_slot(pool: List[Dict[str, Any]], keyword: str,
                     exclude: Optional[List[int]] = None) -> Optional[int]:
     """兜底:按人设名 / 显示名子串就近匹配（仅当主控未给或给错槽位时使用,不静默乱派）"""
-    kw = str(keyword or "").strip()
+    # 【2026-12-05】容忍任务单写成「派给:@开发」——剥掉前导 @/＠ 再匹配
+    kw = str(keyword or "").strip().lstrip("@＠").strip()
     if not kw:
         return None
     skip = set(int(x) for x in (exclude or []))

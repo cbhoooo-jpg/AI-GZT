@@ -87,5 +87,10 @@ check("自动补文件断言", a2 is not None and a2["verify"].startswith("文�
 a3 = task_card.auto_card_from_text("只读核验 D:/AI仓库文件夹/文件生成/项目文档/项目主线.md 的行数")
 check("只读不生成断言", a3 is None, a3)
 
+
+# ---- 2026-12-05:派给写成 @角色 也要能解析 ----
+c2 = parse_card("【派发】\n类型:小改\n派给:@开发\n目标:x\n验收:人工|核\n【/派发】")
+check("派给带@也剥净", c2 is not None and c2.get("assignee") == "开发", c2)
+
 print(f"\n合计 PASS={ok} FAIL={fail}")
 sys.exit(0 if fail == 0 else 1)

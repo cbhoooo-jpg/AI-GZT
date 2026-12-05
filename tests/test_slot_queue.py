@@ -60,5 +60,9 @@ check("路径提取", O._task_paths({"scope": "D:/a/b.md;D:/c"}) == ["D:/a/b.md"
 check("路径重叠-父子", O._paths_overlap("D:/a/b", "D:/a/b/c") is True)
 check("路径重叠-前缀不算", O._paths_overlap("D:/a/b", "D:/a/bc") is False)
 
+
+check("角色匹配容忍前导@", O.match_role_slot(
+    [{"slot": 2, "persona_name": "开发", "display_name": "开发", "available": True}], "@开发") == 2)
+
 print(f"\n合计 PASS={ok} FAIL={fail}")
 sys.exit(0 if fail == 0 else 1)

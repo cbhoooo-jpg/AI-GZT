@@ -190,7 +190,15 @@ def parse_card(text: str) -> Optional[Dict[str, Any]]:
     card["type"] = normalize_type(str(card.get("type") or ""))
     card["lane"] = lane_of(card["type"])
     card["fast_lane"] = is_fast_lane(card["type"])
-    card["assignee"] = str(card.get("assignee") or "").strip()
+    card["assignee"] = str(card.get("assignee") or "").strip().lstrip("@＠").strip()
+    # 【2026-12-05】项目字段只取项目名本身:模型常写成「文件生成（项目外路径…）」
+    _proj = str(card.get("project") or "").strip()
+    if _proj:
+        _proj = re.split(r"[（(\s，,、;；:：/]+", _proj)[0].strip()
+        if _proj:
+            card["project"] = _proj
+        else:
+            card.pop("project", None)
     return card
 
 
