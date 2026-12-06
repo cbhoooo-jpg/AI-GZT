@@ -43,5 +43,8 @@
         "ledger": true,
         "ledger_max_chars": 400000,
         "context_window_tokens": 1000000
+    },
+    "llm": {
+        "stream_stall_sec": 180
     }
 }

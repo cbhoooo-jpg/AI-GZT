@@ -2700,8 +2700,18 @@ async def _chat_impl(req: ChatRequest):
             _producer_thread = threading.Thread(target=_produce_chunks, daemon=True)
             _producer_thread.start()
 
+            # 【2026-12-06】流式卡住检测:上游只发了 usage 却不结束流时，避免线程永久等待
+            try:
+                _stall_sec = int((load_config().get("llm") or {}).get("stream_stall_sec", 180) or 180)
+            except Exception:
+                _stall_sec = 180
             while True:
-                chunk = await _chunk_queue.get()
+                try:
+                    chunk = await asyncio.wait_for(_chunk_queue.get(), timeout=_stall_sec)
+                except asyncio.TimeoutError:
+                    _stream_stop.set()
+                    print(f"⚠️ 模型流式输出卡住超过 {_stall_sec}s（槽位 {_slot_no}），按中断处理")
+                    raise RuntimeError(f"模型流式输出卡住超过 {_stall_sec}s（上游未结束流）")
                 if chunk is _chunk_sentinel:
                     break
                 if isinstance(chunk, tuple) and len(chunk) == 2 and chunk[0] == "__stream_error__":
@@ -5376,6 +5386,23 @@ async def orch_metrics_api(limit: int = 0):
         return {"code": 200, "msg": "ok", "data": _om.summary(int(limit or 0))}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"度量聚合失败: {str(e)}")
+
+
+@app.get("/api/diag/threads")
+async def diag_threads():
+    """诊断用:输出所有线程的调用栈（排查"任务卡住不动"）。"""
+    try:
+        import sys as _sys, traceback as _tb, threading as _th
+        frames = _sys._current_frames()
+        out = []
+        for t in _th.enumerate():
+            fr = frames.get(t.ident)
+            stack = "".join(_tb.format_stack(fr, limit=8)) if fr else ""
+            out.append({"thread": t.name, "daemon": t.daemon,
+                        "stack": stack[-3000:]})
+        return {"code": 200, "msg": "ok", "data": out}
+    except Exception as e:
+        return {"code": 500, "msg": f"线程栈获取失败:{e}", "data": None}
 
 
 @app.get("/api/orch/interactions")
