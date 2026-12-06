@@ -42,6 +42,7 @@ _TEST_FILES = [
     "tests/test_card_chain.py",
     "tests/test_dispatch_gate.py",
     "tests/test_interaction_stats.py",
+    "tests/test_prompt_lint.py",
     "tests/test_imports.py",
 ]
 
@@ -76,6 +77,17 @@ def _prebuild_checks() -> None:
             print(f"   - {rel}: {why}")
         sys.exit(2)
     print("✅ 打包前测试全部通过\n")
+
+    # 提示词冲突扫描（警告级，不阻断打包）
+    try:
+        _lint = os.path.join(base, "prompt_lint.py")
+        if os.path.exists(_lint):
+            _r = subprocess.run([sys.executable, _lint], cwd=base, capture_output=True,
+                                text=True, encoding="utf-8", errors="ignore")
+            for _ln in ((_r.stdout or "").strip().splitlines() or [])[:12]:
+                print("  " + _ln)
+    except Exception as _le:
+        print(f"  ⚠️ 提示词冲突检查跳过: {_le}")
 
 
 def _clean_dir_with_retry(path: str, tries: int = 5) -> None:

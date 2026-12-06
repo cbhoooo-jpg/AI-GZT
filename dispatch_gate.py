@@ -10,7 +10,8 @@
 import re
 from typing import Any, Dict, Optional
 
-_FRONTEND_HINTS = (".vue", "index.html", "template", "前端", "static/", ".html", ".js", ".tsx", ".jsx")
+# 只认「机器断言里的前端文件路径」，不认人工说明里提到的“前端”二字
+_FRONTEND_HINTS = (".vue", "index.html", ".html", "templates/", "static/", ".tsx", ".jsx", ".js", ".ts")
 _FEATURE_TYPES = ("功能", "feature", "开发")
 
 
@@ -18,9 +19,14 @@ def is_feature(card: Dict[str, Any]) -> bool:
     return str((card or {}).get("type") or "").strip() in _FEATURE_TYPES
 
 
+def _machine_part(verify: str) -> str:
+    """只取 人工| 之前的机器断言部分（人工说明里的文字不算证据）。"""
+    return str(verify or "").split("人工|")[0]
+
+
 def has_frontend_evidence(card: Dict[str, Any]) -> bool:
-    """验收里是否含 链路| 断言或前端文件路径。"""
-    verify = str((card or {}).get("verify") or "")
+    """机器断言里是否含 链路| 或前端文件路径（不看人工说明）。"""
+    verify = _machine_part((card or {}).get("verify"))
     if "链路|" in verify or "link|" in verify.lower():
         return True
     low = verify.lower()
