@@ -27,6 +27,10 @@ def main():
     for n in SR.FILES:
         with open(os.path.join(tmp, n), "w", encoding="utf-8") as f:
             f.write('{"x":1}\n')
+    # 预置旧备份，验证会被清理
+    for n in SR.FILES:
+        with open(os.path.join(tmp, n + ".bak_20260101_000000"), "w", encoding="utf-8") as f:
+            f.write("old")
 
     done = SR.reset()
     check("返回已清空文件", set(done) == set(SR.FILES), done)
@@ -34,7 +38,7 @@ def main():
         p = os.path.join(tmp, n)
         check(f"{n} 已清空", os.path.getsize(p) == 0)
     baks = [f for f in os.listdir(tmp) if ".bak_" in f]
-    check("有备份文件", len(baks) >= len(SR.FILES), baks)
+    check("不产生备份文件", baks == [], baks)
 
     # 再清一次（空文件不应报错）
     done2 = SR.reset()
