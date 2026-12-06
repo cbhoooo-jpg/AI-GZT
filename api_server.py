@@ -5421,6 +5421,18 @@ async def diag_threads():
         return {"code": 500, "msg": f"线程栈获取失败:{e}", "data": None}
 
 
+@app.post("/api/orch/stats/reset")
+async def reset_orch_stats():
+    """清空统计看板数据（备份后清空，便于测试观察）。"""
+    try:
+        import stats_reset as _sr
+        done = _sr.reset()
+        add_operation_log("统计", "已清空统计看板数据:" + ",".join(done), "info")
+        return {"code": 200, "msg": f"已清空 {len(done)} 个统计文件", "data": done}
+    except Exception as e:
+        return {"code": 500, "msg": f"清空失败:{e}", "data": None}
+
+
 @app.get("/api/orch/interactions")
 async def get_interactions(project: str = ""):
     """主控交互统计:派发率/提问率/方案率（验证"少请示"）。"""

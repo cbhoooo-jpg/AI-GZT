@@ -4,6 +4,9 @@
       <div class="stats-hd">
         <h2 class="stats-title">统计看板</h2>
         <button class="stats-btn" type="button" @click="loadAll">刷新</button>
+        <button class="stats-btn stats-btn-danger" type="button" :disabled="resetting" @click="resetStats">
+          {{ resetting ? '清空中…' : '清空统计' }}
+        </button>
       </div>
 
       <div class="stats-card">
@@ -52,7 +55,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import LayoutPageO0x2f from '@/layouts/LayoutPageO0x2f.vue'
-import { get } from '@/api/request'
+import { get, post } from '@/api/request'
 
 interface MetricsSummary {
   total: number
@@ -74,6 +77,7 @@ interface UsageRow {
   cache_hit_source?: string
 }
 
+const resetting = ref(false)
 const metrics = ref<MetricsSummary | null>(null)
 const usage = ref<{ slots: UsageRow[] }>({ slots: [] })
 
@@ -93,6 +97,20 @@ function loadAll() {
   loadUsage()
 }
 
+async function resetStats() {
+  if (!window.confirm('确定清空统计？将备份后清空：编排度量、模型消耗、缓存诊断。任务与配置不受影响。')) return
+  resetting.value = true
+  try {
+    const r = await post<{ msg?: string }>('/api/orch/stats/reset', {})
+    window.alert(r?.msg || '已清空统计')
+    await Promise.all([loadMetrics(), loadUsage()])
+  } catch (e) {
+    window.alert('清空失败：' + String(e))
+  } finally {
+    resetting.value = false
+  }
+}
+
 onMounted(loadAll)
 </script>
 
@@ -101,6 +119,8 @@ onMounted(loadAll)
 .stats-hd { display: flex; align-items: center; justify-content: space-between; }
 .stats-title { font-size: 16px; color: #1f2a3d; }
 .stats-btn { font-size: 12px; padding: 4px 12px; border: 1px solid #cfd8e6; background: #fff; border-radius: 6px; cursor: pointer; }
+.stats-btn-danger { color: #b23b3b; border-color: #f0c9c9; margin-left: 8px; }
+.stats-btn-danger[disabled] { opacity: 0.6; cursor: not-allowed; }
 .stats-card { border: 1px solid #e5eaf2; border-radius: 8px; overflow: hidden; background: #fff; }
 .stats-card-hd { display: flex; align-items: center; gap: 10px; padding: 10px 12px; background: #f7f9fc; }
 .stats-card-hd > span:first-child { font-size: 13px; font-weight: 600; color: #334155; }

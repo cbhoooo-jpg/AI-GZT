@@ -44,6 +44,7 @@ _TEST_FILES = [
     "tests/test_interaction_stats.py",
     "tests/test_prompt_lint.py",
     "tests/test_rag_busy.py",
+    "tests/test_stats_reset.py",
     "tests/test_imports.py",
 ]
 
@@ -184,7 +185,8 @@ hidden_imports = [
     'msg_ledger',
     'card_chain',
     'dispatch_gate',
-    'interaction_stats',   # 【交互打点】动态 import，显式登记       # 【派发门禁】动态 import，显式登记          # 【卡片链】动态 import，显式登记          # 【上下文账本】动态 import，显式登记     # 【上下文】动态 import，显式登记          # 【用量看板】动态 import，显式登记           # 【缓存诊断】动态 import，显式登记
+    'interaction_stats',
+    'stats_reset',         # 【统计清空】动态 import，显式登记   # 【交互打点】动态 import，显式登记       # 【派发门禁】动态 import，显式登记          # 【卡片链】动态 import，显式登记          # 【上下文账本】动态 import，显式登记     # 【上下文】动态 import，显式登记          # 【用量看板】动态 import，显式登记           # 【缓存诊断】动态 import，显式登记
     'digest_box',           # 【B2】沉淀箱（orchestrator/api_server 函数内延迟 import）
     'verifier',             # 【B3】验收器（orchestrator 顶层 import）
     # === FastAPI/Starlette/Web服务依赖的标准库模块（因第三方库被exclude，静态分析无法识别，强制收集） ===
