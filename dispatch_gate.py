@@ -1,0 +1,58 @@
+# -*- coding: utf-8 -*-
+"""派发门禁（2026-12-06）
+
+背景实测：主控会把"功能需求"改判成「排查/小改」，绕开"后端/前端/联调三卡"，
+导致前端卡永远不出现（三条需求前端遗漏 2/3）。
+
+门禁 1：功能卡必须带前端证据（`链路|` 断言或前端文件路径），否则拒绝派发并回执原因。
+门禁 2：排查卡结论为"可行/建议实现"时，自动提醒主控补派实现卡。
+"""
+import re
+from typing import Any, Dict, Optional
+
+_FRONTEND_HINTS = (".vue", "index.html", "template", "前端", "static/", ".html", ".js", ".tsx", ".jsx")
+_FEATURE_TYPES = ("功能", "feature", "开发")
+
+
+def is_feature(card: Dict[str, Any]) -> bool:
+    return str((card or {}).get("type") or "").strip() in _FEATURE_TYPES
+
+
+def has_frontend_evidence(card: Dict[str, Any]) -> bool:
+    """验收里是否含 链路| 断言或前端文件路径。"""
+    verify = str((card or {}).get("verify") or "")
+    if "链路|" in verify or "link|" in verify.lower():
+        return True
+    low = verify.lower()
+    return any(h in low for h in _FRONTEND_HINTS)
+
+
+def validate(card: Dict[str, Any]) -> Optional[str]:
+    """返回拒绝原因；None 表示通过。"""
+    if not is_feature(card):
+        return None
+    if has_frontend_evidence(card):
+        return None
+    goal = str((card or {}).get("goal") or "")[:60]
+    return (f"功能卡「{goal}」缺少前端/链路验收：验收里必须有 `链路|后端文件::文本::前端文件::文本`"
+            f"或明确的前端文件路径（如 templates/index.html）。"
+            f"请补断言后重派，或拆成 后端/前端/联调 三卡并用 `链:`/`链序:` 串联。")
+
+
+_IMPL_HINTS = ("可行", "可以实现", "建议实现", "可落地", "实施建议", "可以实施", "推荐实现")
+_NEG_HINTS = ("不可行", "不建议", "无法实现", "不建议实现", "不建议落地", "不可实施")
+
+
+def report_suggests_impl(report: str) -> bool:
+    txt = str(report or "")
+    if not txt:
+        return False
+    # 否定词优先：「不可行」里含「可行」，必须先排除
+    if any(n in txt for n in _NEG_HINTS):
+        return False
+    return any(h in txt for h in _IMPL_HINTS)
+
+
+def impl_reminder(task_id: str, goal: str) -> str:
+    return (f"【排查结论·待补实现】{task_id}（{str(goal or '')[:40]}）的报告显示「可行/建议实现」。"
+            f"请补派实现卡：功能类要带 `链路|` 验收，并用 `链:`/`链序:` 串联后端/前端/联调。")

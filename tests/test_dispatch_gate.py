@@ -1,0 +1,59 @@
+# -*- coding: utf-8 -*-
+"""派发门禁单测。"""
+import os
+import sys
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, _ROOT)
+import dispatch_gate as G
+
+ok = fail = 0
+
+
+def check(name, cond, extra=""):
+    global ok, fail
+    if cond:
+        ok += 1
+        print(f"  PASS {name}")
+    else:
+        fail += 1
+        print(f"  FAIL {name} {extra}")
+
+
+def main():
+    # 功能卡：有链路断言 → 通过
+    c1 = {"type": "功能", "goal": "加导出",
+          "verify": "链路|app.py::/api/x::templates/index.html::/api/x"}
+    check("功能卡带链路通过", G.validate(c1) is None, G.validate(c1))
+
+    # 功能卡：只有前端路径也算通过
+    c2 = {"type": "功能", "goal": "改页面", "verify": "包含|templates/index.html::按钮"}
+    check("功能卡带前端路径通过", G.validate(c2) is None, G.validate(c2))
+
+    # 功能卡：纯后端口径 → 拒绝
+    c3 = {"type": "功能", "goal": "加接口", "verify": "包含|app.py::/api/x;命令|pytest"}
+    reason = G.validate(c3)
+    check("纯后端功能卡被拒", reason is not None and "前端" in reason, reason)
+
+    # 非功能卡不受限
+    c4 = {"type": "小改", "goal": "改文档", "verify": "包含|a.md::x"}
+    check("小改卡不拦", G.validate(c4) is None, G.validate(c4))
+    c5 = {"type": "排查", "goal": "查", "verify": "人工|核"}
+    check("排查卡不拦", G.validate(c5) is None, G.validate(c5))
+
+    # 大小写/英文类型
+    c6 = {"type": "feature", "goal": "x", "verify": "file|app.py"}
+    check("feature 卡同规则", G.validate(c6) is not None, G.validate(c6))
+
+    # 排查报告关键词
+    check("报告含可行→提醒", G.report_suggests_impl("结论：可以实现，建议补充接口") is True)
+    check("报告无关键词→不提醒", G.report_suggests_impl("结论：不可行，数据缺失") is False)
+    check("空报告不提醒", G.report_suggests_impl("") is False)
+    check("提醒文案含链", "链:" in G.impl_reminder("T-1", "做导出"))
+
+    print(f"\n合计 PASS={ok} FAIL={fail}")
+    return 0 if fail == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

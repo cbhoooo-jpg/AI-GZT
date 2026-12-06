@@ -3344,6 +3344,20 @@ def _run_task_impl(task_id: str, forced_slot: Optional[int] = None) -> None:
                 _report_out = _report_out + "\n\n" + verifier.format_result(_verify_res)
             except Exception:
                 pass
+        # 【2026-12-06 门禁2】排查卡结论"可行"→ 提醒主控补派实现卡
+        try:
+            import dispatch_gate as _dg2
+            if str((card or {}).get("type") or "") == "排查" and _dg2.report_suggests_impl(_report_out):
+                _rem = _dg2.impl_reminder(task_id, (card or {}).get("goal"))
+                try:
+                    if _MAIN_INJECTOR:
+                        _MAIN_INJECTOR(_rem, "系统")
+                    print(f"[Gate] 排查可行，已提醒主控补派实现:{task_id}")
+                except Exception:
+                    pass
+        except Exception as _g2e:
+            print(f"[Gate] 排查提醒异常（忽略）: {_g2e}")
+
         # 一次性落盘 1 条（1 轮）:结构/字段/时间戳/条目粒度 与主模型逐字同构。
         # 累积片段优先用 history_out（每轮 AI 正文 + "工具执行结果:…" 段）,
         # 若模型端未产生任何中间轮（_history_parts 为空）则回退到最后一轮原文 dev_report,
@@ -3693,6 +3707,21 @@ def submit_by_mention(requirement: str, session_id: str = "default",
         return {"ok": False, "msg": f"未匹配到角色:{target_keyword or forced_slot}"}
     if not any(int(it["slot"]) == forced and it.get("available", True) for it in pool):
         return {"ok": False, "msg": f"目标槽位不可用:{forced}"}
+    # 【2026-12-06 门禁1】功能卡必须带前端/链路验收，否则拒绝派发并回执主控
+    try:
+        import dispatch_gate as _dg
+        _reason = _dg.validate(card)
+        if _reason:
+            print(f"[Gate] 拒绝派发:{_reason}")
+            try:
+                if _MAIN_INJECTOR:
+                    _MAIN_INJECTOR(f"【派发被拒】{_reason}", "系统")
+            except Exception:
+                pass
+            return {"task_id": "", "error": _reason}
+    except Exception as _ge:
+        print(f"[Gate] 校验异常（放行）: {_ge}")
+
     meta = create_task(req, session_id, project_name, card=card, main_turns=main_turns)
     # 【2026-12-06】卡片链登记（防"后端做完、前端卡忘了派"）
     try:
