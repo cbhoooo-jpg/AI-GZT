@@ -15,6 +15,23 @@ _FRONTEND_HINTS = (".vue", "index.html", ".html", "templates/", "static/", ".tsx
 _FEATURE_TYPES = ("功能", "feature", "开发")
 
 
+def _log_rejection(card: Dict[str, Any]) -> None:
+    try:
+        import json as _json, os as _os, sys as _sys, time as _time
+        base = _os.path.dirname(_sys.executable) if getattr(_sys, "frozen", False) else _os.path.dirname(_os.path.abspath(__file__))
+        d = _os.path.join(base, "logs")
+        _os.makedirs(d, exist_ok=True)
+        row = {"ts": _time.strftime("%Y-%m-%d %H:%M:%S"),
+               "type": (card or {}).get("type"),
+               "assignee": (card or {}).get("assignee"),
+               "goal": str((card or {}).get("goal") or "")[:120],
+               "verify": str((card or {}).get("verify") or "")[:300]}
+        with open(_os.path.join(d, "gate_rejections.jsonl"), "a", encoding="utf-8") as f:
+            f.write(_json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 def is_feature(card: Dict[str, Any]) -> bool:
     return str((card or {}).get("type") or "").strip() in _FEATURE_TYPES
 
@@ -33,6 +50,15 @@ def has_frontend_evidence(card: Dict[str, Any]) -> bool:
     return any(h in low for h in _FRONTEND_HINTS)
 
 
+# 审查/文档/调研/媒体岗：不实现前端，不适用"功能卡前端证据"门禁
+_NON_IMPL_ROLES = ("审查", "文档", "调研", "图片视频", "图片视频处理", "测试")
+
+
+def is_non_impl_role(card: Dict[str, Any]) -> bool:
+    who = str((card or {}).get("assignee") or "").strip()
+    return any(r in who for r in _NON_IMPL_ROLES)
+
+
 def validate(card: Dict[str, Any]) -> Optional[str]:
     """返回拒绝原因；None 表示通过。
 
@@ -43,9 +69,12 @@ def validate(card: Dict[str, Any]) -> Optional[str]:
     """
     if not is_feature(card):
         return None
+    if is_non_impl_role(card):
+        return None  # 审查/文档/调研不写前端，免门禁
     if has_frontend_evidence(card):
         return None
     goal = str((card or {}).get("goal") or "")[:60]
+    _log_rejection(card)
     reason = str((card or {}).get("backend_only") or "").strip()
     if reason:
         verify = str((card or {}).get("verify") or "")

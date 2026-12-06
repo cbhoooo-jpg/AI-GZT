@@ -73,6 +73,16 @@ def main():
            "verify": "包含|app.py::date_from;包含|templates/index.html::date_from;人工|核对"}
     check("机器断言含前端路径通过", G.validate(c11) is None, G.validate(c11))
 
+
+    # 审查/文档/调研卡豁免前端门禁（它们不写前端）
+    for role in ("审查", "文档", "调研", "图片视频处理"):
+        c = {"type": "功能", "assignee": role, "goal": "核验后端",
+             "verify": "包含|app.py::x;命令|pytest"}
+        check(f"{role}卡免门禁", G.validate(c) is None, G.validate(c))
+    # 开发卡仍受限
+    c = {"type": "功能", "assignee": "开发", "goal": "加接口", "verify": "包含|app.py::x"}
+    check("开发卡仍被拦", G.validate(c) is not None)
+
     print(f"\n合计 PASS={ok} FAIL={fail}")
     return 0 if fail == 0 else 1
 

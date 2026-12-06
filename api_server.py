@@ -4407,7 +4407,22 @@ async def _chat_impl(req: ChatRequest):
                                                 project_name=_task_project, card=_card,
                                                 main_turns=_turns_before,
                                                 payload_len=len(_payload))
-                _dispatched = True
+                _disp_err = str((_disp or {}).get("error") or "")
+                if _disp_err:
+                    # 【2026-12-06】派发被拒必须可见：操作日志 + 前端提示，避免"静默丢失"
+                    try:
+                        add_operation_log("编排", f"派发被拒：{_disp_err[:160]}", "warning")
+                    except Exception:
+                        pass
+                    try:
+                        push_sse_message(str(req.session_id or "default"),
+                                         {"type": "system",
+                                          "content": f"⚠️ 派发被拒：{_disp_err}"})
+                    except Exception:
+                        pass
+                    print(f"[Gate] 派发被拒（已提示用户）：{_disp_err[:160]}")
+                else:
+                    _dispatched = True
                 # 【2026-12-05 B4-lite】依赖等待 / 同文件冲突 → 显式留痕（不唤醒主控，避免事件循环死锁）
                 try:
                     if (_disp or {}).get("waiting"):
