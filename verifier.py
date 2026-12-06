@@ -45,6 +45,8 @@ _TAG_MAP = {
     "包含": "contains", "contains": "contains",
     "不包含": "not_contains", "not_contains": "not_contains",
     "计数": "count", "count": "count",
+    "计数≥": "count_ge", "计数>=": "count_ge", "count_ge": "count_ge",
+    "链路": "link", "link": "link",
     "行数≤": "lines_max", "行数<=": "lines_max", "lines_max": "lines_max",
     "行数≥": "lines_min", "行数>=": "lines_min", "lines_min": "lines_min",
     "行数": "lines", "lines": "lines",
@@ -56,8 +58,8 @@ _TAG_MAP = {
     "人工": "manual", "manual": "manual",
 }
 _TAG_RE = re.compile(
-    r"^(行数≤|行数≥|行数<=|行数>=|命令输出不含|命令输出含|命令不含|命令含|无文件|不包含|计数|行数|一致|文件|目录|文件夹|包含|命令|人工"
-    r"|lines_max|lines_min|cmd_not_contains|cmd_contains|no_files|not_contains|count|lines|same|file|dir|contains|cmd|manual)"
+    r"^(行数≤|行数≥|行数<=|行数>=|命令输出不含|命令输出含|命令不含|命令含|无文件|不包含|计数≥|计数>=|计数|链路|行数|一致|文件|目录|文件夹|包含|命令|人工"
+    r"|lines_max|lines_min|cmd_not_contains|cmd_contains|no_files|not_contains|count_ge|count|link|lines|same|file|dir|contains|cmd|manual)"
     r"\s*[|｜:：]\s*(.*)$", re.I)
 
 
@@ -92,6 +94,31 @@ def parse_assertions(verify_text: str) -> List[Dict[str, Any]]:
                               "needle": needle.strip(), "raw": seg})
             else:
                 items.append({"type": "manual", "arg": seg, "raw": seg})
+            continue
+        if kind == "link":
+            # 链路|文件A::文本A::文件B::文本B —— 证明两端都接上
+            parts = arg.split("::")
+            if len(parts) >= 4:
+                items.append({"type": "link",
+                              "left": parts[0].strip(), "left_needle": parts[1].strip(),
+                              "right": parts[2].strip(), "right_needle": parts[3].strip(),
+                              "raw": seg})
+            else:
+                items.append({"type": "manual", "arg": seg, "raw": seg})
+            continue
+        if kind == "count_ge":
+            parts = arg.split("::")
+            if len(parts) >= 3:
+                try:
+                    expect = int(parts[-1].strip())
+                except (TypeError, ValueError):
+                    expect = None
+                if expect is not None:
+                    items.append({"type": "count_ge", "path": parts[0].strip(),
+                                  "needle": "::".join(parts[1:-1]).strip(),
+                                  "expect": expect, "raw": seg})
+                    continue
+            items.append({"type": "manual", "arg": seg, "raw": seg})
             continue
         if kind == "count":
             parts = arg.split("::")
@@ -278,6 +305,49 @@ def run(assertions: List[Dict[str, Any]], base_dir: str) -> Dict[str, Any]:
                             content = f.read()
                         item["ok"] = needle not in content
                         item["detail"] = "未出现（通过）" if item["ok"] else f"仍出现:{needle[:60]}"
+                    except Exception as e:
+                        item["ok"] = False
+                        item["detail"] = f"读取失败:{str(e)[:120]}"
+            elif kind == "link":
+                pl = _resolve(base, a.get("left", ""))
+                pr = _resolve(base, a.get("right", ""))
+                ln = str(a.get("left_needle", ""))
+                rn = str(a.get("right_needle", ""))
+                if not pl or not pr or not (os.path.isfile(pl) and os.path.isfile(pr)):
+                    item["ok"] = False
+                    item["detail"] = "链路一端文件不存在或路径非法"
+                else:
+                    try:
+                        with open(pl, "r", encoding="utf-8", errors="ignore") as f:
+                            cl = f.read()
+                        with open(pr, "r", encoding="utf-8", errors="ignore") as f:
+                            cr = f.read()
+                        has_l = ln in cl
+                        has_r = rn in cr
+                        item["ok"] = has_l and has_r
+                        if item["ok"]:
+                            item["detail"] = "两端均已接上"
+                        else:
+                            item["detail"] = ("左端缺少「%s」" % ln if not has_l else "") +                                              ("；" if not has_l and not has_r else "") +                                              ("右端缺少「%s」" % rn if not has_r else "")
+                    except Exception as e:
+                        item["ok"] = False
+                        item["detail"] = f"读取失败:{str(e)[:120]}"
+            elif kind == "count_ge":
+                p = _resolve(base, a.get("path", ""))
+                needle = str(a.get("needle", ""))
+                expect = int(a.get("expect", 0))
+                if not p or not os.path.isfile(p):
+                    item["ok"] = False
+                    item["detail"] = "文件不存在或路径非法"
+                elif not needle:
+                    item["ok"] = None
+                    item["detail"] = "未给计数文本"
+                else:
+                    try:
+                        with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                            actual = f.read().count(needle)
+                        item["ok"] = actual >= expect
+                        item["detail"] = f"实际出现 {actual} 次（要求 ≥{expect}）"
                     except Exception as e:
                         item["ok"] = False
                         item["detail"] = f"读取失败:{str(e)[:120]}"

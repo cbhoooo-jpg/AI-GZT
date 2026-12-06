@@ -108,6 +108,19 @@ def main():
     r = one("目录|不存在目录")
     check("dir 失败", r["failed"] == 1, r)
 
+
+    # ---- 链路 / 计数≥ ----
+    r = one("链路|主线.md::T-1::归档.md::T-2")
+    check("link 两端接上", r["passed"] == 1, r)
+    r = one("链路|主线.md::不存在的词::归档.md::T-2")
+    check("link 左端缺失判失败", r["failed"] == 1, r)
+    r = one("链路|主线.md::T-1")
+    check("link 参数不足退化为人工", r["skipped"] == 1, r)
+    r = one("计数≥|主线.md::T-::2")
+    check("count_ge 通过", r["passed"] == 1, r)
+    r = one("计数≥|主线.md::T-::3")
+    check("count_ge 不足判失败", r["failed"] == 1, r)
+
     print(f"\n合计 PASS={ok} FAIL={fail}")
     return 0 if fail == 0 else 1
 

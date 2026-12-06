@@ -27,6 +27,13 @@ CONFIG_FILES = [
     PROJECT_ROOT / 'models_config.example.json',
 ]
 RULES_FILE = SCRIPT_DIR / '工具调用规则.md'
+# 【2026-12-06】按槽位注入作业手册 → fixed_prompt_3（静态内容，可被缓存）
+#   手册单独成文件，便于独立修改，不挤占人设字数
+HANDBOOK_MAP = {
+    1: '手册/主控作业手册.md',
+    2: '手册/开发作业手册.md',
+    3: '手册/审查作业手册.md',
+}
 FILE_PATTERN = re.compile(r'^(\d)(.+)\.md$')
 
 
@@ -102,6 +109,29 @@ def apply_changes(data, persona_files, rules_text, dry_run):
         else:
             for m in models:
                 m['fixed_prompt_1'] = rules_text
+
+    # 【2026-12-06】作业手册 → fixed_prompt_3（按槽位注入，静态内容可缓存）
+    for slot_no, rel in HANDBOOK_MAP.items():
+        try:
+            hp = SCRIPT_DIR / rel
+            if not hp.exists():
+                warnings.append(f'手册缺失:{rel}')
+                continue
+            htext = hp.read_text(encoding='utf-8').strip()
+            if not htext:
+                warnings.append(f'手册为空:{rel}')
+                continue
+            if slot_no not in by_slot:
+                warnings.append(f'手册槽位不存在:slot={slot_no}（{rel}）')
+                continue
+            changed.append({'slot': slot_no, 'handbook': rel,
+                            'fixed_prompt_3_chars': len(htext)})
+            if dry_run:
+                print(f'[DRY-RUN] 槽位{slot_no} fixed_prompt_3 将写入 {rel}（{len(htext)} 字符）')
+            else:
+                by_slot[slot_no]['fixed_prompt_3'] = htext
+        except Exception as e:
+            warnings.append(f'手册写入失败 {rel}: {e}')
 
     return changed, warnings
 
