@@ -3707,20 +3707,19 @@ def submit_by_mention(requirement: str, session_id: str = "default",
         return {"ok": False, "msg": f"未匹配到角色:{target_keyword or forced_slot}"}
     if not any(int(it["slot"]) == forced and it.get("available", True) for it in pool):
         return {"ok": False, "msg": f"目标槽位不可用:{forced}"}
-    # 【2026-12-06 门禁1】功能卡必须带前端/链路验收，否则拒绝派发并回执主控
+    # 【2026-12-06 提示制】功能卡缺前端/链路验收时，不阻断派发，只提醒主控自行判断补卡
     try:
         import dispatch_gate as _dg
-        _reason = _dg.validate(card)
-        if _reason:
-            print(f"[Gate] 拒绝派发:{_reason}")
+        _advice = _dg.validate(card)
+        if _advice:
+            print(f"[Gate] 提示:{_advice}")
             try:
                 if _MAIN_INJECTOR:
-                    _MAIN_INJECTOR(f"【派发被拒】{_reason}", "系统")
+                    _MAIN_INJECTOR(f"【派发提示】{_advice}", "系统")
             except Exception:
                 pass
-            return {"task_id": "", "error": _reason}
     except Exception as _ge:
-        print(f"[Gate] 校验异常（放行）: {_ge}")
+        print(f"[Gate] 校验异常（忽略）: {_ge}")
 
     meta = create_task(req, session_id, project_name, card=card, main_turns=main_turns)
     # 【2026-12-06】卡片链登记（防"后端做完、前端卡忘了派"）

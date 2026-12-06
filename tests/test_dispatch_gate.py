@@ -33,7 +33,7 @@ def main():
     # 功能卡：纯后端口径 → 拒绝
     c3 = {"type": "功能", "goal": "加接口", "verify": "包含|app.py::/api/x;命令|pytest"}
     reason = G.validate(c3)
-    check("纯后端功能卡被拒", reason is not None and "前端" in reason, reason)
+    check("纯后端功能卡返回提示", reason is not None and "前端" in reason, reason)
 
     # 非功能卡不受限
     c4 = {"type": "小改", "goal": "改文档", "verify": "包含|a.md::x"}
@@ -58,15 +58,15 @@ def main():
     check("纯后端+命令证据通过", G.validate(c7) is None, G.validate(c7))
     c8 = {"type": "功能", "goal": "定时任务", "backend_only": "定时清理",
           "verify": "人工|看一眼"}
-    check("纯后端缺命令证据被拒", G.validate(c8) is not None, G.validate(c8))
+    check("纯后端缺证据返回提示", G.validate(c8) is not None, G.validate(c8))
     c9 = {"type": "功能", "goal": "加页面", "verify": "包含|app.py::x"}
-    check("功能无证据无声明被拒", G.validate(c9) is not None, G.validate(c9))
+    check("无证据无声明返回提示", G.validate(c9) is not None, G.validate(c9))
 
 
     # 人工说明里提到“前端”不算证据
     c10 = {"type": "功能", "goal": "加筛选",
            "verify": "包含|app.py::date_from;人工|前端后续再补，界面要加日期框"}
-    check("人工提前端不算证据", G.validate(c10) is not None, G.validate(c10))
+    check("人工提前端不算证据（返回提示）", G.validate(c10) is not None, G.validate(c10))
 
     # 机器断言里有前端文件路径 → 通过
     c11 = {"type": "功能", "goal": "加筛选",
@@ -81,7 +81,12 @@ def main():
         check(f"{role}卡免门禁", G.validate(c) is None, G.validate(c))
     # 开发卡仍受限
     c = {"type": "功能", "assignee": "开发", "goal": "加接口", "verify": "包含|app.py::x"}
-    check("开发卡仍被拦", G.validate(c) is not None)
+    check("开发卡仍会提示", G.validate(c) is not None)
+
+    # 提示制：返回值是提示文案，不是拒绝
+    c12 = {"type": "功能", "assignee": "开发", "goal": "x", "verify": "包含|app.py::x"}
+    r12 = G.validate(c12)
+    check("提示文案以「提示」开头", bool(r12) and r12.startswith("提示"), r12)
 
     print(f"\n合计 PASS={ok} FAIL={fail}")
     return 0 if fail == 0 else 1

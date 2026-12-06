@@ -26,7 +26,7 @@ def _log_rejection(card: Dict[str, Any]) -> None:
                "assignee": (card or {}).get("assignee"),
                "goal": str((card or {}).get("goal") or "")[:120],
                "verify": str((card or {}).get("verify") or "")[:300]}
-        with open(_os.path.join(d, "gate_rejections.jsonl"), "a", encoding="utf-8") as f:
+        with open(_os.path.join(d, "gate_advice.jsonl"), "a", encoding="utf-8") as f:
             f.write(_json.dumps(row, ensure_ascii=False) + "\n")
     except Exception:
         pass
@@ -60,7 +60,7 @@ def is_non_impl_role(card: Dict[str, Any]) -> bool:
 
 
 def validate(card: Dict[str, Any]) -> Optional[str]:
-    """返回拒绝原因；None 表示通过。
+    """返回提示原因（提示制，不阻断派发）；None 表示无需提示。
 
     - 功能卡：有 链路|/前端路径 → 通过；
               有 `纯后端:理由` 且验收含可执行证据（命令|/文件|）→ 通过（记录理由）；
@@ -81,12 +81,12 @@ def validate(card: Dict[str, Any]) -> Optional[str]:
         if ("命令|" in verify) or ("文件|" in verify):
             print(f"[Gate] 纯后端功能放行（理由:{reason[:40]}）")
             return None
-        return (f"功能卡「{goal}」声明了纯后端（理由:{reason[:40]}），但验收缺少可执行证据。"
+        return (f"提示：功能卡「{goal}」声明了纯后端（理由:{reason[:40]}），但验收缺少可执行证据。"
                 f"请补 `命令|…` 或 `文件|…` 断言后重派。")
-    return (f"功能卡「{goal}」缺少前端/链路验收：验收里必须有 `链路|后端文件::文本::前端文件::文本`"
+    return (f"提示：功能卡「{goal}」缺少前端/链路验收，建议补卡。验收建议用 `链路|后端文件::文本::前端文件::文本`"
             f"或明确的前端文件路径（如 templates/index.html）。"
             f"确属纯后端（定时任务/爬虫/CLI/数据管道）时，请写 `纯后端:理由` 并补 命令|/文件| 断言。"
-            f"否则请拆成 后端/前端/联调 三卡并用 `链:`/`链序:` 串联。")
+            f"或拆成 后端/前端/联调 三卡并用 `链:`/`链序:` 串联；由你判断是否补派。")
 
 
 _IMPL_HINTS = ("可行", "可以实现", "建议实现", "可落地", "实施建议", "可以实施", "推荐实现")
