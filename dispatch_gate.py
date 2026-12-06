@@ -59,6 +59,23 @@ def is_non_impl_role(card: Dict[str, Any]) -> bool:
     return any(r in who for r in _NON_IMPL_ROLES)
 
 
+_DEV_ROLE = "开发"
+_RESEARCH_ROLE = "调研"
+
+
+def role_advice(card: Dict[str, Any]) -> Optional[str]:
+    """任务类型与角色不匹配时给提示（提示制，不阻断）。"""
+    t = str((card or {}).get("type") or "").strip()
+    who = str((card or {}).get("assignee") or "").strip()
+    if t == "排查" and _RESEARCH_ROLE in who:
+        return ("提示：这是代码排查（定位 bug/根因），建议派**开发**而不是调研；"
+                "调研只做外部检索与资料汇总。排查完由同一开发续修复。")
+    if t == "调研" and _DEV_ROLE in who:
+        return ("提示：这是调研（外部资料/方案对比），建议派**调研**而不是开发；"
+                "开发应专注代码排查与修复。")
+    return None
+
+
 def validate(card: Dict[str, Any]) -> Optional[str]:
     """返回提示原因（提示制，不阻断派发）；None 表示无需提示。
 
@@ -67,6 +84,9 @@ def validate(card: Dict[str, Any]) -> Optional[str]:
               两者都没有 → 拒绝。
     - 小改/排查/文档等：不拦。
     """
+    _ra = role_advice(card)
+    if _ra:
+        return _ra
     if not is_feature(card):
         return None
     if is_non_impl_role(card):

@@ -88,6 +88,17 @@ def main():
     r12 = G.validate(c12)
     check("提示文案以「提示」开头", bool(r12) and r12.startswith("提示"), r12)
 
+
+    # 排查/调研 角色分工提示
+    c13 = {"type": "排查", "assignee": "调研", "goal": "查 bug", "verify": "人工|核"}
+    r13 = G.validate(c13)
+    check("排查派调研→提示", bool(r13) and "开发" in r13, r13)
+    c14 = {"type": "调研", "assignee": "开发", "goal": "查资料", "verify": "人工|核"}
+    r14 = G.validate(c14)
+    check("调研派开发→提示", bool(r14) and "调研" in r14, r14)
+    c15 = {"type": "排查", "assignee": "开发", "goal": "查 bug", "verify": "人工|核"}
+    check("排查派开发→不提示", G.validate(c15) is None, G.validate(c15))
+
     print(f"\n合计 PASS={ok} FAIL={fail}")
     return 0 if fail == 0 else 1
 

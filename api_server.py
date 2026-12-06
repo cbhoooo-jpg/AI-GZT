@@ -1563,7 +1563,14 @@ async def _run_rag(fn, *args):
     """把 RAG 调用投递到专用线程池，避免与 asyncio 默认池争抢（返回 fd 结果供 await）。"""
     import rag_manager as _rag_module
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(_rag_module.RAG_EXECUTOR, fn, *args)
+    _t0 = time.time()
+    try:
+        return await loop.run_in_executor(_rag_module.RAG_EXECUTOR, fn, *args)
+    finally:
+        # 【2026-12-06】记录 RAG 写索引耗时，用于排查"改文件后卡住"
+        _cost = time.time() - _t0
+        if _cost > 2:
+            print(f"[RAG] {getattr(fn, '__name__', 'op')} {str(args[0] if args else '')[:60]} 耗时 {_cost:.1f}s")
 
 def broadcast_file_change():
     """全局广播文件变动事件到所有前端连接，支持同步线程调用"""
