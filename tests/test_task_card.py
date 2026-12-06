@@ -92,5 +92,13 @@ check("只读不生成断言", a3 is None, a3)
 c2 = parse_card("【派发】\n类型:小改\n派给:@开发\n目标:x\n验收:人工|核\n【/派发】")
 check("派给带@也剥净", c2 is not None and c2.get("assignee") == "开发", c2)
 
+
+# ---- 2026-12-06:卡片链字段 ----
+_c1 = parse_card("【派发】\n类型:功能\n派给:开发\n链:功能看板\n链序:2/3\n目标:前端卡\n验收:人工|核\n【/派发】")
+check("chain 名称", _c1 and _c1.get("chain") == "功能看板", _c1)
+check("chain_seq/total", _c1 and _c1.get("chain_seq") == 2 and _c1.get("chain_total") == 3, _c1)
+_c2 = parse_card("【派发】\n类型:功能\n派给:开发\n链序:1\n目标:x\n验收:人工|核\n【/派发】")
+check("链序无斜杠按1处理", _c2 and _c2.get("chain_seq") == 1, _c2)
+
 print(f"\n合计 PASS={ok} FAIL={fail}")
 sys.exit(0 if fail == 0 else 1)

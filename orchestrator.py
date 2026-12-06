@@ -3578,6 +3578,12 @@ def _run_task(task_id: str, forced_slot: Optional[int] = None) -> None:
                 )
             except Exception as _me:
                 print(f"[Orchestrator] 度量记录失败（不影响任务）: {_me}")
+        # 【2026-12-06】卡片链标记完成
+        try:
+            import card_chain as _cc2
+            _cc2.mark_done(task_id)
+        except Exception as _cce2:
+            print(f"[Orchestrator] 卡片链标记失败（不影响任务）: {_cce2}")
         # 【2026-12-04 A 方案】释放槽位并拉起排队任务（可能同时腾出多个槽位）
         try:
             _mm = get_task(task_id) or {}
@@ -3688,6 +3694,16 @@ def submit_by_mention(requirement: str, session_id: str = "default",
     if not any(int(it["slot"]) == forced and it.get("available", True) for it in pool):
         return {"ok": False, "msg": f"目标槽位不可用:{forced}"}
     meta = create_task(req, session_id, project_name, card=card, main_turns=main_turns)
+    # 【2026-12-06】卡片链登记（防"后端做完、前端卡忘了派"）
+    try:
+        if isinstance(card, dict) and str(card.get("chain") or "").strip():
+            import card_chain as _cc
+            _cc.register(project_name, str(card.get("chain")),
+                         int(card.get("chain_seq") or 1),
+                         int(card.get("chain_total") or 1),
+                         meta["task_id"])
+    except Exception as _cce:
+        print(f"[Orchestrator] 卡片链登记失败（不影响任务）: {_cce}")
     # 【2026-12-04】记录实际派发文本长度（按轮挑选后应明显小于整段），供度量对比
     if payload_len:
         try:

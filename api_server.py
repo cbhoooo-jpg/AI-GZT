@@ -1237,6 +1237,29 @@ def _build_running_tasks_block() -> str:
     return "\n".join(lines) + "\n"
 
 
+def _build_card_chains_block() -> str:
+    """「未完成卡片链」注入:提醒主控补派缺号的卡（后端/前端/联调）。
+
+    例:功能看板 共 3 张，已完成 1、2，缺第 3 张 → 提示补派。
+    """
+    try:
+        import card_chain as _cc
+        proj = (CURRENT_PROJECT or {}).get("project_name") or ""
+        items = _cc.pending(proj)
+    except Exception:
+        return ""
+    if not items:
+        return ""
+    lines = ["", "========== 未完成卡片链 =========="]
+    for it in items:
+        done = "、".join(str(x) for x in it.get("done") or []) or "无"
+        miss = "、".join(str(x) for x in it.get("missing") or [])
+        lines.append(f"「{it['chain']}」共 {it['total']} 张:已完成 {done}；**缺第 {miss} 张，请补派**")
+    lines.append("（同链的卡用 依赖:前一张任务号 串联，不必等回报再派）")
+    lines.append("==================================")
+    return "\n".join(lines) + "\n"
+
+
 def _strip_naked_tool_json(text: str) -> str:
     """【M1·根因修复】剥离"无标记包裹的裸工具调用对象"文本块。
 
@@ -2493,6 +2516,11 @@ async def _chat_impl(req: ChatRequest):
         sys_tail += _build_running_tasks_block()
     except Exception as _rbe:
         print(f"⚠️ 进行中任务注入失败（不影响主对话）: {_rbe}")
+    # 【2026-12-06】未完成卡片链提醒
+    try:
+        sys_tail += _build_card_chains_block()
+    except Exception as _cbe:
+        print(f"⚠️ 卡片链注入失败（不影响主对话）: {_cbe}")
     # 【历史对话】不再拼成字符串塞进 system（原「最近N轮对话」段已删除），
     # 改为下方 conv_msgs 构造的真实 user/assistant 消息对，保证历史在前、身份规则在后紧邻生成
 

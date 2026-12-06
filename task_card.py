@@ -97,6 +97,10 @@ _FIELD_ALIASES = {
     #   根因:主控让文档去处理「文件生成」项目的沉淀箱，meta.project_name 却被记成当前项目
     #   「动画视频引擎」→ 度量分组、沉淀分流都会错位。
     "项目": "project", "项目名": "project", "目标项目": "project", "project": "project",
+    # 【2026-12-06】卡片链:同一功能拆多张卡时，用「链:名称 链序:1/3」串联，
+    #   代码据此提醒主控补派缺号卡（防"后端做完、前端卡忘了派"）。
+    "链": "chain", "卡片链": "chain", "chain": "chain",
+    "链序": "chain_seq", "卡序": "chain_seq", "chain_seq": "chain_seq",
 }
 
 
@@ -191,6 +195,24 @@ def parse_card(text: str) -> Optional[Dict[str, Any]]:
     card["lane"] = lane_of(card["type"])
     card["fast_lane"] = is_fast_lane(card["type"])
     card["assignee"] = str(card.get("assignee") or "").strip().lstrip("@＠").strip()
+    # 链序格式 "1/3" 或 "1"
+    _seq_raw = str(card.get("chain_seq") or "").strip()
+    _chain_total = 0
+    _chain_seq = 0
+    if _seq_raw:
+        if "/" in _seq_raw:
+            a, b = _seq_raw.split("/", 1)
+            try:
+                _chain_seq, _chain_total = int(a.strip()), int(b.strip())
+            except (TypeError, ValueError):
+                _chain_seq = _chain_total = 0
+        else:
+            try:
+                _chain_seq = int(_seq_raw)
+            except (TypeError, ValueError):
+                _chain_seq = 0
+    card["chain_seq"] = _chain_seq
+    card["chain_total"] = _chain_total or (_chain_seq if _chain_seq else 0)
     # 【2026-12-05】项目字段只取项目名本身:模型常写成「文件生成（项目外路径…）」
     _proj = str(card.get("project") or "").strip()
     if _proj:
