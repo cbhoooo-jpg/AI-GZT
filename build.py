@@ -43,6 +43,7 @@ _TEST_FILES = [
     "tests/test_dispatch_gate.py",
     "tests/test_interaction_stats.py",
     "tests/test_prompt_lint.py",
+    "tests/test_rag_busy.py",
     "tests/test_imports.py",
 ]
 

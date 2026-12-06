@@ -166,6 +166,29 @@ def _save_update_cache():
         pass
 
 
+# 【2026-12-06】RAG 忙标记:供"流式卡住检测"避让（索引期间不算模型卡住）
+_BUSY_LOCK = threading.Lock()
+_BUSY_COUNT = 0
+
+
+def _busy_enter():
+    global _BUSY_COUNT
+    with _BUSY_LOCK:
+        _BUSY_COUNT += 1
+
+
+def _busy_exit():
+    global _BUSY_COUNT
+    with _BUSY_LOCK:
+        _BUSY_COUNT = max(0, _BUSY_COUNT - 1)
+
+
+def rag_busy() -> bool:
+    """是否有 RAG 写索引任务在跑（嵌入/建库）。"""
+    with _BUSY_LOCK:
+        return _BUSY_COUNT > 0
+
+
 def _with_write_lock(method):
     """写操作互斥装饰器:等价于 'with self._write_lock:' 包住整个方法体
 
@@ -465,7 +488,6 @@ class CodeRAGManager:
                 _emit(buf, symbol)
         return result
     
-    @_with_write_lock
     def add_file(self, file_path: str):
         """添加单个文件到RAG库，自动提取项目归属标签"""
         # 降级模式:无依赖 / 权重缺失时直接返回False，不执行向量操作（不会走到 _encode，无 AttributeError 风险）
@@ -498,22 +520,25 @@ class CodeRAGManager:
                 project_name = rel_path.replace("\\", "/").split("/")[0]
 
         # 统一使用规范化的绝对正斜杠路径，避免同一文件因正/反斜杠差异重复入库
-        self.delete_file(abs_file_path)
-        # 切片并添加新索引
+        # 【2026-12-06 P0】嵌入移出写锁:先算向量（耗时），再进锁做删旧+写库，避免索引期间堵住其它写操作
         slices = self._slice_code(content, abs_file_path, project_name)
         if not slices:
             return False
-        # 生成embedding:使用带[文件][符号]前缀的 embed_text，并统一走 L2 归一化（与 IndexFlatIP 索引配套）
         texts = [s.get("embed_text") or s["content"] for s in slices]
-        embs = self._encode(texts)
-        # 按id写入索引与meta（IndexIDMap支持按id精确删除，id与meta key一一对应）
-        ids = list(range(self.next_id, self.next_id + len(slices)))
-        self.next_id += len(slices)
-        self.index.add_with_ids(np.array(embs, dtype=np.float32), np.array(ids, dtype=np.int64))
-        for _id, _slice in zip(ids, slices):
-            # embed_text 体积大且只用于编码，落盘前剔除，避免索引文件膨胀
-            self.meta[str(_id)] = {k: v for k, v in _slice.items() if k != "embed_text"}
-        self._save_index()
+        _busy_enter()
+        try:
+            embs = self._encode(texts)
+        finally:
+            _busy_exit()
+        with self._write_lock:
+            # 锁内只做"删旧 + 写新"的原子替换
+            self.delete_file(abs_file_path)
+            ids = list(range(self.next_id, self.next_id + len(slices)))
+            self.next_id += len(slices)
+            self.index.add_with_ids(np.array(embs, dtype=np.float32), np.array(ids, dtype=np.int64))
+            for _id, _slice in zip(ids, slices):
+                self.meta[str(_id)] = {k: v for k, v in _slice.items() if k != "embed_text"}
+            self._save_index()
         return True
     
     @_with_write_lock
@@ -570,8 +595,16 @@ class CodeRAGManager:
             _save_update_cache()
             return True
 
-    @_with_write_lock
     def build_full_index(self, root_dir: str = None) -> Dict:
+        """公开入口:标记 RAG 忙，供流式卡住检测避让。"""
+        _busy_enter()
+        try:
+            return self._build_full_index_impl(root_dir)
+        finally:
+            _busy_exit()
+
+    @_with_write_lock
+    def _build_full_index_impl(self, root_dir: str = None) -> Dict:
         """全量扫描项目目录构建索引，返回统计结果（优化版:增量校验+多线程预处理+批量生成向量）"""
         # 降级模式:无依赖时直接返回空结果，不执行向量操作
         if not HAS_RAG_DEPENDENCIES or self.emb_model is None:

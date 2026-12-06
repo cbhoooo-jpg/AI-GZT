@@ -2716,6 +2716,15 @@ async def _chat_impl(req: ChatRequest):
                 try:
                     chunk = await asyncio.wait_for(_chunk_queue.get(), timeout=_stall_sec)
                 except asyncio.TimeoutError:
+                    # 【2026-12-06 P0】RAG 建索引期间不判卡住（避免误杀正常任务）
+                    try:
+                        import rag_manager as _rm
+                        _rag_busy = bool(_rm.rag_busy())
+                    except Exception:
+                        _rag_busy = False
+                    if _rag_busy:
+                        print(f"[LLM] {_stall_sec}s 无输出，但 RAG 正在建索引，继续等待（槽位 {_slot_no}）")
+                        continue
                     _stream_stop.set()
                     print(f"⚠️ 模型流式输出卡住超过 {_stall_sec}s（槽位 {_slot_no}），按中断处理")
                     raise RuntimeError(f"模型流式输出卡住超过 {_stall_sec}s（上游未结束流）")
