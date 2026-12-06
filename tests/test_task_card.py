@@ -100,5 +100,10 @@ check("chain_seq/total", _c1 and _c1.get("chain_seq") == 2 and _c1.get("chain_to
 _c2 = parse_card("【派发】\n类型:功能\n派给:开发\n链序:1\n目标:x\n验收:人工|核\n【/派发】")
 check("链序无斜杠按1处理", _c2 and _c2.get("chain_seq") == 1, _c2)
 
+
+# ---- 2026-12-06:纯后端声明字段 ----
+_c3 = parse_card("【派发】\n类型:功能\n派给:开发\n纯后端:定时任务无页面\n目标:x\n验收:命令|pytest\n【/派发】")
+check("纯后端字段解析", _c3 and _c3.get("backend_only") == "定时任务无页面", _c3)
+
 print(f"\n合计 PASS={ok} FAIL={fail}")
 sys.exit(0 if fail == 0 else 1)

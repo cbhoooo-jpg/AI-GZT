@@ -100,6 +100,9 @@ _FIELD_ALIASES = {
     # 【2026-12-06】卡片链:同一功能拆多张卡时，用「链:名称 链序:1/3」串联，
     #   代码据此提醒主控补派缺号卡（防"后端做完、前端卡忘了派"）。
     "链": "chain", "卡片链": "chain", "chain": "chain",
+    # 【2026-12-06】纯后端功能声明:定时任务/爬虫/CLI/数据管道等无页面入口，显式写明理由
+    "纯后端": "backend_only", "仅后端": "backend_only", "免前端": "backend_only",
+    "backend_only": "backend_only",
     "链序": "chain_seq", "卡序": "chain_seq", "chain_seq": "chain_seq",
 }
 

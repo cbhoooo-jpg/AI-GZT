@@ -51,6 +51,17 @@ def main():
     check("空报告不提醒", G.report_suggests_impl("") is False)
     check("提醒文案含链", "链:" in G.impl_reminder("T-1", "做导出"))
 
+
+    # 纯后端声明
+    c7 = {"type": "功能", "goal": "定时任务", "backend_only": "定时清理，无页面",
+          "verify": "命令|python -m pytest -q"}
+    check("纯后端+命令证据通过", G.validate(c7) is None, G.validate(c7))
+    c8 = {"type": "功能", "goal": "定时任务", "backend_only": "定时清理",
+          "verify": "人工|看一眼"}
+    check("纯后端缺命令证据被拒", G.validate(c8) is not None, G.validate(c8))
+    c9 = {"type": "功能", "goal": "加页面", "verify": "包含|app.py::x"}
+    check("功能无证据无声明被拒", G.validate(c9) is not None, G.validate(c9))
+
     print(f"\n合计 PASS={ok} FAIL={fail}")
     return 0 if fail == 0 else 1
 

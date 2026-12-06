@@ -28,15 +28,30 @@ def has_frontend_evidence(card: Dict[str, Any]) -> bool:
 
 
 def validate(card: Dict[str, Any]) -> Optional[str]:
-    """返回拒绝原因；None 表示通过。"""
+    """返回拒绝原因；None 表示通过。
+
+    - 功能卡：有 链路|/前端路径 → 通过；
+              有 `纯后端:理由` 且验收含可执行证据（命令|/文件|）→ 通过（记录理由）；
+              两者都没有 → 拒绝。
+    - 小改/排查/文档等：不拦。
+    """
     if not is_feature(card):
         return None
     if has_frontend_evidence(card):
         return None
     goal = str((card or {}).get("goal") or "")[:60]
+    reason = str((card or {}).get("backend_only") or "").strip()
+    if reason:
+        verify = str((card or {}).get("verify") or "")
+        if ("命令|" in verify) or ("文件|" in verify):
+            print(f"[Gate] 纯后端功能放行（理由:{reason[:40]}）")
+            return None
+        return (f"功能卡「{goal}」声明了纯后端（理由:{reason[:40]}），但验收缺少可执行证据。"
+                f"请补 `命令|…` 或 `文件|…` 断言后重派。")
     return (f"功能卡「{goal}」缺少前端/链路验收：验收里必须有 `链路|后端文件::文本::前端文件::文本`"
             f"或明确的前端文件路径（如 templates/index.html）。"
-            f"请补断言后重派，或拆成 后端/前端/联调 三卡并用 `链:`/`链序:` 串联。")
+            f"确属纯后端（定时任务/爬虫/CLI/数据管道）时，请写 `纯后端:理由` 并补 命令|/文件| 断言。"
+            f"否则请拆成 后端/前端/联调 三卡并用 `链:`/`链序:` 串联。")
 
 
 _IMPL_HINTS = ("可行", "可以实现", "建议实现", "可落地", "实施建议", "可以实施", "推荐实现")

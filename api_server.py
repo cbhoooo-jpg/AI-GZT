@@ -4446,6 +4446,13 @@ async def _chat_impl(req: ChatRequest):
         except Exception:
             pass
 
+    # 【2026-12-06】交互打点:记录是否派发/是否提问/是否给方案，用于验证"少请示"
+    try:
+        import interaction_stats as _is
+        _is.record(current_project_name, req.session_id, str(response or ""), bool(_dispatched))
+    except Exception:
+        pass
+
     # 新增:记录AI回复完成日志
     return {"response": response, "recalled_memory_count": len(recall_result["memory_recall"]), "session_id": req.session_id}
 
@@ -5369,6 +5376,16 @@ async def orch_metrics_api(limit: int = 0):
         return {"code": 200, "msg": "ok", "data": _om.summary(int(limit or 0))}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"度量聚合失败: {str(e)}")
+
+
+@app.get("/api/orch/interactions")
+async def get_interactions(project: str = ""):
+    """主控交互统计:派发率/提问率/方案率（验证"少请示"）。"""
+    try:
+        import interaction_stats as _is
+        return {"code": 200, "msg": "ok", "data": _is.summary(project)}
+    except Exception as e:
+        return {"code": 500, "msg": f"交互统计获取失败:{e}", "data": None}
 
 
 @app.get("/api/orch/usage")
