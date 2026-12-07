@@ -1559,6 +1559,21 @@ global_event_loop = None
 #       （main.py:974 从 rag_manager 模块导入的单例），实例上不存在 RAG_EXECUTOR 属性。
 #       故此处必须 `import rag_manager as _rag_module` 取模块本体再访问池对象
 #       （模块早已在 sys.modules 中，函数内 import 为字典命中，开销可忽略，且不改变启动顺序）。
+# 【2026-12-07】RAG 写入队列:编辑只登记，防抖后由后台线程统一索引
+import rag_write_queue as _rag_queue
+
+
+def _init_rag_queue():
+    try:
+        _deb = float((load_config().get("rag_write_debounce_sec", 15) or 15))
+    except Exception:
+        _deb = 15.0
+    try:
+        _rag_queue.configure(rag_manager.add_file, debounce_sec=_deb)
+    except Exception as e:
+        print(f"[RAGQueue] 初始化失败（退回即时索引）: {e}")
+
+
 async def _run_rag(fn, *args):
     """把 RAG 调用投递到专用线程池，避免与 asyncio 默认池争抢（返回 fd 结果供 await）。"""
     import rag_manager as _rag_module
@@ -3252,7 +3267,7 @@ async def _chat_impl(req: ChatRequest):
                                     exec_result = f"✅ {operation}操作成功:{file_name}\n{msg}\n📂 文件绝对路径:{op_abs_path}\n操作完成后读取文件确认修改状态"
                                     add_operation_log("文件操作", f"✅ {operation}操作成功:{file_name}，绝对路径:{op_abs_path}")
                                     # 异步更新RAG索引（局部 import asyncio 已删，改用全局 L15）
-                                    asyncio.create_task(_run_rag(rag_manager.add_file, op_path))
+                                    rag_write_queue.enqueue(op_path)
                                     # 自动更新当前项目文件清单缓存
                                     update_current_project_file_list()
                                     # 触发文件变动广播
@@ -3629,7 +3644,7 @@ async def _chat_impl(req: ChatRequest):
                                 exec_result = f"✅ 写入文件成功:{file_name}（绝对路径:{write_abs_path}）"
                                 add_operation_log("文件操作", f"✅ 写入文件成功:{file_name}，绝对路径:{write_abs_path}")
                                 # 异步更新RAG（局部 import asyncio 已删，改用全局 L15）
-                                asyncio.create_task(_run_rag(rag_manager.add_file, write_path))
+                                rag_write_queue.enqueue(write_path)
                                 # 如果路径在当前项目目录下，自动更新项目清单和手册
                                 if CURRENT_PROJECT["project_root"] and write_path.startswith(os.path.normpath(CURRENT_PROJECT["project_root"]).replace("\\", "/")):
                                     # 【PERF-002·方案B】统一入口:登记到 auto_sync_monitor 串行调度器
@@ -3697,7 +3712,7 @@ async def _chat_impl(req: ChatRequest):
                                         exec_result = f"✅ 空文件创建成功:{path}（绝对路径:{create_abs_path}）"
                                         add_operation_log("文件操作", f"✅ 空文件创建成功:{path}，绝对路径:{create_abs_path}")
                                 # 异步更新RAG索引（局部 import asyncio 已删，改用全局 L15）
-                                asyncio.create_task(_run_rag(rag_manager.add_file, create_path))
+                                rag_write_queue.enqueue(create_path)
                                 # 如果路径在当前项目目录下，自动更新项目清单和手册
                                 if CURRENT_PROJECT["project_root"] and create_path.startswith(os.path.normpath(CURRENT_PROJECT["project_root"]).replace("\\", "/")):
                                     # 【PERF-002·方案B】统一入口:登记到 auto_sync_monitor 串行调度器
@@ -3805,7 +3820,7 @@ async def _chat_impl(req: ChatRequest):
                                 add_operation_log("文件操作", f"✅ 重命名成功:{old_path} → {new_name}，新路径:{new_abs_path_std}")
                                 # 异步更新RAG索引（删除旧路径，添加新路径，局部 import asyncio 已删，改用全局 L15）
                                 asyncio.create_task(_run_rag(rag_manager.delete_file, old_abs_path))
-                                asyncio.create_task(_run_rag(rag_manager.add_file, new_abs_path))
+                                rag_write_queue.enqueue(new_abs_path)
                                 # 如果路径在当前项目目录下，自动更新项目清单和手册
                                 if CURRENT_PROJECT["project_root"] and old_abs_path.startswith(os.path.normpath(CURRENT_PROJECT["project_root"]).replace("\\", "/")):
                                     # 更新文件清单:移除旧相对路径，添加新相对路径
@@ -4471,6 +4486,12 @@ async def _chat_impl(req: ChatRequest):
             _MAIN_TURNS_SINCE_DISPATCH[_sid_key] = _MAIN_TURNS_SINCE_DISPATCH.get(_sid_key, 0) + 1
         except Exception:
             pass
+
+    # 【2026-12-07】对话结束冲刷 RAG 写队列（后台线程执行，不阻塞返回）
+    try:
+        _rag_queue.flush()
+    except Exception:
+        pass
 
     # 【2026-12-06】交互打点:记录是否派发/是否提问/是否给方案，用于验证"少请示"
     try:
@@ -5991,7 +6012,7 @@ async def write_file(request: FileWriteRequest):
             f.write(request.content)
         # 异步更新RAG索引
         import asyncio
-        asyncio.create_task(_run_rag(rag_manager.add_file, file_path))
+        rag_write_queue.enqueue(file_path)
         
         # 新增：自动触发项目手册同步逻辑，异步执行不阻塞主线程
         async def auto_sync_manual():
@@ -6164,7 +6185,7 @@ async def rename_file(request: FileRenameRequest):
         # 异步更新RAG索引
         import asyncio
         asyncio.create_task(_run_rag(rag_manager.delete_file, old_path))
-        asyncio.create_task(_run_rag(rag_manager.add_file, new_path))
+        rag_write_queue.enqueue(new_path)
         add_operation_log("文件操作", f"重命名:{request.old_path} → {request.new_name}")
         # 自动触发项目手册同步逻辑，异步执行不阻塞主线程
         async def auto_sync_manual():
@@ -6234,7 +6255,7 @@ async def copy_file(request: FileCopyRequest):
             shutil.copy2(src_path, target_path)
         # 异步更新RAG索引
         import asyncio
-        asyncio.create_task(_run_rag(rag_manager.add_file, target_path))
+        rag_write_queue.enqueue(target_path)
         add_operation_log("文件操作", f"复制:{request.src_path} → {request.dest_dir}")
         # 自动触发项目手册同步逻辑，异步执行不阻塞主线程
         async def auto_sync_manual():
@@ -6304,7 +6325,7 @@ async def edit_file(request: FileEditRequest):
         raise HTTPException(status_code=500, detail=msg)
     # 异步更新RAG和项目手册【FRONTEND-PERF-003 返工】原此处有局部 import asyncio，会遮蔽全局并在 L5141 触发 UnboundLocalError，已删除（全局 L15 已导入）
     # 【SEC-02】op_path 已在编辑前通过 safe_repo_path 校验，此处直接复用，避免二次拼接绕过校验
-    asyncio.create_task(_run_rag(rag_manager.add_file, op_path))
+    rag_write_queue.enqueue(op_path)
     add_operation_log("文件操作", f"{request.operation}操作:{request.path}")
 
 # -------------------------- 配置操作接口 --------------------------
@@ -8507,7 +8528,7 @@ async def create_project_manual(req: ProjectManualCreateRequest):
     if success:
         # 自动加入RAG索引
         import asyncio
-        asyncio.create_task(_run_rag(rag_manager.add_file, result))
+        rag_write_queue.enqueue(result)
         # 触发文件变动广播，前端自动刷新
         broadcast_file_change()
         return {"code": 200, "msg": "✅ 项目手册创建成功", "path": os.path.relpath(result, REPOSITORY_PATH).replace("\\", "/")}
@@ -8970,6 +8991,7 @@ async def digest_status(project: str = ""):
 
 def start_api_server(port=8000):
     """子线程启动API服务，支持外部指定端口，未指定则默认8000"""
+    _init_rag_queue()
     # 提前校验端口可用性，被占用则自动顺延，避免子线程内nonlocal变量兼容问题
     if is_port_used(port):
         port = get_available_port()

@@ -46,5 +46,7 @@
     },
     "llm": {
         "stream_stall_sec": 180
-    }
+    },
+    "rag_cpu_threads": 4,
+    "rag_write_debounce_sec": 15
 }

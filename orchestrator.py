@@ -2869,9 +2869,13 @@ def _execute_tool_sync(tool_name: str, params: Dict[str, Any], session_id: str) 
                         pass
                     _api.update_current_project_file_list()
                 try:
-                    _api.rag_manager.add_file(write_path)
+                    import rag_write_queue as _rq_o
+                    _rq_o.enqueue(write_path)
                 except Exception:
-                    pass
+                    try:
+                        _api.rag_manager.add_file(write_path)
+                    except Exception:
+                        pass
                 try:
                     _api.broadcast_file_change()
                 except Exception:
@@ -3592,6 +3596,12 @@ def _run_task(task_id: str, forced_slot: Optional[int] = None) -> None:
                 )
             except Exception as _me:
                 print(f"[Orchestrator] 度量记录失败（不影响任务）: {_me}")
+        # 【2026-12-07】任务结束冲刷 RAG 写队列（后台线程执行）
+        try:
+            import rag_write_queue as _rq2
+            _rq2.flush()
+        except Exception:
+            pass
         # 【2026-12-06】卡片链标记完成
         try:
             import card_chain as _cc2

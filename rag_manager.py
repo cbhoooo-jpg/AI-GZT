@@ -127,7 +127,7 @@ def get_rag_cpu_threads() -> int:
     else:
         base_dir = os.path.dirname(os.path.abspath(__file__))
     config_path = os.path.join(base_dir, "config.json")
-    default_limit = 8
+    default_limit = 4  # 【2026-12-07】默认 4 线程，避免嵌入把对话线程饿死
     limit = 0
     try:
         if os.path.exists(config_path):
@@ -337,10 +337,10 @@ class CodeRAGManager:
         if batch_size:
             kwargs["batch_size"] = batch_size
         try:
-            embs = self.emb_model.encode(texts, normalize_embeddings=True, **kwargs)
+            embs = self.emb_model.encode(texts, normalize_embeddings=True, show_progress_bar=False, **kwargs)
         except TypeError:
             # 依赖版本过旧时不支持该参数，回退后再手动归一化（数学结果一致）
-            embs = self.emb_model.encode(texts, **kwargs)
+            embs = self.emb_model.encode(texts, show_progress_bar=False, **kwargs)
         embs = np.asarray(embs, dtype=np.float32)
         norms = np.linalg.norm(embs, axis=1, keepdims=True)
         norms[norms == 0] = 1.0
