@@ -2469,6 +2469,26 @@ async def _chat_impl(req: ChatRequest):
                 _real_msgs = _lm
                 _history_text = ""   # 账本已含历史，不再拼摘要文本
                 print(f"[CTX] 账本历史 {len(_lm)} 条 / {sum(len(str(m.get('content') or '')) for m in _lm)} 字符")
+                # 【2026-12-08】主控压缩:30 轮上限，到顶把最早 15 轮压成摘要（摘要 ≤10000 字）
+                try:
+                    import context_compactor as _cc
+                    _cap = int(_ctx_cfg.get("compact_main_rounds", 30) or 30)
+                    _keep = int(_ctx_cfg.get("compact_main_keep", 15) or 15)
+                    _maxc = int(_ctx_cfg.get("compact_main_max_chars", 10000) or 10000)
+                    if _cap > 0 and _cc.count_rounds(_lm) >= _cap:
+                        _old_d = _cc.load_digest(current_project_name, req.session_id)
+                        _chunk, _rest = _cc.split_first_rounds(_lm, _keep)
+                        _dig = _cc.summarize(_slot_no, _old_d, _cc.messages_to_text(_chunk), _maxc)
+                        _cc.save_digest(current_project_name, req.session_id, _dig, _keep)
+                        _ml.save(current_project_name, req.session_id, _rest, max_chars=_ledger_budget)
+                        _lm = _rest
+                        _real_msgs = _rest
+                        print(f"[Compactor] 主控压缩：丢 {len(_chunk)} 条旧消息，摘要 {len(_dig)} 字")
+                    _dg = _cc.load_digest(current_project_name, req.session_id)
+                    if _dg:
+                        _real_msgs = [_cc.digest_message(_dg)] + list(_real_msgs)
+                except Exception as _ce:
+                    print(f"⚠️ 主控压缩失败（保留原账本）: {_ce}")
         except Exception as _le:
             print(f"⚠️ 账本读取失败（回退重建）: {_le}")
 

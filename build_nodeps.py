@@ -77,7 +77,8 @@ hidden_imports = [
     'dispatch_gate',
     'interaction_stats',
     'stats_reset',
-    'rag_write_queue',     # 【RAG 写队列】动态 import，显式登记         # 【统计清空】动态 import，显式登记   # 【交互打点】动态 import，显式登记       # 【派发门禁】动态 import，显式登记          # 【卡片链】动态 import，显式登记          # 【上下文账本】动态 import，显式登记     # 【上下文】动态 import，显式登记          # 【用量看板】动态 import，显式登记           # 【缓存诊断】动态 import，显式登记
+    'rag_write_queue',
+    'context_compactor',   # 【上下文压缩】动态 import，显式登记     # 【RAG 写队列】动态 import，显式登记         # 【统计清空】动态 import，显式登记   # 【交互打点】动态 import，显式登记       # 【派发门禁】动态 import，显式登记          # 【卡片链】动态 import，显式登记          # 【上下文账本】动态 import，显式登记     # 【上下文】动态 import，显式登记          # 【用量看板】动态 import，显式登记           # 【缓存诊断】动态 import，显式登记
     'digest_box',           # 【B2】沉淀箱（函数内延迟 import）
     'verifier',             # 【B3】验收器（orchestrator 顶层 import）
     'media_reader',         # 媒体读取核心模块（阶段B新增:api_server/orchestrator函数内延迟import，显式登记不依赖自动扫描，漏登记则打包版读图/读视频必崩）

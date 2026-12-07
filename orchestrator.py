@@ -666,6 +666,32 @@ def _load_secondary_history(slot: int, project_name: str = "") -> List[dict]:
     return []
 
 
+def _ctx_config() -> dict:
+    """轻量读 config.json（避免依赖 api_server 的全局态）。"""
+    try:
+        import json as _j, os as _o, sys as _s
+        base = _o.path.dirname(_s.executable) if getattr(_s, "frozen", False) else _o.path.dirname(_o.path.abspath(__file__))
+        p = _o.path.join(base, "config.json")
+        if _o.path.exists(p):
+            with open(p, encoding="utf-8") as f:
+                return _j.load(f)
+    except Exception:
+        pass
+    return {}
+
+
+def _load_secondary_digest(slot: int, project_name: str = "") -> str:
+    """读次级历史摘要（文件为 {"digest","messages"} 结构时有效）。"""
+    try:
+        path = secondary_history_path(slot, project_name)
+        data = SessionWriter.read(path, default=None)
+        if isinstance(data, dict):
+            return str(data.get("digest") or "")
+    except Exception:
+        pass
+    return ""
+
+
 def _purify_secondary_text(text: str) -> str:
     """次级记忆落盘前净化（完全对齐主模型 api_server.py L2955-2996 的 9 条正则）
 
@@ -831,14 +857,34 @@ def _append_secondary_msg(slot: int, project_name: str, content: str) -> None:
         rounds = int(cfg.get("max_chat_rounds", 0) or 0) or 10
     except Exception:
         rounds = 10
+    # 【2026-12-08】16 条上限，到顶把最早 8 条压成摘要（不再逐条滑动）
+    try:
+        _ctx_cfg = (_ctx_config().get("context") or {})
+    except Exception:
+        _ctx_cfg = {}
+    _cap = int(_ctx_cfg.get("compact_sub_rounds", 16) or 16)
+    _keep = int(_ctx_cfg.get("compact_sub_keep", 8) or 8)
+    _maxc = int(_ctx_cfg.get("compact_sub_max_chars", 5000) or 5000)
     with _IO_LOCK:
         msgs = _load_secondary_history(slot, project_name)
+        digest = _load_secondary_digest(slot, project_name)
         item = {"content": str(content or ""), "timestamp": int(time.time() * 1000)}
         msgs.append(item)
-        limit = max(1, int(rounds))
-        if len(msgs) > limit:
-            msgs = msgs[-limit:]
-        _atomic_write_json(path, msgs)
+        if _cap > 0 and len(msgs) >= _cap:
+            try:
+                import context_compactor as _cc
+                chunk, rest = _cc.split_first_rounds(
+                    [{"role": "user", "content": m.get("content", "")} for m in msgs[:_keep]],
+                    _keep)
+                chunk_text = "\n".join(str(m.get("content") or "") for m in msgs[:_keep])
+                new_digest = _cc.summarize(int(slot), digest, chunk_text, _maxc)
+                msgs = msgs[_keep:]
+                digest = new_digest
+                print(f"[Compactor] 次级槽位{slot} 已压缩前 {_keep} 条，摘要 {len(digest)} 字")
+            except Exception as _ce:
+                print(f"[Compactor] 次级压缩失败（保留原样）: {_ce}")
+                msgs = msgs[-_cap:]
+        _atomic_write_json(path, {"digest": digest, "messages": msgs})
 
 # ============================ 角色池（自适应） ============================
 
@@ -1855,6 +1901,7 @@ def _build_secondary_history(slot: Optional[int] = None, project_name: str = "")
         except Exception:
             rounds = SEC_MAX_ROUNDS
     raw = _load_secondary_history(int(slot or 0), str(project_name or ""))
+    _digest_txt = _load_secondary_digest(int(slot or 0), str(project_name or "")) if slot else ""
     if not raw:
         return []
     now_ts = time.time()
@@ -1893,10 +1940,16 @@ def _build_secondary_history(slot: Optional[int] = None, project_name: str = "")
                 "role": str(m.get("role") or "assistant"),
                 "content": f"[{_ts_str}] {_c}",
             })
+    _digest_line = ""
+    if _digest_txt:
+        _digest_line = "【历史摘要·本角色历史决策与偏好】\n" + _digest_txt
     if not norm:
-        return []
-    # 1 轮 = user + assistant 两条，取尾部 rounds*2 条
-    return norm[-(rounds * 2):]
+        return ([{"role": "system", "content": _digest_line}] if _digest_line else [])
+    # 1 轮 = user + assistant 两条，取尾部 rounds*2 条；摘要放最前，保证前缀稳定
+    out = norm[-(rounds * 2):]
+    if _digest_line:
+        out = [{"role": "system", "content": _digest_line}] + out
+    return out
 
 def _build_secondary_history_text(history: list) -> str:
     """方案B:次级历史消息转文本块（倒序，最新在前），仅 new 时占用。

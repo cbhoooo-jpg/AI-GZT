@@ -42,7 +42,13 @@
         "inject_project_files": false,
         "ledger": true,
         "ledger_max_chars": 400000,
-        "context_window_tokens": 1000000
+        "context_window_tokens": 1000000,
+        "compact_main_rounds": 30,
+        "compact_main_keep": 15,
+        "compact_main_max_chars": 10000,
+        "compact_sub_rounds": 16,
+        "compact_sub_keep": 8,
+        "compact_sub_max_chars": 5000
     },
     "llm": {
         "stream_stall_sec": 180
