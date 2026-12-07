@@ -18,7 +18,7 @@ DisableProgramGroupPage=yes
 OutputDir=dist
 OutputBaseFilename=AI_GZT_NoDeps_Setup_V2.0
 SetupIconFile=app_icon.ico
-Compression=lzma2/ultra
+Compression=lzma2/normal
 SolidCompression=yes
 WizardStyle=modern
 
