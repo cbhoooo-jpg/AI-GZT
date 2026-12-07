@@ -550,6 +550,17 @@ def load_global_history(rounds: int) -> List[Dict]:
         return []
 
 # 保存当前项目最近N轮对话历史，自动轮动
+def _compact_policy():
+    """返回 (是否启用压缩, 触发轮数, 保留轮数)。读 config.context。"""
+    try:
+        cfg = load_config().get("context") or {}
+        cap = int(cfg.get("compact_main_rounds", 30) or 30)
+        keep = int(cfg.get("compact_main_keep", 15) or 15)
+        return (cap > 0), cap, keep
+    except Exception:
+        return (False, 30, 15)
+
+
 def save_global_history(query: str, response: str, rounds: int):
     history_file = get_project_history_file()
     history = load_global_history(rounds)
@@ -558,9 +569,11 @@ def save_global_history(query: str, response: str, rounds: int):
         "content": f"用户问:{query}\n回答:{response}",
         "timestamp": int(time.time() * 1000)
     })
-    # 超过指定轮数自动删除最旧的
-    if len(history) > rounds:
-        history = history[-rounds:]
+    # 【2026-12-08】启用压缩时不再逐条滑动，只保留 2 倍安全上限，由压缩专线裁剪到 keep
+    _on, _cap, _keep = _compact_policy()
+    _limit = (_cap * 2) if _on else rounds
+    if len(history) > _limit:
+        history = history[-_limit:]
     with open(history_file, "w", encoding="utf-8") as f:
         json.dump(history, f, ensure_ascii=False, indent=2)
 
@@ -590,8 +603,10 @@ def append_main_context(text: str, sender: str = "") -> None:
         rounds = memory_cache.config["history_context_rounds"]
     except Exception:
         rounds = 20
-    if len(history) > rounds:
-        history = history[-rounds:]
+    _on2, _cap2, _k2 = _compact_policy()
+    _lim2 = (_cap2 * 2) if _on2 else rounds
+    if len(history) > _lim2:
+        history = history[-_lim2:]
     try:
         with open(history_file, "w", encoding="utf-8") as f:
             json.dump(history, f, ensure_ascii=False, indent=2)
@@ -1588,6 +1603,18 @@ def _run_main_compaction(project, session, slot, cap, keep, maxc, budget):
         _cc3.save_digest(project, session, dig, int(keep))
         _ml3.save(project, session, rest, max_chars=int(budget))
         print(f"[Compactor] 主控后台压缩完成：丢 {len(chunk)} 条旧消息，摘要 {len(dig)} 字")
+        # 同步裁剪对话记忆文件：只保留最近 keep 条（摘要另存 digest）
+        try:
+            _hf = get_project_history_file()
+            if os.path.exists(_hf):
+                _hist = json.load(open(_hf, encoding="utf-8"))
+                if isinstance(_hist, list) and len(_hist) > int(keep):
+                    _hist = _hist[-int(keep):]
+                    with open(_hf, "w", encoding="utf-8") as _f:
+                        json.dump(_hist, _f, ensure_ascii=False, indent=2)
+                    print(f"[Compactor] 记忆文件已裁剪至最近 {int(keep)} 条")
+        except Exception as _he:
+            print(f"[Compactor] 记忆文件裁剪失败（不影响对话）: {_he}")
     except Exception as e:
         print(f"[Compactor] 主控后台压缩失败（保留原账本）: {e}")
 
