@@ -15,8 +15,11 @@ import threading
 import time
 from typing import Callable, List, Optional, Set
 
-_DEBOUNCE_SEC = 15.0
-_MAX_WAIT_SEC = 120.0
+# 语义（2026-12-07 修正）:
+#   只在"对话轮结束 / 任务结束"这类边界 flush，不按空闲时间勤快冲刷；
+#   否则一次任务里多次编辑（间隔可能几分钟）会被拆成多次索引，正是卡顿来源。
+_IDLE_FLUSH_SEC = 900.0   # 保底:15 分钟没有任何边界事件也冲一次
+_MAX_WAIT_SEC = 900.0
 
 _LOCK = threading.Lock()
 _PENDING: Set[str] = set()
@@ -29,11 +32,13 @@ _DONE_COUNT = 0
 
 
 def configure(add_fn: Callable[[str], object], debounce_sec: float = 0.0) -> None:
-    """注入实际索引函数（通常是 rag_manager.add_file），只需调用一次。"""
-    global _ADD_FN, _DEBOUNCE_SEC
+    """注入实际索引函数（通常是 rag_manager.add_file），只需调用一次。
+
+    debounce_sec: 空闲冲刷阈值（秒）。<=0 表示只在 flush() 边界冲刷。
+    """
+    global _ADD_FN, _IDLE_FLUSH_SEC
     _ADD_FN = add_fn
-    if debounce_sec and debounce_sec > 0:
-        _DEBOUNCE_SEC = float(debounce_sec)
+    _IDLE_FLUSH_SEC = float(debounce_sec) if (debounce_sec and debounce_sec > 0) else 900.0
     start()
 
 
@@ -81,13 +86,16 @@ def done_count() -> int:
 
 
 def _should_flush(now: float) -> bool:
+    global _FORCE
     with _LOCK:
         if not _PENDING:
+            _FORCE = False   # 空队列时清掉遗留的强制标记，避免下一次 enqueue 被立即冲刷
             return False
         if _FORCE:
             return True
+        # 保底:长时间没有边界事件也冲一次，避免脏文件永远不落索引
         waited = now - _LAST_ADD
-        return waited >= _DEBOUNCE_SEC
+        return waited >= _IDLE_FLUSH_SEC
 
 
 def _drain() -> None:

@@ -1565,9 +1565,9 @@ import rag_write_queue as _rag_queue
 
 def _init_rag_queue():
     try:
-        _deb = float((load_config().get("rag_write_debounce_sec", 15) or 15))
+        _deb = float((load_config().get("rag_write_debounce_sec", 900) or 900))
     except Exception:
-        _deb = 15.0
+        _deb = 900.0
     try:
         _rag_queue.configure(rag_manager.add_file, debounce_sec=_deb)
     except Exception as e:

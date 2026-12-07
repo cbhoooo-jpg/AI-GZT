@@ -55,6 +55,17 @@ def main():
     time.sleep(0.8)
     check("空路径不入队", len(CALLS) == 0, CALLS)
 
+
+    # 边界冲刷模式：没有 flush 且未到空闲阈值 → 不索引
+    CALLS.clear()
+    Q.configure(lambda x: CALLS.append(x), debounce_sec=30)
+    Q.enqueue(f1)
+    time.sleep(1.0)
+    check("未到边界不索引", len(CALLS) == 0, CALLS)
+    Q.flush()
+    time.sleep(1.0)
+    check("flush 后索引", len(CALLS) == 1, CALLS)
+
     print(f"\n合计 PASS={ok} FAIL={fail}")
     return 0 if fail == 0 else 1
 

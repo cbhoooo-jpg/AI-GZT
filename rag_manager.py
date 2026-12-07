@@ -337,10 +337,10 @@ class CodeRAGManager:
         if batch_size:
             kwargs["batch_size"] = batch_size
         try:
-            embs = self.emb_model.encode(texts, normalize_embeddings=True, show_progress_bar=False, **kwargs)
+            embs = self.emb_model.encode(texts, normalize_embeddings=True, show_progress_bar=True, **kwargs)
         except TypeError:
             # 依赖版本过旧时不支持该参数，回退后再手动归一化（数学结果一致）
-            embs = self.emb_model.encode(texts, show_progress_bar=False, **kwargs)
+            embs = self.emb_model.encode(texts, show_progress_bar=True, **kwargs)
         embs = np.asarray(embs, dtype=np.float32)
         norms = np.linalg.norm(embs, axis=1, keepdims=True)
         norms[norms == 0] = 1.0
