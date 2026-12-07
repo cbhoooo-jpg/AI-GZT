@@ -1574,6 +1574,24 @@ def _init_rag_queue():
         print(f"[RAGQueue] 初始化失败（退回即时索引）: {e}")
 
 
+def _run_main_compaction(project, session, slot, cap, keep, maxc, budget):
+    """压缩专线任务：重写摘要并裁剪旧消息（后台线程执行）。"""
+    try:
+        import msg_ledger as _ml3
+        import context_compactor as _cc3
+        msgs = _ml3.load(project, session)
+        if _cc3.count_rounds(msgs) < int(cap):
+            return
+        old = _cc3.load_digest(project, session)
+        chunk, rest = _cc3.split_first_rounds(msgs, int(keep))
+        dig = _cc3.summarize(int(slot), old, _cc3.messages_to_text(chunk), int(maxc))
+        _cc3.save_digest(project, session, dig, int(keep))
+        _ml3.save(project, session, rest, max_chars=int(budget))
+        print(f"[Compactor] 主控后台压缩完成：丢 {len(chunk)} 条旧消息，摘要 {len(dig)} 字")
+    except Exception as e:
+        print(f"[Compactor] 主控后台压缩失败（保留原账本）: {e}")
+
+
 async def _run_rag(fn, *args):
     """把 RAG 调用投递到专用线程池，避免与 asyncio 默认池争抢（返回 fd 结果供 await）。"""
     import rag_manager as _rag_module
@@ -2469,26 +2487,23 @@ async def _chat_impl(req: ChatRequest):
                 _real_msgs = _lm
                 _history_text = ""   # 账本已含历史，不再拼摘要文本
                 print(f"[CTX] 账本历史 {len(_lm)} 条 / {sum(len(str(m.get('content') or '')) for m in _lm)} 字符")
-                # 【2026-12-08】主控压缩:30 轮上限，到顶把最早 15 轮压成摘要（摘要 ≤10000 字）
+                # 【2026-12-08】主控压缩走「压缩专线」:只投递后台任务，本轮不阻塞
                 try:
                     import context_compactor as _cc
+                    import compact_worker as _cw
                     _cap = int(_ctx_cfg.get("compact_main_rounds", 30) or 30)
                     _keep = int(_ctx_cfg.get("compact_main_keep", 15) or 15)
                     _maxc = int(_ctx_cfg.get("compact_main_max_chars", 10000) or 10000)
                     if _cap > 0 and _cc.count_rounds(_lm) >= _cap:
-                        _old_d = _cc.load_digest(current_project_name, req.session_id)
-                        _chunk, _rest = _cc.split_first_rounds(_lm, _keep)
-                        _dig = _cc.summarize(_slot_no, _old_d, _cc.messages_to_text(_chunk), _maxc)
-                        _cc.save_digest(current_project_name, req.session_id, _dig, _keep)
-                        _ml.save(current_project_name, req.session_id, _rest, max_chars=_ledger_budget)
-                        _lm = _rest
-                        _real_msgs = _rest
-                        print(f"[Compactor] 主控压缩：丢 {len(_chunk)} 条旧消息，摘要 {len(_dig)} 字")
+                        _key = f"main:{current_project_name}:{req.session_id}"
+                        if _cw.submit(_key, _run_main_compaction, current_project_name,
+                                      req.session_id, _slot_no, _cap, _keep, _maxc, _ledger_budget):
+                            print(f"[Compactor] 已投递后台压缩（{len(_lm)} 条 → 保留 {_keep} 轮）")
                     _dg = _cc.load_digest(current_project_name, req.session_id)
                     if _dg:
                         _real_msgs = [_cc.digest_message(_dg)] + list(_real_msgs)
                 except Exception as _ce:
-                    print(f"⚠️ 主控压缩失败（保留原账本）: {_ce}")
+                    print(f"⚠️ 主控压缩投递失败（保留原账本）: {_ce}")
         except Exception as _le:
             print(f"⚠️ 账本读取失败（回退重建）: {_le}")
 
