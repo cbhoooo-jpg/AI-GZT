@@ -1903,7 +1903,13 @@ def _build_secondary_history(slot: Optional[int] = None, project_name: str = "")
     # 【SEC-PERSIST-001·滚动窗口对齐】默认 4 轮、上限钳到 4:
     #   与前端次级页 4 轮滚动窗口严格一致，避免"镜像为空时回退真源"返回超过 4 轮的旧历史，
     #   造成前端数组被真源回灌撑大（max_chat_rounds 配置 > 4 时同样以 4 为准）。
-    SEC_MAX_ROUNDS = 4
+    # 【2026-12-08】改为"账本式":不再硬截 4 轮，保留全部（上限=压缩阈值 16），
+    #   两次压缩之间只追加、不滑动，前缀才能稳定命中。
+    try:
+        _ctxc = (_ctx_config().get("context") or {})
+        SEC_MAX_ROUNDS = int(_ctxc.get("compact_sub_rounds", 16) or 16)
+    except Exception:
+        SEC_MAX_ROUNDS = 16
     rounds = SEC_MAX_ROUNDS
     if slot is not None:
         try:
@@ -1911,7 +1917,7 @@ def _build_secondary_history(slot: Optional[int] = None, project_name: str = "")
             _hcfg = _get_cfg_hist(int(slot)) or {}
             _cfg_rounds = int(_hcfg.get("max_chat_rounds", 0) or 0)
             if _cfg_rounds > 0:
-                rounds = min(_cfg_rounds, SEC_MAX_ROUNDS)
+                rounds = max(4, min(_cfg_rounds, SEC_MAX_ROUNDS))
         except Exception:
             rounds = SEC_MAX_ROUNDS
     raw = _load_secondary_history(int(slot or 0), str(project_name or ""))
