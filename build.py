@@ -45,6 +45,7 @@ _TEST_FILES = [
     "tests/test_prompt_lint.py",
     "tests/test_rag_busy.py",
     "tests/test_rag_write_queue.py",
+    "tests/test_no_sync_rag.py",
     "tests/test_stats_reset.py",
     "tests/test_imports.py",
 ]

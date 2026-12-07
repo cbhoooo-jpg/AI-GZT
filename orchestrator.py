@@ -2873,7 +2873,15 @@ def _execute_tool_sync(tool_name: str, params: Dict[str, Any], session_id: str) 
                     _rq_o.enqueue(write_path)
                 except Exception:
                     try:
-                        _api.rag_manager.add_file(write_path)
+                        try:
+
+                            import rag_write_queue as _rq_x
+
+                            _rq_x.enqueue(write_path)
+
+                        except Exception:
+
+                            _api.rag_manager.add_file(write_path)
                     except Exception:
                         pass
                 try:
@@ -2926,7 +2934,15 @@ def _execute_tool_sync(tool_name: str, params: Dict[str, Any], session_id: str) 
                         pass
                     _api.update_current_project_file_list()
                 try:
-                    _api.rag_manager.add_file(create_path)
+                    try:
+
+                        import rag_write_queue as _rq_x
+
+                        _rq_x.enqueue(create_path)
+
+                    except Exception:
+
+                        _api.rag_manager.add_file(create_path)
                 except Exception:
                     pass
                 try:
@@ -3020,7 +3036,15 @@ def _execute_tool_sync(tool_name: str, params: Dict[str, Any], session_id: str) 
                 except Exception:
                     pass
                 try:
-                    _api.rag_manager.add_file(new_abs_path)
+                    try:
+
+                        import rag_write_queue as _rq_x
+
+                        _rq_x.enqueue(new_abs_path)
+
+                    except Exception:
+
+                        _api.rag_manager.add_file(new_abs_path)
                 except Exception:
                     pass
                 try:
@@ -3072,7 +3096,15 @@ def _execute_tool_sync(tool_name: str, params: Dict[str, Any], session_id: str) 
                         op_abs_path = _api.get_real_physical_path(os.path.relpath(op_path, _base))
                     _api.add_operation_log("文件操作", f"✅ {operation}操作成功:{file_name}，绝对路径:{op_abs_path}")
                     try:
-                        _api.rag_manager.add_file(op_path)
+                        try:
+
+                            import rag_write_queue as _rq_x
+
+                            _rq_x.enqueue(op_path)
+
+                        except Exception:
+
+                            _api.rag_manager.add_file(op_path)
                     except Exception:
                         pass
                     _api.update_current_project_file_list()
