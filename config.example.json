@@ -48,7 +48,8 @@
         "compact_main_max_chars": 10000,
         "compact_sub_rounds": 16,
         "compact_sub_keep": 8,
-        "compact_sub_max_chars": 5000
+        "compact_sub_max_chars": 5000,
+        "compact_max_tokens": 8192
     },
     "llm": {
         "stream_stall_sec": 180

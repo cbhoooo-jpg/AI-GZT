@@ -876,27 +876,31 @@ def _append_secondary_msg(slot: int, project_name: str, content: str) -> None:
         try:
             import compact_worker as _cw
             _cw.submit(f"sub:{int(slot)}:{project_name}", _run_sub_compaction,
-                       int(slot), project_name, _cap, _keep, _maxc)
+                       int(slot), project_name, _cap, _maxc)
             print(f"[Compactor] 次级槽位{slot} 已投递后台压缩（{len(msgs)} 条 → 保留 {_keep} 条）")
         except Exception as _ce:
             print(f"[Compactor] 次级压缩投递失败（保留原样）: {_ce}")
 
 
-def _run_sub_compaction(slot: int, project_name: str, cap: int, keep: int, maxc: int) -> None:
-    """压缩专线任务：把次级历史最早 keep 条压成摘要并重写文件。"""
+def _run_sub_compaction(slot: int, project_name: str, cap: int, maxc: int) -> None:
+    """压缩专线任务：按当前条数的一半压缩次级历史（动态）。"""
     try:
         path = secondary_history_path(slot, project_name)
         with _IO_LOCK:
             msgs = _load_secondary_history(slot, project_name)
             digest = _load_secondary_digest(slot, project_name)
-            if len(msgs) < int(cap):
+            n = len(msgs)
+            if n < 2 or n < int(cap):
                 return
-            chunk_text = "\n".join(str(m.get("content") or "") for m in msgs[:int(keep)])
             import context_compactor as _cc
+            comp, keep = _cc.plan_half(n)
+            if comp <= 0:
+                return
+            chunk_text = "\n".join(str(m.get("content") or "") for m in msgs[:comp])
             new_digest = _cc.summarize(int(slot), digest, chunk_text, int(maxc))
-            rest = msgs[int(keep):]
+            rest = msgs[comp:]
             _atomic_write_json(path, {"digest": new_digest, "messages": rest})
-        print(f"[Compactor] 次级槽位{slot} 后台压缩完成：丢 {int(keep)} 条，摘要 {len(new_digest)} 字")
+        print(f"[Compactor] 次级槽位{slot} 后台压缩完成：{n} 条 → 压 {comp} 留 {keep}，摘要 {len(new_digest)} 字")
     except Exception as e:
         print(f"[Compactor] 次级后台压缩失败（保留原样）: {e}")
 

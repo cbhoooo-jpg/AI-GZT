@@ -51,6 +51,15 @@ def main():
     m = C.digest_message("摘要内容")
     check("摘要消息格式", m["role"] == "system" and "摘要内容" in m["content"], m)
 
+
+    # 动态一半规则
+    check("30 → 压15留15", C.plan_half(30) == (15, 15), C.plan_half(30))
+    check("31 → 压15留16", C.plan_half(31) == (15, 16), C.plan_half(31))
+    check("28 → 压14留14", C.plan_half(28) == (14, 14), C.plan_half(28))
+    check("1 → 压0留1", C.plan_half(1) == (0, 1), C.plan_half(1))
+    check("截断检测:半句判截断", C._looks_truncated("根因并非未落盘，") is True)
+    check("截断检测:完整句不判", C._looks_truncated("这是完整的一句话。" * 12) is False)
+
     print(f"\n合计 PASS={ok} FAIL={fail}")
     return 0 if fail == 0 else 1
 

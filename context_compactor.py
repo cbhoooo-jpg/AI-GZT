@@ -62,6 +62,17 @@ def split_first_rounds(messages: List[Dict[str, Any]], rounds: int) -> Tuple[Lis
     return list(messages[:idx]), list(messages[idx:])
 
 
+def plan_half(rounds: int) -> Tuple[int, int]:
+    """按"一半"规则算压缩/保留轮数。
+
+    - 偶数: 压缩 = 轮数/2，保留 = 轮数/2（30 → 压15 留15）
+    - 奇数: 压缩 = (轮数-1)/2，保留 = 轮数-压缩（31 → 压15 留16）
+    """
+    n = max(0, int(rounds))
+    comp = n // 2
+    return comp, n - comp
+
+
 def messages_to_text(messages: List[Dict[str, Any]], limit_chars: int = 24000) -> str:
     parts = []
     for m in messages or []:
@@ -90,25 +101,38 @@ def fallback_digest(old: str, chunk_text: str, max_chars: int) -> str:
     return out[-max_chars:] if len(out) > max_chars else out
 
 
-def summarize(slot: int, old_digest: str, chunk_text: str, max_chars: int) -> str:
-    """调用指定槽位模型重写摘要；失败回退规则摘要。"""
-    try:
-        from llm_client import chat_with
-        messages = [
-            {"role": "system", "content": _PROMPT.format(max_chars=max_chars)},
-            {"role": "user", "content": f"【旧摘要】\n{old_digest or '（无）'}\n\n【新增对话】\n{chunk_text}"},
-        ]
-        resp = chat_with(slot, messages, temperature=0.2, max_tokens=2048, stream=False)
-        content = ""
+def _looks_truncated(text: str) -> bool:
+    t = str(text or "").strip()
+    if len(t) < 80:
+        return True
+    return not t.endswith(("。", "！", "？", "；", "…"))
+
+
+def summarize(slot: int, old_digest: str, chunk_text: str, max_chars: int,
+              max_tokens: int = 8192) -> str:
+    """调用指定槽位模型重写摘要；截断则重试一次；失败回退规则摘要。"""
+    from llm_client import chat_with
+    base_user = f"【旧摘要】\n{old_digest or '（无）'}\n\n【新增对话】\n{chunk_text}"
+    for attempt in (1, 2):
         try:
-            content = (resp.get("choices") or [{}])[0].get("message", {}).get("content") or ""
-        except Exception:
+            sys_prompt = _PROMPT.format(max_chars=max_chars)
+            if attempt == 2:
+                sys_prompt += "\n上次输出被截断。这次务必写成完整句子，结尾必须是句号。"
+            messages = [{"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": base_user}]
+            resp = chat_with(slot, messages, temperature=0.2,
+                             max_tokens=int(max_tokens or 8192), stream=False)
             content = ""
-        content = str(content).strip()
-        if content:
-            return content[:max_chars]
-    except Exception as e:
-        print(f"[Compactor] 模型压缩失败，回退规则摘要: {e}")
+            try:
+                content = (resp.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+            except Exception:
+                content = ""
+            content = str(content).strip()
+            if content and not _looks_truncated(content):
+                return content[:max_chars]
+            print(f"[Compactor] 摘要疑似截断（第{attempt}次，{len(content)} 字），重试")
+        except Exception as e:
+            print(f"[Compactor] 模型压缩失败（第{attempt}次）: {e}")
     return fallback_digest(old_digest, chunk_text, max_chars)
 
 

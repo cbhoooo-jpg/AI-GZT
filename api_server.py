@@ -1589,20 +1589,26 @@ def _init_rag_queue():
         print(f"[RAGQueue] 初始化失败（退回即时索引）: {e}")
 
 
-def _run_main_compaction(project, session, slot, cap, keep, maxc, budget):
-    """压缩专线任务：重写摘要并裁剪旧消息（后台线程执行）。"""
+def _run_main_compaction(project, session, slot, cap, maxc, budget, force=False):
+    """压缩专线任务：按当前轮数的一半压缩（动态），重写摘要并裁剪旧消息。"""
     try:
         import msg_ledger as _ml3
         import context_compactor as _cc3
         msgs = _ml3.load(project, session)
-        if _cc3.count_rounds(msgs) < int(cap):
+        rounds_now = _cc3.count_rounds(msgs)
+        if rounds_now < 2:
+            return
+        if not force and rounds_now < int(cap):
+            return
+        _comp, _keep = _cc3.plan_half(rounds_now)
+        if _comp <= 0:
             return
         old = _cc3.load_digest(project, session)
-        chunk, rest = _cc3.split_first_rounds(msgs, int(keep))
+        chunk, rest = _cc3.split_first_rounds(msgs, _comp)
         dig = _cc3.summarize(int(slot), old, _cc3.messages_to_text(chunk), int(maxc))
-        _cc3.save_digest(project, session, dig, int(keep))
+        _cc3.save_digest(project, session, dig, _comp)
         _ml3.save(project, session, rest, max_chars=int(budget))
-        print(f"[Compactor] 主控后台压缩完成：丢 {len(chunk)} 条旧消息，摘要 {len(dig)} 字")
+        print(f"[Compactor] 主控后台压缩完成：{rounds_now} 轮 → 压 {_comp} 留 {_keep}，摘要 {len(dig)} 字")
         # 同步裁剪对话记忆文件：只保留最近 keep 条（摘要另存 digest）
         try:
             _hf = get_project_history_file()
@@ -2521,11 +2527,13 @@ async def _chat_impl(req: ChatRequest):
                     _cap = int(_ctx_cfg.get("compact_main_rounds", 30) or 30)
                     _keep = int(_ctx_cfg.get("compact_main_keep", 15) or 15)
                     _maxc = int(_ctx_cfg.get("compact_main_max_chars", 10000) or 10000)
-                    if _cap > 0 and _cc.count_rounds(_lm) >= _cap:
+                    _rounds_now = _cc.count_rounds(_lm)
+                    if _cap > 0 and _rounds_now >= _cap:
+                        _comp, _keep = _cc.plan_half(_rounds_now)
                         _key = f"main:{current_project_name}:{req.session_id}"
                         if _cw.submit(_key, _run_main_compaction, current_project_name,
-                                      req.session_id, _slot_no, _cap, _keep, _maxc, _ledger_budget):
-                            print(f"[Compactor] 已投递后台压缩（{len(_lm)} 条 → 保留 {_keep} 轮）")
+                                      req.session_id, _slot_no, _cap, _maxc, _ledger_budget, False):
+                            print(f"[Compactor] 已投递后台压缩（{_rounds_now} 轮 → 压 {_comp} 留 {_keep}）")
                     _dg = _cc.load_digest(current_project_name, req.session_id)
                     if _dg:
                         _real_msgs = [_cc.digest_message(_dg)] + list(_real_msgs)
@@ -5514,6 +5522,32 @@ async def reset_orch_stats():
         return {"code": 200, "msg": f"已清空 {len(done)} 个统计文件", "data": done}
     except Exception as e:
         return {"code": 500, "msg": f"清空失败:{e}", "data": None}
+
+
+@app.post("/api/ctx/compact")
+async def manual_compact(project: str = "", session: str = "default", slot: int = 1):
+    """手动触发压缩:按当前轮数的一半压缩（测试用）。"""
+    try:
+        import context_compactor as _cc
+        import msg_ledger as _ml
+        proj = project or (CURRENT_PROJECT or {}).get("project_name") or ""
+        if not proj:
+            return {"code": 400, "msg": "未指定项目", "data": None}
+        msgs = _ml.load(proj, session)
+        rounds_now = _cc.count_rounds(msgs)
+        if rounds_now < 2:
+            return {"code": 400, "msg": f"轮数不足（{rounds_now}），无法压缩", "data": None}
+        comp, keep = _cc.plan_half(rounds_now)
+        chunk, rest = _cc.split_first_rounds(msgs, comp)
+        old = _cc.load_digest(proj, session)
+        dig = _cc.summarize(int(slot), old, _cc.messages_to_text(chunk), 10000)
+        _cc.save_digest(proj, session, dig, comp)
+        _ml.save(proj, session, rest, max_chars=400000)
+        print(f"[Compactor] 手动压缩：{rounds_now} 轮 → 压 {comp} 留 {keep}，摘要 {len(dig)} 字")
+        return {"code": 200, "msg": "已压缩",
+                "data": {"rounds": rounds_now, "compressed": comp, "kept": keep, "summary_len": len(dig)}}
+    except Exception as e:
+        return {"code": 500, "msg": f"压缩失败:{e}", "data": None}
 
 
 @app.get("/api/orch/interactions")
