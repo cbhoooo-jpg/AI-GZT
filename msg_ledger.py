@@ -27,6 +27,7 @@ _LEDGER_DIR = os.path.join(_BASE_DIR, "sessions", "ledger")
 _LOCK = threading.Lock()
 
 _ALLOWED_ROLES = ("user", "assistant", "system")
+_DIGEST_MARK = "【会话摘要"
 
 
 def _safe(name: str) -> str:
@@ -50,8 +51,13 @@ def load(project: str, session_id: str) -> List[Dict[str, Any]]:
             return []
         out = []
         for m in data:
-            if isinstance(m, dict) and m.get("role") in _ALLOWED_ROLES and m.get("content") is not None:
-                out.append(m)
+            if not (isinstance(m, dict) and m.get("role") in _ALLOWED_ROLES and m.get("content") is not None):
+                continue
+            # 【2026-12-08】摘要不落账本:剔除历史里已混入的摘要消息（自愈）
+            c = m.get("content")
+            if isinstance(c, str) and c.startswith(_DIGEST_MARK):
+                continue
+            out.append(m)
         return out
     except Exception:
         return []
@@ -61,8 +67,14 @@ def save(project: str, session_id: str, messages: List[Dict[str, Any]],
          max_chars: int = 120000) -> int:
     """保存账本（超预算从最老裁剪）。返回保存后的消息条数。"""
     try:
-        msgs = [m for m in (messages or [])
-                if isinstance(m, dict) and m.get("role") in _ALLOWED_ROLES and m.get("content") is not None]
+        msgs = []
+        for m in (messages or []):
+            if not (isinstance(m, dict) and m.get("role") in _ALLOWED_ROLES and m.get("content") is not None):
+                continue
+            c = m.get("content")
+            if isinstance(c, str) and c.startswith(_DIGEST_MARK):
+                continue  # 摘要由 context_compactor 单独存，不进账本
+            msgs.append(m)
         if not msgs:
             return 0
 

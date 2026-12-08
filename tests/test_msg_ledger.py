@@ -60,6 +60,16 @@ def main():
     _name = os.path.basename(p)
     check("路径不含非法字符", ("/" not in _name) and ("?" not in _name) and (":" not in _name), p)
 
+
+    # 摘要消息不进账本（2026-12-08）
+    ML.save(proj, sid, [
+        {"role": "system", "content": "【会话摘要·本会话权威背景】\n摘要内容"},
+        {"role": "user", "content": "真实问题"},
+        {"role": "assistant", "content": "真实回答"},
+    ])
+    got = ML.load(proj, sid)
+    check("摘要不落账本", [m["role"] for m in got] == ["user", "assistant"], got)
+
     print(f"\n合计 PASS={ok} FAIL={fail}")
     return 0 if fail == 0 else 1
 
