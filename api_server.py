@@ -5572,6 +5572,38 @@ async def manual_compact(project: str = "", session: str = "default", slot: int 
         return {"code": 500, "msg": f"压缩失败:{e}", "data": None}
 
 
+@app.post("/api/ctx/compact_sub")
+async def manual_compact_sub(project: str = "", slot: int = 2):
+    """手动触发次级历史压缩（测试用）:按当前条数的一半压缩。"""
+    try:
+        import context_compactor as _cc
+        import orchestrator as _om
+        proj = project or (CURRENT_PROJECT or {}).get("project_name") or ""
+        if not proj:
+            return {"code": 400, "msg": "未指定项目", "data": None}
+        if int(slot) <= 0:
+            return {"code": 400, "msg": "slot 无效", "data": None}
+        msgs = _om._load_secondary_history(int(slot), proj)
+        n = len(msgs)
+        if n < 2:
+            return {"code": 400, "msg": f"次级历史不足（{n} 条）", "data": None}
+        comp, keep = _cc.plan_half(n)
+        if comp <= 0:
+            return {"code": 400, "msg": "无可压缩条目", "data": None}
+        old = _om._load_secondary_digest(int(slot), proj)
+        chunk_text = "\n".join(str(m.get("content") or "") for m in msgs[:comp])
+        dig = _cc.summarize(int(slot), old, chunk_text, 5000)
+        rest = msgs[comp:]
+        _om._atomic_write_json(_om.secondary_history_path(int(slot), proj),
+                               {"digest": dig, "messages": rest})
+        print(f"[Compactor] 手动次级压缩：槽位{slot} {n} 条 → 压 {comp} 留 {keep}，摘要 {len(dig)} 字")
+        return {"code": 200, "msg": "已压缩",
+                "data": {"slot": int(slot), "items": n, "compressed": comp,
+                         "kept": keep, "summary_len": len(dig)}}
+    except Exception as e:
+        return {"code": 500, "msg": f"压缩失败:{e}", "data": None}
+
+
 @app.get("/api/orch/interactions")
 async def get_interactions(project: str = ""):
     """主控交互统计:派发率/提问率/方案率（验证"少请示"）。"""
