@@ -193,6 +193,32 @@ REPOSITORY_PATH = ""
 
 # 全局最近N轮对话持久化文件，按项目隔离存储
 # 该文件同时承担「次级 @主控 的内容落点」:由 append_main_context 追加，主控下轮 load_global_history 读取
+def _history_file_for(project_name: str) -> str:
+    """按项目名取对话记忆文件路径（不依赖 CURRENT_PROJECT）。"""
+    safe = re.sub(r'[\\/*?:"<>|]', "_", str(project_name or "default"))
+    safe = re.sub(r'[^a-zA-Z0-9\u4e00-\u9fa5_-]', "_", safe)
+    return os.path.join(BASE_DIR, f"latest_chat_history_{safe}.json")
+
+
+def _prune_memory_file(project_name: str, keep: int) -> int:
+    """把项目记忆文件裁到最近 keep 条，返回裁剪后条数（失败返回 -1）。"""
+    try:
+        p = _history_file_for(project_name)
+        if not os.path.exists(p):
+            return -1
+        hist = json.load(open(p, encoding="utf-8"))
+        if not isinstance(hist, list):
+            return -1
+        if len(hist) > int(keep):
+            hist = hist[-int(keep):]
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(hist, f, ensure_ascii=False, indent=2)
+        return len(hist)
+    except Exception as e:
+        print(f"[Compactor] 记忆文件裁剪失败（不影响对话）: {e}")
+        return -1
+
+
 def get_project_history_file():
     """获取当前项目对应的历史存储文件路径（主控上下文 + 次级 @主控 通知共用）"""
     project_name = CURRENT_PROJECT.get("project_name", "default") if CURRENT_PROJECT else "default"
@@ -1611,14 +1637,9 @@ def _run_main_compaction(project, session, slot, cap, maxc, budget, force=False)
         print(f"[Compactor] 主控后台压缩完成：{rounds_now} 轮 → 压 {_comp} 留 {_keep}，摘要 {len(dig)} 字")
         # 同步裁剪对话记忆文件：只保留最近 keep 条（摘要另存 digest）
         try:
-            _hf = get_project_history_file()
-            if os.path.exists(_hf):
-                _hist = json.load(open(_hf, encoding="utf-8"))
-                if isinstance(_hist, list) and len(_hist) > int(keep):
-                    _hist = _hist[-int(keep):]
-                    with open(_hf, "w", encoding="utf-8") as _f:
-                        json.dump(_hist, _f, ensure_ascii=False, indent=2)
-                    print(f"[Compactor] 记忆文件已裁剪至最近 {int(keep)} 条")
+            _pruned = _prune_memory_file(project, keep)
+            if _pruned >= 0:
+                print(f"[Compactor] 记忆文件已裁剪至 {_pruned} 条")
         except Exception as _he:
             print(f"[Compactor] 记忆文件裁剪失败（不影响对话）: {_he}")
     except Exception as e:
@@ -5543,7 +5564,8 @@ async def manual_compact(project: str = "", session: str = "default", slot: int 
         dig = _cc.summarize(int(slot), old, _cc.messages_to_text(chunk), 10000)
         _cc.save_digest(proj, session, dig, comp)
         _ml.save(proj, session, rest, max_chars=400000)
-        print(f"[Compactor] 手动压缩：{rounds_now} 轮 → 压 {comp} 留 {keep}，摘要 {len(dig)} 字")
+        _pruned = _prune_memory_file(proj, keep)
+        print(f"[Compactor] 手动压缩：{rounds_now} 轮 → 压 {comp} 留 {keep}，摘要 {len(dig)} 字，记忆文件 {_pruned} 条")
         return {"code": 200, "msg": "已压缩",
                 "data": {"rounds": rounds_now, "compressed": comp, "kept": keep, "summary_len": len(dig)}}
     except Exception as e:
