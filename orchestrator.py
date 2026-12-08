@@ -1575,16 +1575,11 @@ def _on_secondary_interrupt(session_id: str, slot: int, text: str, task_id: str 
         push_secondary_event(session_id, "ai_output", _bubble, slot=slot, project=project)
     except Exception as e:
         print(f"[Orchestrator] 中断提示推次级窗口失败(忽略): {str(e)[:120]}")
-    # ② @主控 报警（复用唯一派发通道:主对话页可见 + 唤醒主控模型）
-    try:
-        _warn = (f"@主控 ⚠️【次级模型任务中断】#{task_id}\n"
-                 f"类型:{kind}\n"
-                 f"原因:本轮输出既无工具调用、也无 @主控 → 无继续循环的条件，任务已中断。\n"
-                 f"最后一段输出摘要:\n{_tail or '（空）'}\n"
-                 f"请主控决定是否重新派发。")
-        push_secondary_to_main(session_id, sender, _warn, task_id, slot=slot)
-    except Exception as e:
-        print(f"[Orchestrator] 中断 @主控 报警失败(忽略): {str(e)[:120]}")
+    # 【2026-12-08】中断时不再 @主控:
+    #   中断只代表"本次尝试失败"，系统随后会自动重试(max_rework)；
+    #   过早报警会让主控误判任务已废 → 重复派发，与自动重试撞车。
+    #   只有重试耗尽、最终标「已中止」时，才由 _run_task 统一回报一次。
+    print(f"[Orchestrator] 中断（未通知主控，等待自动重试）:{kind}")
     return _reason
 
 
@@ -1914,16 +1909,7 @@ def _build_secondary_history(slot: Optional[int] = None, project_name: str = "")
         SEC_MAX_ROUNDS = int(_ctxc.get("compact_sub_rounds", 16) or 16)
     except Exception:
         SEC_MAX_ROUNDS = 16
-    rounds = SEC_MAX_ROUNDS
-    if slot is not None:
-        try:
-            from model_registry import get_slot_config as _get_cfg_hist
-            _hcfg = _get_cfg_hist(int(slot)) or {}
-            _cfg_rounds = int(_hcfg.get("max_chat_rounds", 0) or 0)
-            if _cfg_rounds > 0:
-                rounds = max(4, min(_cfg_rounds, SEC_MAX_ROUNDS))
-        except Exception:
-            rounds = SEC_MAX_ROUNDS
+    rounds = SEC_MAX_ROUNDS   # 上限=压缩阈值(16)，两次压缩之间全部注入、只追加
     raw = _load_secondary_history(int(slot or 0), str(project_name or ""))
     _digest_txt = _load_secondary_digest(int(slot or 0), str(project_name or "")) if slot else ""
     if not raw:
@@ -2050,15 +2036,14 @@ def _build_secondary_messages(slot: int, project_name: str, prompt: str) -> List
         tail = _rule_text
         history_to_extend = _hist_msgs
     else:
+        # 【2026-12-08】与主控对齐:历史(摘要+消息)放用户任务之前，tail 只留项目上下文+规则锚。
+        #   旧实现把历史压成文本塞 tail（用户之后），跨任务前缀只剩 head，命中率上不去。
         head = _rule_text
         tail = ""
-        _hist_text = _build_secondary_history_text(_hist_msgs)
-        if _hist_text.strip():
-            tail += _hist_text + "\n"
         if _proj_text.strip():
             tail += _proj_text
         tail += "\n以上规则已在开头完整给出，最后重申:禁正文写工具结果、禁自拼 JSON、禁 reasoning 里放调用。"
-        history_to_extend = []
+        history_to_extend = _hist_msgs
 
     if head.strip():
         messages.append({"role": "system", "content": head})
@@ -3559,8 +3544,17 @@ def _run_task_impl(task_id: str, forced_slot: Optional[int] = None) -> None:
             _interrupts.clear()  # 报警此时已发出、撤不回；这里只保证终态与真实产出一致
         _abnormal = bool(_TC_OPEN in str(dev_report or "")) or _interrupted
         if _interrupted:
-            # 已推送过报警 → 只补一条汇总到开发自身窗口，便于回溯本轮为何中止
-            print(f"[Orchestrator] 任务 #{task_id} 判定为次级模型任务中断:{_interrupts[0]}")
+            # 【2026-12-08】重试耗尽仍中断 → 这里才通知主控（唯一一次）
+            print(f"[Orchestrator] 任务 #{task_id} 重试后仍中断:{_interrupts[0]}")
+            try:
+                _warn2 = ("@主控 " + f"⚠️【任务已中止】#{task_id}\n"
+                          f"类型:次级模型任务中断（已自动重试仍失败）\n"
+                          f"原因:{_interrupts[0]}\n"
+                          f"请主控决定是否重新派发。")
+                push_secondary_to_main(meta.get("session_id", "default"), _dev_sender, _warn2,
+                                       task_id, slot=dev_slot)
+            except Exception as _we:
+                print(f"[Orchestrator] 中止回报失败(忽略): {str(_we)[:120]}")
         elif _abnormal:
             _warn = ("@主控 " + f"⚠️【任务异常中止】#{task_id}\n"
                      f"任务因「模型输出被截断（工具调用块不完整）」未能完成，请重新派发。\n"

@@ -47,6 +47,8 @@ _TEST_FILES = [
     "tests/test_rag_write_queue.py",
     "tests/test_context_compactor.py",
     "tests/test_compact_worker.py",
+    "tests/test_secondary_order.py",
+    "tests/test_interrupt_notify.py",
     "tests/test_no_sync_rag.py",
     "tests/test_stats_reset.py",
     "tests/test_imports.py",
