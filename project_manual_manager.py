@@ -712,6 +712,14 @@ class ProjectManualManager:
             print(f"❌ 解析明细表格失败：{str(e)}")
             return []            
     
+    # 【2026-12-09】手册只详列重要文件，其余按目录汇总
+    _MANUAL_BLOCK_DIRS = {"归档区", "任务过程文档", "node_modules", "dist", "build",
+                          ".venv", "venv", "env", "__pycache__", ".git", "logs", "temp"}
+    _MANUAL_BLOCK_SUFFIX = (".db", ".jsonl", ".log", ".pyc", ".bak", ".tmp", ".exe",
+                            ".dll", ".pyd", ".so", ".bin")
+    _MANUAL_CORE_MAX = 40
+    _MANUAL_DETAIL_MAX = 15
+
     def update_manual_detail_table(self, manual_path: str) -> Dict:
         """
         自动更新手册的全项目文件明细清单
@@ -767,6 +775,18 @@ class ProjectManualManager:
                         continue
                     abs_path = os.path.join(root, file)
                     rel_path = os.path.relpath(abs_path, project_root).replace(os.sep, "/")
+                    # 【2026-12-09】只收"重要文件"：下划线开头（AI 临时件）整棵排除，
+                    # 归档区/过程文档/沉淀箱/数据库/日志等不入册。
+                    _parts = rel_path.split("/")
+                    if any(_pt.startswith("_") for _pt in _parts):
+                        continue
+                    if any(_pt in self._MANUAL_BLOCK_DIRS for _pt in _parts[:-1]):
+                        continue
+                    _base = _parts[-1]
+                    if _base.startswith("_") or _base.startswith("沉淀箱"):
+                        continue
+                    if any(_base.endswith(_suf) for _suf in self._MANUAL_BLOCK_SUFFIX):
+                        continue
                     all_files.append(rel_path)
             
             # 解析现有明细表格
@@ -787,8 +807,24 @@ class ProjectManualManager:
             # 避免每文件重复走 extract_code_metadata（全量 AST 解析，是大目录的主要耗时源）
             meta_cache = {}
             
-            # 先处理项目中真实存在的文件
-            for file_path in all_files:
+            # 【2026-12-09】先算元数据，筛出"有真实描述"的文件；无描述不入册
+            for _fp in all_files:
+                if _fp not in meta_cache:
+                    meta_cache[_fp] = self.extract_code_metadata(
+                        os.path.relpath(os.path.join(project_root, _fp), REPOSITORY_PATH))
+            _described = [f for f in all_files
+                          if f == manual_filename
+                          or str((meta_cache.get(f) or {}).get("description") or "").strip()
+                          not in ("", "暂无描述")]
+            def _prio(_p: str):
+                _b = _p.rsplit("/", 1)[-1].lower()
+                _entry = _b in ("index.html", "app.py", "main.py", "start.py", "package.json",
+                                "requirements.txt", "readme.md")
+                return (0 if _entry else 1, _p.count("/"), _p.lower())
+            _core = sorted(_described, key=_prio)[:self._MANUAL_CORE_MAX]
+
+            # 先处理核心文件
+            for file_path in _core:
                 processed_files.add(file_path)
                 # 提取元数据
                 meta = self.extract_code_metadata(os.path.relpath(os.path.join(project_root, file_path), REPOSITORY_PATH))
@@ -814,13 +850,28 @@ class ProjectManualManager:
                     new_table_rows.append(f"| {' | '.join(new_row)} |")
                     result["add_count"] += 1
                         
+            # 未列入的核心文件按目录汇总
+            _rest = [f for f in _described if f not in set(_core)]
+            _dir_count = {}
+            for _f in _rest:
+                _d = _f.split("/")[0] if "/" in _f else "（根目录）"
+                _dir_count[_d] = _dir_count.get(_d, 0) + 1
+            _summary_lines = []
+            if _rest:
+                _summary_lines.append(f"\n其余 {len(_rest)} 个文件（按目录汇总，不展开；完整清单用 repo_probe 查询）：")
+                for _d, _n in sorted(_dir_count.items(), key=lambda x: -x[1])[:12]:
+                    _summary_lines.append(f"- {_d}: {_n} 个")
+
             # 替换原表格内容
-            new_table = "| 文件名称 | 所属项目 | 功能描述 |\n| --- | --- | --- |\n"+ "\n".join(new_table_rows)
-            new_content = self.detail_table_pattern.sub(f"## 二、全项目文件明细清单\n{new_table.rstrip()}", content)
+            new_table = ("| 文件名称 | 所属项目 | 功能描述 |\n| --- | --- | --- |\n"
+                         + "\n".join(new_table_rows) + "\n".join(_summary_lines))
+            new_content = self.detail_table_pattern.sub(
+                f"## 二、核心文件清单（系统维护，勿手改）\n{new_table.rstrip()}", content)
             
             # 新增:自动生成第三章节文件功能明细
-            file_detail_content = "## 三、项目所有文件功能明细（文件开发完成后自动更新）\n"
-            for file_path in all_files:
+            _detail = sorted(_described, key=_prio)[:self._MANUAL_DETAIL_MAX]
+            file_detail_content = "## 三、核心模块说明（系统维护，勿手改）\n"
+            for file_path in _detail:
                 # 【PERF-002·方案B·双次解析消除】复用第二章已算元数据，不再重复 AST 解析；
                 # 兜底:缓存缺失时（如后续新增中间过滤）仍按原路径重算，保证行为零回退。
                 meta = meta_cache.get(file_path)
@@ -845,7 +896,7 @@ class ProjectManualManager:
             new_content = re.sub(r"\n+## 三、.*?(?=\n## |\Z)", "", new_content, flags=re.DOTALL)
             # 插入新第三章节：前后统一留2个空行，永久固定间距不会多也不会少
             new_content = re.sub(
-                r"(## 二、全项目文件明细清单.*?)(?=\n## |\Z)",
+                r"(## 二、(?:核心文件清单|全项目文件明细清单).*?)(?=\n## |\Z)",
                 r"\1\n\n" + file_detail_content.rstrip() + "\n\n",
                 new_content,
                 flags=re.DOTALL

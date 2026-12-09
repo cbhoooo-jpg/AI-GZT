@@ -66,5 +66,6 @@ Name: "{userstartup}\AI_GZT"; Filename: "{app}\AI_GZT.exe"; Tasks: startupicon
 
 [Run]
 ; 安装完成后可选操作（显式指定工作目录避免路径异常，全版本兼容无特殊标志）
+Filename: "{app}\AI_GZT.exe"; Parameters: "--prompts-sync"; Description: "同步新版提示词（保留 API Key，可选）"; WorkingDir: "{app}"; Flags: postinstall nowait skipifsilent
 Filename: "{app}\AI_GZT.exe"; Description: "立即启动AI_GZT"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
 Filename: "explorer.exe"; Parameters: """{app}\AI_GZT_User_Guide.md"""; Description: "打开使用说明文档"; Flags: nowait postinstall skipifsilent unchecked

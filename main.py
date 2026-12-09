@@ -749,6 +749,14 @@ def inject_external_dependencies():
         print(f"⚠️ 检测外部依赖环境异常:{str(e)}，向量检索功能将降级运行")
 
 if __name__ == "__main__":
+    # 【2026-12-09】安装程序调用：只做提示词同步（不启动工作台）
+    if "--prompts-sync" in sys.argv:
+        try:
+            import prompt_sync
+            print("[PromptSync] 安装后提示词检查:", prompt_sync.ask_and_apply(force=True))
+        except Exception as _e:
+            print(f"[PromptSync] 失败（忽略）: {_e}")
+        sys.exit(0)
     # 【FLOAT-010】启动代码指纹（P0 排查锚点，每次启动必打）
     # 根因:真机 cmd 完全没有 FLOAT-006/008 的任何日志，实证用户运行的是旧版本代码
     #      （旧进程未重启 / 旧副本），而不是"日志被吞"。本行用于让代码自证版本。

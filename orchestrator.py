@@ -479,9 +479,14 @@ def append_digest(task_id: str, report: str, project: str = "",
         if _n > 0 and _n % 5 == 0 and session_id and _others_running == 0:
             try:
                 import digest_box as _db
-                _msg = (f"@主控 「{project or '全局'}」沉淀箱已积压 {_n} 条"
+                _msg = (f"「{project or '全局'}」沉淀箱已积压 {_n} 条"
                         f"（{_db.target_path(_repo, project)}），可派文档岗按批入库一次，不必逐任务派。")
-                push_secondary_to_main(session_id, "系统", _msg, str(task_id), slot=0)
+                # 【2026-12-08】改为通知队列:不与任务报告抢主控上下文，下一轮合并注入
+                try:
+                    import system_notice as _sn
+                    _sn.push(project or "default", _msg, key=f"digest_backlog:{project}")
+                except Exception as _ne:
+                    print(f"[Orchestrator] 通知入队失败（忽略）: {_ne}")
             except Exception as _pe:
                 print(f"[Orchestrator] 沉淀批量提醒推送失败（不影响收尾）: {_pe}")
         elif _n > 0 and _n % 5 == 0 and _others_running:
@@ -2048,7 +2053,19 @@ def _build_secondary_messages(slot: int, project_name: str, prompt: str) -> List
     if head.strip():
         messages.append({"role": "system", "content": head})
     messages.extend(history_to_extend)
-    messages.append({"role": "user", "content": str(prompt)})
+    _prompt_text = str(prompt)
+    # 【2026-12-09】文档岗任务末尾注入工具提示（不强制，只说明收益）
+    try:
+        _is_doc = int(slot) == 5
+        if not _is_doc:
+            from model_registry import get_slot_config as _gsc
+            _is_doc = "文档" in str((_gsc(int(slot)) or {}).get("persona_name") or "")
+        if _is_doc:
+            _prompt_text += ("\n\n【工具提示】可用 `doc_commit(report=报告路径)` 一次完成"
+                             "归档+要点+主线+手册；它比逐个文件编辑少很多次调用，能节省用户的 token 费用。")
+    except Exception:
+        pass
+    messages.append({"role": "user", "content": _prompt_text})
     if tail.strip():
         messages.append({"role": "system", "content": tail})
     return messages
@@ -2120,7 +2137,12 @@ _FC = chr(0xFF1A)
 _FC_SEP = "[" + _FC + ":]"
 # 通用通道参数名白名单（与主控 ALL_PARAM_NAMES 同口径）
 _TOOL_PARAM_NAMES = {"file_name", "operation", "target_block", "content", "gzt_anchor",
-                     "gzt_newtext", "path", "is_dir", "old_path", "new_name", "query", "cmd"}
+                     "gzt_newtext", "path", "is_dir", "old_path", "new_name", "query", "cmd",
+                     # 基础提效工具参数（2026-12-08）
+                     "root", "depth", "pattern", "symbol", "ext", "expr", "base",
+                     "action", "text", "task_id", "max_lines", "dedupe", "grep", "args", "timeout",
+                     "digest", "mainline", "report", "conclusion", "count", "archive", "source",
+                     "manual", "manual_anchor", "manual_path", "anchor", "manual_file"}
 # 修改类工具（防死循环与回填口径，与主控保持一致）
 _TOOL_MODIFY_TOOLS = {"edit_file", "create_file", "delete_file", "rename_file", "write_file"}
 
@@ -2579,6 +2601,14 @@ def _execute_tool_sync(tool_name: str, params: Dict[str, Any], session_id: str) 
     """
     # ⚠️ 本函数支持的工具清单须与 api_server.py 主控分发保持一致，缺项会报「❌ 未识别的工具」
     import api_server as _api
+    # 【2026-12-08】基础工具优先分发（与主控同源）
+    try:
+        import base_tools as _bt2
+        _bt2_out = _bt2.dispatch(tool_name, params)
+        if _bt2_out is not None:
+            return _bt2_out
+    except Exception as _bte2:
+        print(f"⚠️ 基础工具分发异常（回退原链路）: {_bte2}")
     try:
         if tool_name == "get_project_tree":
             cp = _api.CURRENT_PROJECT

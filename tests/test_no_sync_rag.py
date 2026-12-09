@@ -46,8 +46,8 @@ def main():
     orch = open(os.path.join(_ROOT, "orchestrator.py"), encoding="utf-8").read()
     check("orchestrator 走 enqueue", orch.count("enqueue(") >= 4, orch.count("enqueue("))
     api = open(os.path.join(_ROOT, "api_server.py"), encoding="utf-8").read()
-    check("api_server 走 enqueue", api.count("rag_write_queue.enqueue(") >= 9,
-          api.count("rag_write_queue.enqueue("))
+    _n = api.count("_rag_queue.enqueue(") + api.count("rag_write_queue.enqueue(")
+    check("api_server 走 enqueue", _n >= 9, _n)
 
     print(f"\n合计 PASS={ok} FAIL={fail}")
     return 0 if fail == 0 else 1

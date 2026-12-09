@@ -79,7 +79,10 @@ hidden_imports = [
     'stats_reset',
     'rag_write_queue',
     'context_compactor',
-    'compact_worker',      # 【压缩专线】动态 import，显式登记   # 【上下文压缩】动态 import，显式登记     # 【RAG 写队列】动态 import，显式登记         # 【统计清空】动态 import，显式登记   # 【交互打点】动态 import，显式登记       # 【派发门禁】动态 import，显式登记          # 【卡片链】动态 import，显式登记          # 【上下文账本】动态 import，显式登记     # 【上下文】动态 import，显式登记          # 【用量看板】动态 import，显式登记           # 【缓存诊断】动态 import，显式登记
+    'compact_worker',
+    'system_notice',
+    'base_tools',
+    'prompt_sync',        # 提示词同步（启动时询问）          # 【基础工具】动态 import，显式登记       # 【系统通知队列】动态 import，显式登记      # 【压缩专线】动态 import，显式登记   # 【上下文压缩】动态 import，显式登记     # 【RAG 写队列】动态 import，显式登记         # 【统计清空】动态 import，显式登记   # 【交互打点】动态 import，显式登记       # 【派发门禁】动态 import，显式登记          # 【卡片链】动态 import，显式登记          # 【上下文账本】动态 import，显式登记     # 【上下文】动态 import，显式登记          # 【用量看板】动态 import，显式登记           # 【缓存诊断】动态 import，显式登记
     'digest_box',           # 【B2】沉淀箱（函数内延迟 import）
     'verifier',             # 【B3】验收器（orchestrator 顶层 import）
     'media_reader',         # 媒体读取核心模块（阶段B新增:api_server/orchestrator函数内延迟import，显式登记不依赖自动扫描，漏登记则打包版读图/读视频必崩）
@@ -415,4 +418,13 @@ else:
     print("\nℹ️  未检测到 Inno Setup 6，跳过安装包编译，绿色版已生成")
     print("💡 如需生成标准安装向导，请安装 Inno Setup 6 后重新运行打包脚本: https://jrsoftware.org/isdl.php")
 print("\n✅ 打包全部完成（全外置依赖版）！")
+
+try:
+    _d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist", "AI_GZT_NoDeps")
+    if os.path.isdir(_d):
+        with open(os.path.join(_d, "install_fresh.flag"), "w", encoding="utf-8") as _f:
+            _f.write("fresh")
+        print("✅ 首次安装标记已写入（外置版）")
+except Exception as _fe:
+    print(f"⚠️ 首次安装标记写入失败: {_fe}")
 print(f"📁 可执行文件位于: {os.path.join(BASE_DIR, 'dist', 'AI_GZT_NoDeps', 'AI_GZT_NoDeps.exe')}")

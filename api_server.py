@@ -2629,6 +2629,17 @@ async def _chat_impl(req: ChatRequest):
         sys_tail += _build_running_tasks_block()
     except Exception as _rbe:
         print(f"⚠️ 进行中任务注入失败（不影响主对话）: {_rbe}")
+    # 【2026-12-08】系统通知（合并注入，不占对话轮次、不唤醒）
+    try:
+        import system_notice as _sn2
+        _notices = _sn2.take(current_project_name)
+        if _notices:
+            sys_tail += "\n========== 系统通知 ==========\n"
+            for _nt in _notices[:5]:
+                sys_tail += f"- {_nt}\n"
+            sys_tail += "==================================\n"
+    except Exception as _ne2:
+        print(f"⚠️ 系统通知注入失败（不影响对话）: {_ne2}")
     # 【2026-12-06】未完成卡片链提醒
     try:
         sys_tail += _build_card_chains_block()
@@ -3055,7 +3066,12 @@ async def _chat_impl(req: ChatRequest):
                 # ========== 非编辑类工具/专用通道解析失败，走通用灵活解析通道 ==========
                 if not parse_success:
                     # 预定义内置工具参数名，插件参数动态加载
-                    ALL_PARAM_NAMES = {"file_name", "operation", "target_block", "content", "gzt_anchor", "gzt_newtext", "path", "is_dir", "old_path", "new_name", "query", "cmd"}
+                    ALL_PARAM_NAMES = {"file_name", "operation", "target_block", "content", "gzt_anchor", "gzt_newtext", "path", "is_dir", "old_path", "new_name", "query", "cmd",
+                             # 基础提效工具参数（2026-12-08）
+                             "root", "depth", "pattern", "symbol", "ext", "expr", "base",
+                             "action", "text", "task_id", "max_lines", "dedupe", "grep", "args", "timeout",
+                             "digest", "mainline", "report", "conclusion", "count", "archive", "source",
+                             "manual", "manual_anchor", "manual_path", "anchor", "manual_file"}
                     # 动态添加当前插件的所有参数名（如果是插件调用）
                     current_param_names = ALL_PARAM_NAMES.copy()
                     # 翻页参数仅read_file需要，按工具名放行，避免进入全局白名单污染其它工具的参数解析
@@ -3160,6 +3176,19 @@ async def _chat_impl(req: ChatRequest):
                     params["content"] = params.get("content", "")
                 # is_dir参数已在create_file专用通道和通用类型转换逻辑中完成处理，无需重复处理
                 if parse_success:
+                    # 【2026-12-09】基础工具直达:不走模板生成/回显链路，避免被判"块不完整"
+                    _BASE_NAMES = ("verify_edit", "run_tests", "repo_probe", "grep_callers",
+                                   "run_checks", "mainline_edit", "digest_append")
+                    if tool_name in _BASE_NAMES:
+                        try:
+                            import base_tools as _bt_direct
+                            _direct_out = _bt_direct.dispatch(tool_name, params)
+                            all_exec_results.append(_direct_out if _direct_out is not None
+                                                    else f"❌ 工具 {tool_name} 未实现")
+                            add_operation_log("工具执行", f"✅ 基础工具 {tool_name} 已执行")
+                        except Exception as _de:
+                            all_exec_results.append(f"❌ 工具 {tool_name} 执行异常: {_de}")
+                        continue
                     # 调用模板管理器生成合法指令
                     legal_json = tool_template_manager.generate_command(tool_name, params)
                     # 校验生成的指令是否有效
@@ -3223,11 +3252,12 @@ async def _chat_impl(req: ChatRequest):
                                     ".md": "markdown",
                                     ".json": "json"
                                 }.get(ext, "")
-                                # 前置输出可视化修改内容，和编辑器显示完全一致
-                                response += f"🔧 **修改操作：{operation} 文件【{file_name}】**{formatted_content}"
+                                # 【2026-12-09】不再把编辑内容回显进 response:
+                                #   回显会写进对话历史，模型会模仿它，导致工具块结构被污染（"块不完整"）。
+                                #   编辑内容已在工具调用块与执行结果中可见。
 
-                        # 输出原始可执行指令块（默认折叠不影响查看）
-                        response += f"{json.dumps(func_call, ensure_ascii=False, indent=2)}"
+                        # 【2026-12-09】不再把生成的指令 JSON 拼进 response:
+                        #   这是"回显污染历史 → 模型模仿 → 块不完整"的根因；指令本身已执行并回灌结果。
                         
                         # 统一处理工具调用逻辑
                         exec_result = ""
@@ -3264,7 +3294,18 @@ async def _chat_impl(req: ChatRequest):
                             })
                             break
 
-                        if func_call.get("name") == "get_project_tree":
+                        # 【2026-12-08】基础工具优先分发（verify_edit/run_tests/repo_probe/grep_callers/run_checks/mainline_edit/digest_append）
+                        _base_tool_out = None
+                        try:
+                            import base_tools as _bt_mod
+                            _base_tool_out = _bt_mod.dispatch(
+                                str(func_call.get("name") or ""),
+                                func_call.get("parameters") or {})
+                        except Exception as _bte:
+                            print(f"⚠️ 基础工具分发异常（回退原链路）: {_bte}")
+                        if _base_tool_out is not None:
+                            exec_result = _base_tool_out
+                        elif func_call.get("name") == "get_project_tree":
                             # 优先取当前选中项目，没选中则取仓库根目录
                             if CURRENT_PROJECT["project_root"]:
                                 root_path = CURRENT_PROJECT["project_root"]
@@ -3355,10 +3396,10 @@ async def _chat_impl(req: ChatRequest):
                                 if success:
                                     # 自动补全标准化绝对路径
                                     op_abs_path = get_real_physical_path(file_name) if os.path.isabs(file_name) else get_real_physical_path(os.path.relpath(op_path, CURRENT_PROJECT["project_root"] if CURRENT_PROJECT["project_root"] else REPOSITORY_PATH))
-                                    exec_result = f"✅ {operation}操作成功:{file_name}\n{msg}\n📂 文件绝对路径:{op_abs_path}\n操作完成后读取文件确认修改状态"
+                                    exec_result = f"✅ {operation}操作成功:{file_name}\n{msg}\n📂 文件绝对路径:{op_abs_path}\n确认改动:可调 verify_edit 对比（只回变更块），或按需回读。"
                                     add_operation_log("文件操作", f"✅ {operation}操作成功:{file_name}，绝对路径:{op_abs_path}")
                                     # 异步更新RAG索引（局部 import asyncio 已删，改用全局 L15）
-                                    rag_write_queue.enqueue(op_path)
+                                    _rag_queue.enqueue(op_path)
                                     # 自动更新当前项目文件清单缓存
                                     update_current_project_file_list()
                                     # 触发文件变动广播
@@ -3735,7 +3776,7 @@ async def _chat_impl(req: ChatRequest):
                                 exec_result = f"✅ 写入文件成功:{file_name}（绝对路径:{write_abs_path}）"
                                 add_operation_log("文件操作", f"✅ 写入文件成功:{file_name}，绝对路径:{write_abs_path}")
                                 # 异步更新RAG（局部 import asyncio 已删，改用全局 L15）
-                                rag_write_queue.enqueue(write_path)
+                                _rag_queue.enqueue(write_path)
                                 # 如果路径在当前项目目录下，自动更新项目清单和手册
                                 if CURRENT_PROJECT["project_root"] and write_path.startswith(os.path.normpath(CURRENT_PROJECT["project_root"]).replace("\\", "/")):
                                     # 【PERF-002·方案B】统一入口:登记到 auto_sync_monitor 串行调度器
@@ -3803,7 +3844,7 @@ async def _chat_impl(req: ChatRequest):
                                         exec_result = f"✅ 空文件创建成功:{path}（绝对路径:{create_abs_path}）"
                                         add_operation_log("文件操作", f"✅ 空文件创建成功:{path}，绝对路径:{create_abs_path}")
                                 # 异步更新RAG索引（局部 import asyncio 已删，改用全局 L15）
-                                rag_write_queue.enqueue(create_path)
+                                _rag_queue.enqueue(create_path)
                                 # 如果路径在当前项目目录下，自动更新项目清单和手册
                                 if CURRENT_PROJECT["project_root"] and create_path.startswith(os.path.normpath(CURRENT_PROJECT["project_root"]).replace("\\", "/")):
                                     # 【PERF-002·方案B】统一入口:登记到 auto_sync_monitor 串行调度器
@@ -3911,7 +3952,7 @@ async def _chat_impl(req: ChatRequest):
                                 add_operation_log("文件操作", f"✅ 重命名成功:{old_path} → {new_name}，新路径:{new_abs_path_std}")
                                 # 异步更新RAG索引（删除旧路径，添加新路径，局部 import asyncio 已删，改用全局 L15）
                                 asyncio.create_task(_run_rag(rag_manager.delete_file, old_abs_path))
-                                rag_write_queue.enqueue(new_abs_path)
+                                _rag_queue.enqueue(new_abs_path)
                                 # 如果路径在当前项目目录下，自动更新项目清单和手册
                                 if CURRENT_PROJECT["project_root"] and old_abs_path.startswith(os.path.normpath(CURRENT_PROJECT["project_root"]).replace("\\", "/")):
                                     # 更新文件清单:移除旧相对路径，添加新相对路径
@@ -6162,7 +6203,7 @@ async def write_file(request: FileWriteRequest):
             f.write(request.content)
         # 异步更新RAG索引
         import asyncio
-        rag_write_queue.enqueue(file_path)
+        _rag_queue.enqueue(file_path)
         
         # 新增：自动触发项目手册同步逻辑，异步执行不阻塞主线程
         async def auto_sync_manual():
@@ -6335,7 +6376,7 @@ async def rename_file(request: FileRenameRequest):
         # 异步更新RAG索引
         import asyncio
         asyncio.create_task(_run_rag(rag_manager.delete_file, old_path))
-        rag_write_queue.enqueue(new_path)
+        _rag_queue.enqueue(new_path)
         add_operation_log("文件操作", f"重命名:{request.old_path} → {request.new_name}")
         # 自动触发项目手册同步逻辑，异步执行不阻塞主线程
         async def auto_sync_manual():
@@ -6405,7 +6446,7 @@ async def copy_file(request: FileCopyRequest):
             shutil.copy2(src_path, target_path)
         # 异步更新RAG索引
         import asyncio
-        rag_write_queue.enqueue(target_path)
+        _rag_queue.enqueue(target_path)
         add_operation_log("文件操作", f"复制:{request.src_path} → {request.dest_dir}")
         # 自动触发项目手册同步逻辑，异步执行不阻塞主线程
         async def auto_sync_manual():
@@ -6475,7 +6516,7 @@ async def edit_file(request: FileEditRequest):
         raise HTTPException(status_code=500, detail=msg)
     # 异步更新RAG和项目手册【FRONTEND-PERF-003 返工】原此处有局部 import asyncio，会遮蔽全局并在 L5141 触发 UnboundLocalError，已删除（全局 L15 已导入）
     # 【SEC-02】op_path 已在编辑前通过 safe_repo_path 校验，此处直接复用，避免二次拼接绕过校验
-    rag_write_queue.enqueue(op_path)
+    _rag_queue.enqueue(op_path)
     add_operation_log("文件操作", f"{request.operation}操作:{request.path}")
 
 # -------------------------- 配置操作接口 --------------------------
@@ -8678,7 +8719,7 @@ async def create_project_manual(req: ProjectManualCreateRequest):
     if success:
         # 自动加入RAG索引
         import asyncio
-        rag_write_queue.enqueue(result)
+        _rag_queue.enqueue(result)
         # 触发文件变动广播，前端自动刷新
         broadcast_file_change()
         return {"code": 200, "msg": "✅ 项目手册创建成功", "path": os.path.relpath(result, REPOSITORY_PATH).replace("\\", "/")}

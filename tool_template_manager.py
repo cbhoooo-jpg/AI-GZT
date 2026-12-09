@@ -69,6 +69,43 @@ class ToolTemplateManager:
             "required_params": ["task_id"],
             "structure": {"__template_version": TEMPLATE_VERSION, "name": "query_background_task", "parameters": {"task_id": ""}}
         },
+        # 【2026-12-08】基础提效工具
+        "verify_edit": {
+            "required_params": ["path"],
+            "structure": {"__template_version": TEMPLATE_VERSION, "name": "verify_edit", "parameters": {"path": "", "grep": ""}}
+        },
+        "run_tests": {
+            "required_params": [],
+            "structure": {"__template_version": TEMPLATE_VERSION, "name": "run_tests", "parameters": {"root": ".", "args": "", "timeout": "300"}}
+        },
+        "repo_probe": {
+            "required_params": [],
+            "structure": {"__template_version": TEMPLATE_VERSION, "name": "repo_probe", "parameters": {"root": ".", "depth": "2", "pattern": ""}}
+        },
+        "grep_callers": {
+            "required_params": ["symbol"],
+            "structure": {"__template_version": TEMPLATE_VERSION, "name": "grep_callers", "parameters": {"symbol": "", "root": ".", "ext": ""}}
+        },
+        "run_checks": {
+            "required_params": ["expr"],
+            "structure": {"__template_version": TEMPLATE_VERSION, "name": "run_checks", "parameters": {"expr": "", "base": "."}}
+        },
+        "mainline_edit": {
+            "required_params": ["path"],
+            "structure": {"__template_version": TEMPLATE_VERSION, "name": "mainline_edit", "parameters": {"path": "", "action": "add", "text": "", "task_id": "", "max_lines": "150"}}
+        },
+        "doc_commit": {
+            "required_params": [],
+            "structure": {"__template_version": TEMPLATE_VERSION, "name": "doc_commit", "parameters": {"task_id": "", "digest": "", "mainline": "", "report": "", "conclusion": "", "manual": "", "manual_anchor": "", "manual_path": ""}}
+        },
+        "doc_batch": {
+            "required_params": [],
+            "structure": {"__template_version": TEMPLATE_VERSION, "name": "doc_batch", "parameters": {"count": "5", "archive": "1"}}
+        },
+        "digest_append": {
+            "required_params": ["path", "text"],
+            "structure": {"__template_version": TEMPLATE_VERSION, "name": "digest_append", "parameters": {"path": "", "text": "", "dedupe": "1"}}
+        },
         "cancel_background_task": {
             "required_params": ["task_id"],
             "structure": {"__template_version": TEMPLATE_VERSION, "name": "cancel_background_task", "parameters": {"task_id": ""}}

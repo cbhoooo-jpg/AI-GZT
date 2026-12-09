@@ -49,6 +49,12 @@ _TEST_FILES = [
     "tests/test_compact_worker.py",
     "tests/test_secondary_order.py",
     "tests/test_interrupt_notify.py",
+    "tests/test_system_notice.py",
+    "tests/test_base_tools.py",
+    "tests/test_doc_tools.py",
+    "tests/test_prompt_sync.py",
+    "tests/test_manual_slim.py",
+    "tests/test_no_echo_pollution.py",
     "tests/test_no_sync_rag.py",
     "tests/test_stats_reset.py",
     "tests/test_imports.py",
@@ -133,10 +139,41 @@ def _run_pyinstaller_with_retry(cmd_list) -> None:
         PyInstaller.__main__.run(cmd_list)
 
 
+def _refresh_example_prompts() -> None:
+    """打包前把源配置里的提示词字段同步进 models_config.example.json。
+
+    示例文件会随安装包分发，启动时供 prompt_sync 询问是否覆盖提示词；
+    API Key 等字段一律不动（示例本身不含 Key）。
+    """
+    import json
+    base = os.path.dirname(os.path.abspath(__file__))
+    src = os.path.join(base, "models_config.json")
+    dst = os.path.join(base, "models_config.example.json")
+    try:
+        u = json.load(open(src, encoding="utf-8-sig"))
+        t = json.load(open(dst, encoding="utf-8-sig"))
+        by = {int(m.get("slot") or 0): m for m in (u.get("models") or [])}
+        for m in (t.get("models") or []):
+            sm = by.get(int(m.get("slot") or 0))
+            if not sm:
+                continue
+            for k in ("persona_name", "persona_prompt", "fixed_prompt_1",
+                      "fixed_prompt_2", "fixed_prompt_3"):
+                if k in sm:
+                    m[k] = sm[k]
+        with open(dst, "w", encoding="utf-8") as f:
+            json.dump(t, f, ensure_ascii=False, indent=2)
+        print("✅ 示例配置提示词已同步（不含 API Key）")
+    except Exception as e:
+        print(f"⚠️ 示例配置同步失败（继续打包）: {e}")
+
+
 # 仅跑测试不打包（CI / 本地快速校验）
 if "--checks-only" in sys.argv:
     _prebuild_checks()
     sys.exit(0)
+
+_refresh_example_prompts()
 
 # 修复 Windows GBK 控制台下的 UnicodeEncodeError（emoji/中文 print 会崩）
 # 用户双击「一键打包.bat」时控制台默认 GBK，不加这段会在第一个 emoji print 处中断打包
@@ -195,7 +232,10 @@ hidden_imports = [
     'stats_reset',
     'rag_write_queue',
     'context_compactor',
-    'compact_worker',      # 【压缩专线】动态 import，显式登记   # 【上下文压缩】动态 import，显式登记     # 【RAG 写队列】动态 import，显式登记         # 【统计清空】动态 import，显式登记   # 【交互打点】动态 import，显式登记       # 【派发门禁】动态 import，显式登记          # 【卡片链】动态 import，显式登记          # 【上下文账本】动态 import，显式登记     # 【上下文】动态 import，显式登记          # 【用量看板】动态 import，显式登记           # 【缓存诊断】动态 import，显式登记
+    'compact_worker',
+    'system_notice',
+    'base_tools',
+    'prompt_sync',        # 提示词同步（启动时询问）          # 【基础工具】动态 import，显式登记       # 【系统通知队列】动态 import，显式登记      # 【压缩专线】动态 import，显式登记   # 【上下文压缩】动态 import，显式登记     # 【RAG 写队列】动态 import，显式登记         # 【统计清空】动态 import，显式登记   # 【交互打点】动态 import，显式登记       # 【派发门禁】动态 import，显式登记          # 【卡片链】动态 import，显式登记          # 【上下文账本】动态 import，显式登记     # 【上下文】动态 import，显式登记          # 【用量看板】动态 import，显式登记           # 【缓存诊断】动态 import，显式登记
     'digest_box',           # 【B2】沉淀箱（orchestrator/api_server 函数内延迟 import）
     'verifier',             # 【B3】验收器（orchestrator 顶层 import）
     # === FastAPI/Starlette/Web服务依赖的标准库模块（因第三方库被exclude，静态分析无法识别，强制收集） ===
@@ -619,6 +659,17 @@ if installer_ok is False:
     print("⚠️  打包结束：绿色版已完成，但安装包未生成（原因见上方 ISCC 输出）")
 else:
     print("✅ 打包全部完成！" + ("（绿色版 + 安装包）" if installer_ok else "（仅绿色版）"))
+
+# 【2026-12-09】写入"首次安装"标记：仅安装/解压后第一次启动时提示词同步会询问
+try:
+    for _d in (os.path.join("dist", "AI_GZT"), os.path.join("dist", "AI_GZT", "_internal")):
+        _fp = os.path.join(_d, "install_fresh.flag")
+        if os.path.isdir(_d):
+            with open(_fp, "w", encoding="utf-8") as _f:
+                _f.write("fresh")
+            print(f"✅ 首次安装标记已写入: {_fp}")
+except Exception as _fe:
+    print(f"⚠️ 首次安装标记写入失败（不影响运行）: {_fe}")
 print(f"📁 可执行文件位于: {os.path.join(BASE_DIR, 'dist', 'AI_GZT', 'AI_GZT.exe')}")
 if installer_ok:
     print(f"📦 安装包位于: {installer_path}")

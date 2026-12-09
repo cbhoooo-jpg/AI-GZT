@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """B3 冒烟:验收器解析/执行/白名单/格式化/重试提示。"""
 import os, sys, tempfile, shutil
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
