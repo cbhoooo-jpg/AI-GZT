@@ -54,6 +54,8 @@ _TEST_FILES = [
     "tests/test_doc_tools.py",
     "tests/test_prompt_sync.py",
     "tests/test_manual_slim.py",
+    "tests/test_dsml_parse.py",
+    "tests/test_stage1_tools.py",
     "tests/test_no_echo_pollution.py",
     "tests/test_no_sync_rag.py",
     "tests/test_stats_reset.py",

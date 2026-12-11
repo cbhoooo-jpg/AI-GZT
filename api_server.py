@@ -1912,6 +1912,40 @@ def save_full_tool_output(tool_name: str, index, full_text) -> Optional[str]:
         print(f"⚠️ 工具输出落盘失败:{e}")
         return None
 
+def _to_ps_command(cmd: str) -> str:
+    """把 'ps: ...' 转成 powershell.exe -File 临时脚本（避开 cmd 引号地狱）。"""
+    body = str(cmd)[3:].strip() if str(cmd).lower().startswith("ps:") else str(cmd).strip()
+    import uuid
+    d = os.path.join(BASE_DIR, "logs", "tmp")
+    os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, f"ps_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.ps1")
+    with open(p, "w", encoding="utf-8-sig") as f:
+        f.write(body)
+    return f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{p}"'
+
+
+def _edit_diff_summary(abs_path: str) -> str:
+    """编辑成功后返回紧凑 diff（供 edit_file 回执，省掉一次 verify_edit 调用）。"""
+    try:
+        import base_tools as _bt
+        import json as _json
+        d = _json.loads(_bt.verify_edit(abs_path))
+        if not d.get("changed"):
+            return ""
+        st = d.get("stats") or {}
+        out = [f"变更: +{st.get('added', 0)} -{st.get('removed', 0)}（{st.get('hunks', 0)} 处）"]
+        for h in (d.get("hunks") or [])[:3]:
+            for ln in (h.get("lines") or []):
+                if ln[:1] in "+-" and not ln.startswith(("+++", "---")):
+                    out.append("  " + ln[:160])
+        syn = d.get("syntax")
+        if syn and syn not in ("ok", "skip"):
+            out.append("语法: " + str(syn)[:120])
+        return "\n".join(out)
+    except Exception:
+        return ""
+
+
 def truncate_tool_output(tool_name: str, index, full_text) -> str:
     """工具输出统一截断:超阈值保留头尾、中间替换为带地图的省略提示，完整结果落盘。
     只作用于进messages的副本；严格按行边界切分，绝不截断半行代码。"""
@@ -1920,11 +1954,23 @@ def truncate_tool_output(tool_name: str, index, full_text) -> str:
         cfg = _get_tool_output_config()
         if not cfg.get("truncate_enabled", True):
             return text
-        trigger = int(cfg.get("trigger_chars", 40000))
+        # 【阶段一 P0-3】分工具预算：read_file 不按日志预算截断（避免"只读几行就改"）；
+        # 日志型输出（exec_cmd 等）收紧到 6k，减少历史膨胀。
+        _LOG_TOOLS = ("exec_cmd", "run_tests", "get_project_tree", "locate_symbol")
+        if tool_name == "read_file":
+            trigger = int(cfg.get("file_trigger_chars", 100000))
+            head_chars = int(cfg.get("file_head_chars", 54000))
+            tail_chars = int(cfg.get("file_tail_chars", 20000))
+        elif tool_name in _LOG_TOOLS:
+            trigger = 6000
+            head_chars = 3000
+            tail_chars = 1000
+        else:
+            trigger = int(cfg.get("trigger_chars", 40000))
+            head_chars = int(cfg.get("head_chars", 24000))
+            tail_chars = int(cfg.get("tail_chars", 8000))
         if len(text) <= trigger:
             return text
-        head_chars = int(cfg.get("head_chars", 24000))
-        tail_chars = int(cfg.get("tail_chars", 8000))
         lines = text.split("\n")
         total_lines = len(lines)
         # 头部按整行累计到head_chars
@@ -2361,7 +2407,16 @@ async def _chat_impl(req: ChatRequest):
     # 【PERF-002 阶段二】recall_memory 改线程池异步:内部含 FAISS 检索 + 全量 meta 写盘，同步直调会阻塞事件循环。
     # 必须用 asyncio.to_thread（默认线程池），禁止用 _run_rag（RAG 池仅 2 槽，专供 RAG 写操作，不可占用）。
     # chat 函数内 import asyncio 在 L1711，早于本行，无 UnboundLocalError 风险。
-    recall_result = await asyncio.to_thread(memory_cache.recall_memory, req.query, project_name=current_project_name)
+    # 【阶段一 P0-6】记忆召回默认关闭（个人场景噪声大于信号）；需要时在 config.context 打开
+    _ctx_flags = {}
+    try:
+        _ctx_flags = (load_config().get("context") or {})
+    except Exception:
+        _ctx_flags = {}
+    if bool(_ctx_flags.get("memory_recall_enabled", False)):
+        recall_result = await asyncio.to_thread(memory_cache.recall_memory, req.query, project_name=current_project_name)
+    else:
+        recall_result = {"memory_recall": [], "fixed_recall": []}
     trigger_rounds = memory_cache.config["recall_trigger_rounds"]
     # 会话轮数不足时自动跳过向量召回，避免资源浪费（current_session长度是轮数*2，除以2得到实际轮数）
     if len(current_session) // 2 < trigger_rounds:
@@ -3396,7 +3451,12 @@ async def _chat_impl(req: ChatRequest):
                                 if success:
                                     # 自动补全标准化绝对路径
                                     op_abs_path = get_real_physical_path(file_name) if os.path.isabs(file_name) else get_real_physical_path(os.path.relpath(op_path, CURRENT_PROJECT["project_root"] if CURRENT_PROJECT["project_root"] else REPOSITORY_PATH))
-                                    exec_result = f"✅ {operation}操作成功:{file_name}\n{msg}\n📂 文件绝对路径:{op_abs_path}\n确认改动:可调 verify_edit 对比（只回变更块），或按需回读。"
+                                    exec_result = f"✅ {operation}操作成功:{file_name}\n{msg}\n📂 文件绝对路径:{op_abs_path}"
+                                    _df = _edit_diff_summary(op_abs_path)
+                                    if _df:
+                                        exec_result += "\n" + _df
+                                    else:
+                                        exec_result += "\n确认改动:可调 verify_edit 对比（只回变更块），或按需回读。"
                                     add_operation_log("文件操作", f"✅ {operation}操作成功:{file_name}，绝对路径:{op_abs_path}")
                                     # 异步更新RAG索引（局部 import asyncio 已删，改用全局 L15）
                                     _rag_queue.enqueue(op_path)
@@ -3593,13 +3653,16 @@ async def _chat_impl(req: ChatRequest):
                                         return (f"{page_log_msg}\n📄 文件共{total_lines}行，当前显示第{seg_start}-{seg_end}行\n"
                                                 f"📍 翻页提示:{prev_tip}；{next_tip}\n内容:\n{sliced}\n"
                                                 f"📢 以上为文件第{seg_start}-{seg_end}行片段，需要其他段落用start_line/end_line继续翻页；根据读取信息执行下一步指令（注意:修改指令代码缩进要和原文匹配）。")
+                                    _total_lines = content.count("\n") + 1
+                                    _len_hint = ("（内容较长，可用 start_line/end_line 分段读取，也可整读）"
+                                                 if _total_lines > 300 else "")
                                     # 判断文件所属位置，返回对应提示
                                     if CURRENT_PROJECT["project_root"] and target_file_path.startswith(os.path.normpath(CURRENT_PROJECT["project_root"]).replace("\\", "/")):
                                         log_msg = f"✅ 读取当前项目文件成功:{fname}（绝对路径:{target_file_path}）"
-                                        return_msg = f"✅ 读取当前项目文件成功:{fname}（绝对路径:{target_file_path}）\n内容:\n{content}\n📢 这是文件完整内容，根据用户需求后给予反馈信息:\n 1. 用户要求读取文件，给出文件结构化说明，无需进行下一步操作；\n 2. 执行一轮修复任务当中（如果本轮任务已经完成直接给出任务完成说明），根据读取信息给出修复说明，并执行下一个指令（注意:修改指令代码缩进要和原文匹配） 。"
+                                        return_msg = f"✅ 读取当前项目文件成功:{fname}（绝对路径:{target_file_path}）\n内容:\n{content}\n📄 文件共{_total_lines}行{_len_hint}\n📢 这是文件完整内容，根据用户需求后给予反馈信息:\n 1. 用户要求读取文件，给出文件结构化说明，无需进行下一步操作；\n 2. 执行一轮修复任务当中（如果本轮任务已经完成直接给出任务完成说明），根据读取信息给出修复说明，并执行下一个指令（注意:修改指令代码缩进要和原文匹配） 。"
                                     else:
                                         log_msg = f"✅ 读取文件成功:{fname}（绝对路径:{target_file_path}）"
-                                        return_msg = f"✅ 读取文件成功:{fname}（绝对路径:{target_file_path}）\n内容:\n{content}\n📢 这是文件完整内容，根据用户需求后给予反馈信息:\n 1. 用户要求读取文件，给出文件结构化说明，无需进行下一步操作；\n 2. 执行一轮修复任务当中（如果本轮任务已经完成直接给出任务完成说明），根据读取信息给出修复说明，并执行下一个指令（注意:修改指令代码缩进要和原文匹配）。"
+                                        return_msg = f"✅ 读取文件成功:{fname}（绝对路径:{target_file_path}）\n内容:\n{content}\n📄 文件共{_total_lines}行{_len_hint}\n📢 这是文件完整内容，根据用户需求后给予反馈信息:\n 1. 用户要求读取文件，给出文件结构化说明，无需进行下一步操作；\n 2. 执行一轮修复任务当中（如果本轮任务已经完成直接给出任务完成说明），根据读取信息给出修复说明，并执行下一个指令（注意:修改指令代码缩进要和原文匹配）。"
                                     add_operation_log("文件操作", log_msg)
                                     return return_msg
                                 except Exception as e:
@@ -3680,7 +3743,15 @@ async def _chat_impl(req: ChatRequest):
                                 # 超时后taskkill /F /T递归终止整棵进程树，杜绝孙进程持管道导致的永久阻塞
                                 _tmp_task_id = "tmp_%s_%06d" % (time.strftime("%Y%m%d%H%M%S"),
                                                                  int.from_bytes(os.urandom(3), "big") % 1000000)
-                                _handle = command_runner.start_command(cmd, cwd=None, task_id=_tmp_task_id)
+                                _run_cmd = cmd
+                                if str(cmd).lower().startswith("ps:"):
+                                    # ps: 走 PowerShell，但危险命令检查同样作用于去掉前缀后的正文
+                                    if _contains_dangerous_command(str(cmd)[3:]):
+                                        all_exec_results.append("❌ 禁止执行危险命令（ps: 通道）")
+                                        continue
+                                    _run_cmd = _to_ps_command(cmd)
+                                _exec_cwd = (CURRENT_PROJECT.get("project_root") or REPOSITORY_PATH)
+                                _handle = command_runner.start_command(_run_cmd, cwd=_exec_cwd, task_id=_tmp_task_id)
                                 # 【FRONTEND-PERF-001 阶段一-改动1】原同步死等会独占 uvicorn 唯一事件循环（最长 60 秒），
                                 #   wait_or_promote 内部仅 proc.poll() 轮询 + 本地文件 IO，无跨线程独占资源，安全丢线程池执行。
                                 _wait_r = await asyncio.to_thread(command_runner.wait_or_promote, _handle, _exec_timeout)

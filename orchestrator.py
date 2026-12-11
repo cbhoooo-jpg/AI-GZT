@@ -2308,6 +2308,46 @@ def _tool_parse_blocks(text: str) -> List[Dict[str, Any]]:
         if not pm:
             continue
         blocks.append({"name": name, "params": _tool_parse_params(name, pm.group(1))})
+    # 【2026-12-09】原生格式兜底:模型偶尔会输出 DeepSeek 原生 XML 工具调用
+    #   <｜｜DSML｜｜invoke name="exec_cmd">…</…>，不是本平台的【工具调用开始】协议。
+    #   以前解析结果为空 → 被判"无工具且无@主控" → 任务中断（实测 T-3538/T-3540）。
+    #   这里把原生调用转成标准 {name, params} 结构，后续执行链路完全复用。
+    if not blocks and "DSML" in str(text or ""):
+        try:
+            # 兼容真实输出里的空格:<｜｜DSML｜｜ invoke name="...">（实测 T-3538）
+            _inv = re.compile(
+                r'<\s*[｜|]{2}\s*DSML\s*[｜|]{2}\s*invoke\b[^>]*?name="([^"]+)"[^>]*>(.*?)'
+                r'</\s*[｜|]{2}\s*DSML\s*[｜|]{2}\s*invoke\s*>',
+                re.S | re.I)
+            _par = re.compile(
+                r'<\s*[｜|]{2}\s*DSML\s*[｜|]{2}\s*parameter\b[^>]*?name="([^"]+)"[^>]*>(.*?)'
+                r'</\s*[｜|]{2}\s*DSML\s*[｜|]{2}\s*parameter\s*>',
+                re.S | re.I)
+            for _m in _inv.finditer(str(text or "")):
+                _name = _m.group(1).strip()
+                _body = _m.group(2)
+                _params: Dict[str, Any] = {}
+                for _pm in _par.finditer(_body):
+                    _v = _pm.group(2)
+                    for _a, _b in (("&quot;", '"'), ("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&")):
+                        _v = _v.replace(_a, _b)
+                    _params[_pm.group(1)] = _v.strip("\n")
+                if _name:
+                    blocks.append({"name": _name, "params": _params})
+            if blocks:
+                try:
+                    import json as _json_d
+                    _d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+                    os.makedirs(_d, exist_ok=True)
+                    with open(os.path.join(_d, "trunc_diag.jsonl"), "a", encoding="utf-8") as _f:
+                        _f.write(_json_d.dumps({"ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                                "type": "dsml_converted",
+                                                "names": [b.get("name") for b in blocks]},
+                                               ensure_ascii=False) + "\n")
+                except Exception:
+                    pass
+        except Exception as _e_dsml:
+            print(f"[Orchestrator] 原生工具调用解析失败(忽略): {str(_e_dsml)[:120]}")
     return blocks
 
 
@@ -2347,6 +2387,7 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
     _head_txt = ""
     if conv and conv[0].get("role") == "system":
         _head_txt = str(conv.pop(0).get("content") or "")
+    _empty_rounds = 0  # 【2026-12-09】空正文轮次计数（只有思考、没有正文）
     for round_no in range(1, total + 1):
         # 流式改造:逐 delta 实时推送真思考 + 正文，让次级窗口具备与主对话页一致的逐字流式观感
         # CTX-ORDER-001:每轮重组消息——复用主控同一把尺子（含 SUPPORT_MULTI_SYSTEM 降级），主次不漂移。
@@ -2419,6 +2460,31 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
             pass
         cur = str(text or "")
         reasoning = str(reasoning or "")
+        # 【2026-12-09】空正文自愈:模型有时只输出思考(reasoning)、正文为空，
+        #   旧逻辑会把它当成"无工具且无@主控"→ 任务中断（实测"空转型"中断）。
+        #   这里先回灌一句提示让它继续，连续 2 次仍空才走中断判定。
+        if not cur.strip():
+            _empty_rounds += 1
+            try:
+                import json as _json_e
+                _d_e = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+                os.makedirs(_d_e, exist_ok=True)
+                with open(os.path.join(_d_e, "trunc_diag.jsonl"), "a", encoding="utf-8") as _f_e:
+                    _f_e.write(_json_e.dumps({
+                        "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "type": "empty_round", "task_id": str(task_id or ""),
+                        "slot": int(slot), "round": int(round_no),
+                        "reasoning_len": len(reasoning),
+                    }, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
+            print(f"[Orchestrator] 第 {round_no} 轮正文为空（reasoning {len(reasoning)} 字），"
+                  f"回灌提示要求继续（{_empty_rounds}/2）")
+            if _empty_rounds <= 2:
+                conv.append({"role": "user", "content": (
+                    "⚠️【系统提示】你上一轮没有输出任何正文（只有思考内容）。"
+                    "请直接输出工具调用块，或给出任务结论与 @玲珑 回报，不要只思考。")})
+                continue
         # 降级兜底:若流式回调未产生任何增量（模型端不支持 stream / 中途异常已降级整段），
         # 则在此补推一次整段，保证前端一定能看到本轮内容。
         if reasoning and not _reason_buf:
@@ -2481,13 +2547,44 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
             #   ① 输出里无开始标记 → 真·模型已给总结 → 正常结束（唯一合法闭环出口）;
             #   ② 输出里有开始标记但块不完整 → 截断异常，非闭环;回灌纠错提示让模型重发。
             if _TC_OPEN in str(cur or ""):
+                # 【2026-12-09】诊断:记录不完整块的原文尾部与标记计数，便于确认是
+                #   "重复块/错标记/真截断"中的哪一种（logs/trunc_diag.jsonl）。
+                try:
+                    import json as _json_t
+                    _d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+                    os.makedirs(_d, exist_ok=True)
+                    with open(os.path.join(_d, "trunc_diag.jsonl"), "a", encoding="utf-8") as _f:
+                        _f.write(_json_t.dumps({
+                            "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                            "task_id": str(task_id or ""), "slot": int(slot),
+                            "round": int(round_no),
+                            "open": str(cur or "").count(_TC_OPEN),
+                            "close": str(cur or "").count(_TC_CLOSE),
+                            "tail": str(cur or "")[-400:],
+                        }, ensure_ascii=False) + "\n")
+                except Exception:
+                    pass
+                # 【2026-12-09 误判修复】把本轮残缺文本从累积区/记忆区移除:
+                #   否则该文本会进入最终 dev_report，即使后续重发成功，收尾仍会
+                #   因残留「【工具调用开始】」被判"输出截断"，把已完成的任务标中止。
+                try:
+                    if accumulated:
+                        accumulated.pop()
+                except Exception:
+                    pass
+                try:
+                    if history_out is not None and history_out:
+                        history_out.pop()
+                except Exception:
+                    pass
                 print(f"[Orchestrator] 第 {round_no} 轮检测到工具调用块不完整（有开始标记、无完整内容），"
                       f"已回灌纠错提示要求模型重发")
                 conv.append({"role": "assistant", "content": cur})
                 conv.append({"role": "user", "content": (
                     "⚠️【系统提示】你上一条回复中的工具调用块不完整:缺少"
                     "「工具名称」/「参数列表」/「" + _TC_CLOSE + "」中的一项或多项，系统无法执行。"
-                    "请重新完整输出该工具调用块（四部分必须齐全），不要输出任何额外解释。")})
+                    "请重新完整输出该工具调用块（四部分必须齐全）。"
+                    "若内容较长，请拆成多个工具块，每块不超过 150 行，不要一次写入整份大文件。")})
                 continue
             # 🔴【2026-10-24 新增·次级模型任务中断检测】用户定义，一刀切:
             #   「无工具调用」且「无 @主控」→ A 且 B 同时成立 = 任务中断。
@@ -2741,13 +2838,16 @@ def _execute_tool_sync(tool_name: str, params: Dict[str, Any], session_id: str) 
                     return (f"{page_log_msg}\n📄 文件共{total_lines}行，当前显示第{seg_start}-{seg_end}行\n"
                             f"📍 翻页提示:{prev_tip}；{next_tip}\n内容:\n{sliced}\n"
                             f"📢 以上为文件第{seg_start}-{seg_end}行片段，需要其他段落用start_line/end_line继续翻页；根据读取信息执行下一步指令（注意:修改指令代码缩进要和原文匹配）。")
+                _total_lines = content.count("\n") + 1
+                _len_hint = ("（内容较长，可用 start_line/end_line 分段读取，也可整读）"
+                             if _total_lines > 300 else "")
                 cp = _api.CURRENT_PROJECT
                 if cp["project_root"] and target_file_path.startswith(os.path.normpath(cp["project_root"]).replace("\\", "/")):
                     log_msg = f"✅ 读取当前项目文件成功:{file_name}（绝对路径:{target_file_path}）"
-                    return_msg = f"✅ 读取当前项目文件成功:{file_name}（绝对路径:{target_file_path}）\n内容:\n{content}\n📢 这是文件完整内容，根据用户需求后给予反馈信息:\n 1. 用户要求读取文件，给出文件结构化说明，无需进行下一步操作；\n 2. 执行一轮修复任务当中（如果本轮任务已经完成直接给出任务完成说明），根据读取信息给出修复说明，并执行下一个指令（注意:修改指令代码缩进要和原文匹配） 。"
+                    return_msg = f"✅ 读取当前项目文件成功:{file_name}（绝对路径:{target_file_path}）\n内容:\n{content}\n📄 文件共{_total_lines}行{_len_hint}\n📢 这是文件完整内容，根据用户需求后给予反馈信息:\n 1. 用户要求读取文件，给出文件结构化说明，无需进行下一步操作；\n 2. 执行一轮修复任务当中（如果本轮任务已经完成直接给出任务完成说明），根据读取信息给出修复说明，并执行下一个指令（注意:修改指令代码缩进要和原文匹配） 。"
                 else:
                     log_msg = f"✅ 读取文件成功:{file_name}（绝对路径:{target_file_path}）"
-                    return_msg = f"✅ 读取文件成功:{file_name}（绝对路径:{target_file_path}）\n内容:\n{content}\n📢 这是文件完整内容，根据用户需求后给予反馈信息:\n 1. 用户要求读取文件，给出文件结构化说明，无需进行下一步操作；\n 2. 执行一轮修复任务当中（如果本轮任务已经完成直接给出任务完成说明），根据读取信息给出修复说明，并执行下一个指令（注意:修改指令代码缩进要和原文匹配）。"
+                    return_msg = f"✅ 读取文件成功:{file_name}（绝对路径:{target_file_path}）\n内容:\n{content}\n📄 文件共{_total_lines}行{_len_hint}\n📢 这是文件完整内容，根据用户需求后给予反馈信息:\n 1. 用户要求读取文件，给出文件结构化说明，无需进行下一步操作；\n 2. 执行一轮修复任务当中（如果本轮任务已经完成直接给出任务完成说明），根据读取信息给出修复说明，并执行下一个指令（注意:修改指令代码缩进要和原文匹配）。"
                 _api.add_operation_log("文件操作", log_msg)
                 return return_msg
             except Exception as e:
@@ -2875,7 +2975,13 @@ def _execute_tool_sync(tool_name: str, params: Dict[str, Any], session_id: str) 
             try:
                 _tmp_task_id = "tmp_%s_%06d" % (time.strftime("%Y%m%d%H%M%S"),
                                                  int.from_bytes(os.urandom(3), "big") % 1000000)
-                _handle = _api.command_runner.start_command(cmd, cwd=None, task_id=_tmp_task_id)
+                _run_cmd = cmd
+                if str(cmd).lower().startswith("ps:"):
+                    if _api._contains_dangerous_command(str(cmd)[3:]):
+                        return "❌ 禁止执行危险命令（ps: 通道）"
+                    _run_cmd = _api._to_ps_command(cmd)
+                _exec_cwd = (_api.CURRENT_PROJECT.get("project_root") or _api.REPOSITORY_PATH)
+                _handle = _api.command_runner.start_command(_run_cmd, cwd=_exec_cwd, task_id=_tmp_task_id)
                 _wait_r = _api.command_runner.wait_or_promote(_handle, _exec_timeout)
                 if _wait_r.get("finished"):
                     _output = _api.command_runner.read_tail(_handle, lines=100000)
@@ -3204,8 +3310,11 @@ def _execute_tool_sync(tool_name: str, params: Dict[str, Any], session_id: str) 
                         _api.broadcast_file_change()
                     except Exception:
                         pass
-                    return (f"✅ {operation}操作成功:{file_name}\n{msg}\n"
-                            f"📂 文件绝对路径:{op_abs_path}\n操作完成后读取文件确认修改状态")
+                    _ret = (f"✅ {operation}操作成功:{file_name}\n{msg}\n"
+                            f"📂 文件绝对路径:{op_abs_path}")
+                    _df = _api._edit_diff_summary(op_abs_path)
+                    return _ret + ("\n" + _df if _df else
+                                   "\n确认改动:可调 verify_edit 对比（只回变更块），或按需回读。")
                 else:
                     _api.add_operation_log("文件操作", f"❌ {operation}操作失败:{file_name}，错误:{msg}", "error")
                     return (f"❌ {operation}操作失败:{file_name}\n{msg}\n"
@@ -3577,9 +3686,16 @@ def _run_task_impl(task_id: str, forced_slot: Optional[int] = None) -> None:
             # 【2026-12-08】重试耗尽仍中断 → 这里才通知主控（唯一一次）
             print(f"[Orchestrator] 任务 #{task_id} 重试后仍中断:{_interrupts[0]}")
             try:
+                # 【2026-12-09】中止回报附带最后一段输出:
+                #   模型可能已经写出了完整工具块（只是格式不对/正文为空），
+                #   主控需要看到这段内容才能判断是重派、接手还是让开发改用别的路径。
+                _last_tail = str(dev_report or "").strip()
+                if len(_last_tail) > 900:
+                    _last_tail = "…" + _last_tail[-900:]
                 _warn2 = ("@主控 " + f"⚠️【任务已中止】#{task_id}\n"
                           f"类型:次级模型任务中断（已自动重试仍失败）\n"
                           f"原因:{_interrupts[0]}\n"
+                          f"最后一段输出:\n{_last_tail or '（空）'}\n"
                           f"请主控决定是否重新派发。")
                 push_secondary_to_main(meta.get("session_id", "default"), _dev_sender, _warn2,
                                        task_id, slot=dev_slot)

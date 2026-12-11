@@ -463,9 +463,18 @@ class UnifiedLLM:
                                 # 先处理内容，确保最后一个数据块的内容不丢失
                                 if delta_data:
                                     yield {"choices": [{"delta": delta_data, "finish_reason": None}]}
-                                # 再处理结束信号
-                                if choice.finish_reason == "stop":
-                                    yield {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+                                # 再处理结束信号（stop=正常结束；length=达到输出长度上限）
+                                if choice.finish_reason in ("stop", "length"):
+                                    try:
+                                        if choice.finish_reason == "length":
+                                            import os as _os_l, time as _t_l
+                                            _d_l = os.path.join(_os_l.path.dirname(_os_l.path.abspath(__file__)), "logs")
+                                            _os_l.makedirs(_d_l, exist_ok=True)
+                                            with open(_os_l.path.join(_d_l, "llm_finish.jsonl"), "a", encoding="utf-8") as _f_l:
+                                                _f_l.write(f"{_t_l.strftime('%Y-%m-%d %H:%M:%S')} finish=length\n")
+                                    except Exception:
+                                        pass
+                                    yield {"choices": [{"delta": {}, "finish_reason": choice.finish_reason}]}
                                     break
                         except Exception as stream_err:
                             err_msg = str(stream_err)
@@ -582,8 +591,20 @@ def chat_with(
                                     delta_data["reasoning_content"] = delta.reasoning_content
                                 if delta_data:
                                     yield {"choices": [{"delta": delta_data, "finish_reason": None}]}
-                                if choice.finish_reason == "stop":
-                                    yield {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+                                # 【2026-12-09】chat_with 这条路径也要识别 length:
+                                #   之前只认 stop，length 时生成器自然耗尽 → 正文可能为空（思考吃满输出），
+                                #   上层误判"空转型中断"。这里显式收尾并留痕。
+                                if choice.finish_reason in ("stop", "length"):
+                                    try:
+                                        if choice.finish_reason == "length":
+                                            import os as _os_l2, time as _t_l2
+                                            _d_l2 = os.path.join(_os_l2.path.dirname(_os_l2.path.abspath(__file__)), "logs")
+                                            _os_l2.makedirs(_d_l2, exist_ok=True)
+                                            with open(_os_l2.path.join(_d_l2, "llm_finish.jsonl"), "a", encoding="utf-8") as _f_l2:
+                                                _f_l2.write(f"{_t_l2.strftime('%Y-%m-%d %H:%M:%S')} finish=length (chat_with)\n")
+                                    except Exception:
+                                        pass
+                                    yield {"choices": [{"delta": {}, "finish_reason": choice.finish_reason}]}
                                     break
                         except Exception as stream_err:
                             yield {"choices": [{"delta": {"content": f"\n\n⚠️ 响应接收异常:{str(stream_err)[:100]}"}, "finish_reason": "stop"}]}
