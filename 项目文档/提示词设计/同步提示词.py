@@ -27,10 +27,12 @@ CONFIG_FILES = [
     PROJECT_ROOT / 'models_config.example.json',
 ]
 RULES_FILE = SCRIPT_DIR / '工具调用规则.md'
+BASE_FILE = SCRIPT_DIR / '基座提示词.md'
+SUB_FILE = SCRIPT_DIR / '基座_次级交互.md'
 # 【2026-12-06】按槽位注入作业手册 → fixed_prompt_3（静态内容，可被缓存）
 #   手册单独成文件，便于独立修改，不挤占人设字数
 HANDBOOK_MAP = {
-    1: '手册/主控作业手册.md',
+    1: '手册/主控速查.md',
     2: '手册/开发作业手册.md',
     3: '手册/审查作业手册.md',
 }
@@ -93,6 +95,20 @@ def apply_changes(data, persona_files, rules_text, dry_run):
             warnings.append(f'槽位不存在:slot={slot_no}（{md_path.name}）')
             continue
         text = md_path.read_text(encoding='utf-8').strip()
+        def _strip_head(raw: str) -> str:
+            """去掉文件开头的 # 标题与 > 说明，只保留从第一个 ## 开始的正文"""
+            idx = raw.find('\n## ')
+            return (raw[idx + 1:] if idx >= 0 else raw).strip()
+
+        try:
+            if md_path.name != '基座提示词.md':
+                _base = _strip_head(BASE_FILE.read_text(encoding='utf-8'))
+                _parts = [_base]
+                if int(slot_no) != 1:
+                    _parts.append(_strip_head(SUB_FILE.read_text(encoding='utf-8')))
+                text = '\n\n---\n\n'.join(_parts) + '\n\n---\n\n' + text
+        except Exception:
+            pass
         if not text:
             warnings.append(f'空文件跳过:{md_path.name}')
             continue
@@ -102,6 +118,14 @@ def apply_changes(data, persona_files, rules_text, dry_run):
             obj = by_slot[slot_no]
             obj['persona_name'] = persona
             obj['persona_prompt'] = text
+
+    # 【2026-12-12】项目主线模板 → 主控槽位 fixed_prompt_2
+    try:
+        _ml_tpl = (SCRIPT_DIR / '项目主线模板.md').read_text(encoding='utf-8').strip()
+        if 1 in by_slot:
+            by_slot[1]['fixed_prompt_2'] = _ml_tpl
+    except Exception as _ml_e:
+        warnings.append(f'主线模板注入失败:{_ml_e}')
 
     if rules_text.strip():
         if dry_run:
@@ -161,7 +185,7 @@ def main():
             changed, warnings = apply_changes(data, persona_files, rules_text, dry_run=True)
             for c in changed:
                 print(f"[DRY-RUN] {cfg_path.name} 槽位 {c['slot']}: "
-                      f"persona_name -> {c['persona_name']}（persona_prompt 全文 {c['persona_prompt_chars']} 字符）")
+                      f"persona_name -> {c.get('persona_name','?')}（persona_prompt 全文 {c.get('persona_prompt_chars',0)} 字符）")
             for w in warnings:
                 print(f'[DRY-RUN 警告] {w}')
         else:
@@ -178,7 +202,7 @@ def main():
                 sys.exit(1)
             for c in changed:
                 print(f"[写入] {cfg_path.name} 槽位 {c['slot']}: "
-                      f"persona_name -> {c['persona_name']}（persona_prompt {c['persona_prompt_chars']} 字符）")
+                      f"persona_name -> {c.get('persona_name','?')}（persona_prompt {c.get('persona_prompt_chars',0)} 字符）")
             for w in warnings:
                 print(f'[警告] {w}')
             print(f'完成:{cfg_path.name}')

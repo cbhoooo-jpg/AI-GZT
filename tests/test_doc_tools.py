@@ -43,12 +43,12 @@ def main():
     dg = open(os.path.join(tmp, "项目文档", "知识区", "要点集.md"), encoding="utf-8").read()
     check("要点内容落盘", "结论X" in dg and "要点A" in dg, dg)
     ml = open(mainline, encoding="utf-8").read()
-    check("主线追加新行", "T-9001 新任务" in ml, ml)
+    check("doc_commit 不写主线", "T-9001" not in ml, ml)
 
     # 同 task_id 再提交 → 替换不重复
     B.doc_commit(task_id="T-9001", mainline="- T-9001 已更新")
     ml2 = open(mainline, encoding="utf-8").read()
-    check("主线按 task_id 替换", ml2.count("T-9001") == 1 and "已更新" in ml2, ml2)
+    check("doc_commit 再次提交仍不写主线", "T-9001" not in ml2, ml2)
 
     # 去重：相同要点不重复写
     before = open(os.path.join(tmp, "项目文档", "知识区", "要点集.md"), encoding="utf-8").read()

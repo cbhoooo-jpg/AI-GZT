@@ -1635,6 +1635,14 @@ if __name__ == "__main__":
                             _win.show()
                             _win.raise_()
                             _win.activateWindow()
+                            try:
+                                _lg = os.path.join(_BASE_DIR, "logs", "dispatch_window.log")
+                                with open(_lg, "a", encoding="utf-8") as _lf:
+                                    _lf.write(f"{__import__('time').strftime('%Y-%m-%d %H:%M:%S')} shown slot={slot} "
+                                              f"visible={_win.isVisible()} geo={_win.geometry().x()},{_win.geometry().y()} "
+                                              f"{_win.geometry().width()}x{_win.geometry().height()}\n")
+                            except Exception:
+                                pass
                             print(f"[FLOAT-DISPATCH] ✅ [Python] 已唤起 window（slot={slot}）", flush=True)
                         except Exception as _e2:
                             print(f"[FLOAT-DISPATCH] ⚠️ [Python] 唤起失败: {_e2}", flush=True)
@@ -1656,6 +1664,15 @@ if __name__ == "__main__":
                             print(f"[FLOAT-DISPATCH] ⚠️ [Python] 隐藏窗口失败: {_e_h}", flush=True)
 
                 _dispatch_bridge = _DispatchSignalBridge(dispatch_window)
+                # 【兜底】派单时 Python 直连唤起，不再只依赖前端 SSE 信号
+                try:
+                    import orchestrator as _orch_dw
+                    _orch_dw.set_dispatch_waker(
+                        lambda slot, project, gen="": _dispatch_bridge.wake.emit(
+                            int(slot or 0), str(project or "")))
+                    print("[FLOAT-DISPATCH] ✅ 直连唤醒钩子已注册", flush=True)
+                except Exception as _dw_reg_e:
+                    print(f"[FLOAT-DISPATCH] ⚠️ 直连唤醒钩子注册失败: {_dw_reg_e}", flush=True)
 
                 # 【FLOAT-012】派单结束隐藏:hide 不销毁（下次派单秒弹，避免重建 WebEngine 进程 300-800ms 开销）
                 def _hide_dispatch_window():

@@ -84,8 +84,9 @@ FAST_LANE_BLOCKED_ROLES = ("审查", "文档")
 _FIELD_ALIASES = {
     "类型": "type", "type": "type",
     "目标": "goal", "goal": "goal",
-    "验收": "verify", "acceptance": "verify", "verify": "verify", "done_when": "verify",
-    "范围": "scope", "scope": "scope",
+    "验收": "verify", "验收标准": "verify", "完成条件": "verify",
+    "acceptance": "verify", "verify": "verify", "done_when": "verify",
+    "范围": "scope", "边界": "scope", "限制": "scope", "scope": "scope",
     "产出": "output", "output": "output", "out": "output",
     "依赖": "depends", "depends": "depends",
     # 【2026-12-04】显式执行角色:派发不再只依赖正文里的行首 @角色，
@@ -97,6 +98,8 @@ _FIELD_ALIASES = {
     #   根因:主控让文档去处理「文件生成」项目的沉淀箱，meta.project_name 却被记成当前项目
     #   「动画视频引擎」→ 度量分组、沉淀分流都会错位。
     "项目": "project", "项目名": "project", "目标项目": "project", "project": "project",
+    # 【2026-12-12】复用未完成任务：派发卡写「任务:T-057」即追加到同一张卡
+    "任务": "task_ref", "任务号": "task_ref", "复用": "task_ref", "task": "task_ref", "task_id": "task_ref",
     # 【2026-12-06】卡片链:同一功能拆多张卡时，用「链:名称 链序:1/3」串联，
     #   代码据此提醒主控补派缺号卡（防"后端做完、前端卡忘了派"）。
     "链": "chain", "卡片链": "chain", "chain": "chain",
@@ -173,9 +176,17 @@ def parse_card(text: str) -> Optional[Dict[str, Any]]:
         return None
     block = body[start + len(CARD_OPEN):end]
     card: Dict[str, Any] = {"raw": block.strip()}
+    last_field = ""
     for line in block.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
+            continue
+        # 续行：以 - / * 开头的条目，追加到上一个字段（支持「完成条件:」下一行写多条断言）
+        if line[:1] in ("-", "*") and last_field:
+            item = line[1:].strip()
+            if item:
+                prev = str(card.get(last_field) or "").strip()
+                card[last_field] = (prev + "；" if prev else "") + item
             continue
         # 同时支持全角/半角冒号
         idx_f = line.find("：")
@@ -189,7 +200,13 @@ def parse_card(text: str) -> Optional[Dict[str, Any]]:
         field = _FIELD_ALIASES.get(key.strip().lower()) or _FIELD_ALIASES.get(key.strip())
         if not field:
             continue
-        card[field] = val.strip()
+        last_field = field
+        val = val.strip()
+        if val[:2] in ("- ", "* "):
+            val = val[2:].strip()
+        elif val[:1] in ("-", "*") and len(val) > 1:
+            val = val[1:].strip()
+        card[field] = val
 
     if not str(card.get("verify") or "").strip():
         # 没有验收 = 任务没想清楚，不进入结构化通道（回退旧逻辑，由主控按提示词自行细化）

@@ -1255,7 +1255,7 @@ def create_task(requirement: str, session_id: str = "default",
             "dev_slot": None,
             "created_at": now,
             "updated_at": now,
-            "deadline_at": now + limits["task_timeout_sec"],
+            "deadline_at": 0,  # 任务不设截止时间
             # 【B1】任务单与通道（为空 = 旧链路，行为不变）
             "card": _card,
             "type": _type,
@@ -1271,6 +1271,18 @@ def create_task(requirement: str, session_id: str = "default",
         # 仅落 meta（状态机依赖）；dev/review 旧会话文件已废弃，不再生成，杜绝新旧双写
         SessionWriter.write(_task_meta_path(task_id), meta)
     _push_state(task_id, meta)
+    # 【阶段二 P1】建任务文档：即使任务单解析为空也建，保证详情不空白
+    if not _card:
+        print(f"[Orchestrator] 任务单未结构化，按需求原文建任务文档: {task_id}")
+    try:
+        import base_tools as _bt_td
+        _doc_goal = str(_card.get("goal") or requirement or "").strip()
+        _bt_td.task_open(goal=_doc_goal[:200] or f"任务 {task_id}",
+                         done_when=str(_card.get("verify") or ""),
+                         scope=str(_card.get("scope") or ""),
+                         owner="", task_id=task_id)
+    except Exception as _td_e:
+        print(f"[Orchestrator] 任务文档创建失败（不影响任务）: {str(_td_e)[:120]}")
     return meta
 
 def advance(task_id: str, state: int, note: str = "",
@@ -1300,7 +1312,16 @@ def finalize(task_id: str, name: str, note: str = "") -> Dict[str, Any]:
     """走终态:已闭环 / 已驳回 / 已中止 / 超时中止（state 统一记 5,state_name 区分）"""
     if name not in TERMINAL_STATES:
         name = "已中止"
-    return advance(task_id, STATE_CLOSED, note=note,
+    # 【阶段二 P1】终态回写任务文档：自动追加一条进度并更新状态，
+    #   不依赖模型是否主动调用 task_append（模型愿意调也保留）。
+    _doc_state = "待确认" if name == "已闭环" else "已中止"
+    try:
+        import base_tools as _bt_fin
+        _bt_fin.task_append(str(task_id), f"任务{name}：{str(note or '')[:100]}", role="系统")
+        _bt_fin.task_state(str(task_id), _doc_state)
+    except Exception as _fin_e:
+        print(f"[Orchestrator] 终态回写任务文档失败（忽略）: {str(_fin_e)[:100]}")
+    return advance(task_id, STATE_CLOSED, note=note, doc_state=_doc_state,
                    state_name=name, terminal=True)
 
 # ============================ SSE 推送（复用 background_task_manager 同构范式） ============================
@@ -1358,6 +1379,8 @@ def _push_state(task_id: str, meta: Dict[str, Any]) -> None:
         "rework": meta.get("rework_count", 0),
         "degraded": bool(meta.get("degraded_review")),
         "terminal": bool(meta.get("terminal")) or meta.get("state_name") in TERMINAL_STATES,
+        "doc_state": meta.get("doc_state", ""),
+        "archived_path": meta.get("archived_path", ""),
     }
     try:
         pusher(meta.get("session_id", "default"), payload)
@@ -1376,6 +1399,15 @@ def push_secondary_summary(session_id: str, text: str) -> None:
         print(f"[Orchestrator] 次级摘要推送失败: {e}")
 
 # push_to_main（次级→主控回流）已按用户口径移除:系统不再把次级输出搬回主对话,也不再冒充用户写主会话
+
+_DISPATCH_WAKER = None
+
+
+def set_dispatch_waker(fn) -> None:
+    """主程序注册：派单时直接唤起派单窗口（不依赖前端 SSE 链路）。"""
+    global _DISPATCH_WAKER
+    _DISPATCH_WAKER = fn
+
 
 def push_secondary_event(session_id: str, etype: str, content: str,
                          slot: Optional[int] = None,
@@ -1436,6 +1468,25 @@ def push_secondary_event(session_id: str, etype: str, content: str,
         #   注:api_server.py 的 SSE 端点 /api/chat/stream/{session_id} 为通配，无需改后端 API。
         if str(etype or "") == "dispatch":
             try:
+                try:
+                    if _DISPATCH_WAKER:
+                        _DISPATCH_WAKER(slot, str(project or "").strip() or "default",
+                                       str(gen or ""))
+                        try:
+                            _lg = os.path.join(BASE_DIR, "logs", "dispatch_window.log")
+                            with open(_lg, "a", encoding="utf-8") as _lf:
+                                _lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} waker called slot={slot} gen={gen}\n")
+                        except Exception:
+                            pass
+                    else:
+                        try:
+                            _lg = os.path.join(BASE_DIR, "logs", "dispatch_window.log")
+                            with open(_lg, "a", encoding="utf-8") as _lf:
+                                _lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} waker NOT SET\n")
+                        except Exception:
+                            pass
+                except Exception as _dw_e:
+                    print(f"[Orchestrator] 派单窗直连唤起失败: {_dw_e}")
                 pusher("sec_dispatch_signal", {
                     "type": "dispatch_signal",
                     "slot": slot,
@@ -1497,6 +1548,62 @@ def _secondary_interrupt_kind(text: str) -> str:
     return "空转型"
 
 
+def _task_receipt_block(task_id: str) -> str:
+    """生成任务回执摘要：目标/完成条件/最近进度/下一阶段提示。"""
+    if not task_id:
+        return ""
+    try:
+        meta = get_task(task_id) or {}
+        card = meta.get("card") or {}
+        import base_tools as _bt
+        import json as _json
+        try:
+            doc = _json.loads(_bt.task_read(task_id, "5"))
+        except Exception:
+            doc = {}
+        goal = str(card.get("goal") or doc.get("goal") or "")[:60]
+        verify = str(card.get("verify") or doc.get("done_when") or "")[:120]
+        recent = (doc.get("recent") or [])[-3:]
+        lines = [f"\n【任务回执】{task_id}",
+                 f"项目：{meta.get('project_name') or 'default'}",
+                 f"状态：{meta.get('state_name') or ''} / 文档：{meta.get('doc_state') or ''}",
+                 f"目标：{goal}"]
+        if verify:
+            lines.append(f"完成条件：{verify}")
+        if recent:
+            lines.append("最近进度：")
+            lines.extend(f"- {x}" for x in recent)
+        lines.append("【请主控决定】继续派发下一阶段 / 返工 / 收口；未决定时按下一阶段继续。")
+        return "\n".join(lines)
+    except Exception:
+        return ""
+
+def wake_main_with_task(body: str, sender: str = "系统", task_id: str = "") -> bool:
+    """直接唤醒主控写主线；成功/失败写 logs/mainline_wake.log。"""
+    ok = False
+    waker = _MAIN_WAKER
+    try:
+        if waker:
+            # 必须在后台线程调用：wake_main 有防死锁检查，事件循环线程内会被拒绝
+            def _call_waker():
+                try:
+                    waker(str(body or ""), str(sender or "系统"), str(task_id or ""))
+                except Exception as _we:
+                    print(f"[Orchestrator] 后台唤醒主控失败: {_we}")
+            threading.Thread(target=_call_waker, daemon=True, name=f"wake-{task_id}").start()
+            ok = True
+    except Exception as e:
+        print(f"[Orchestrator] 启动唤醒线程失败: {e}")
+    try:
+        _d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+        os.makedirs(_d, exist_ok=True)
+        with open(os.path.join(_d, "mainline_wake.log"), "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} task={task_id} waker={'set' if waker else 'none'} ok={ok}\n")
+    except Exception:
+        pass
+    return ok
+
+
 def push_secondary_to_main(session_id: str, sender: str, text: str, task_id: str = "",
                            slot: int = 0) -> None:
     """次级 → 主控通知（仅当次级输出里 @主控/@玲珑 时调用）
@@ -1517,6 +1624,9 @@ def push_secondary_to_main(session_id: str, sender: str, text: str, task_id: str
     body = str(text or "").strip()
     if not body:
         return
+    _receipt = _task_receipt_block(str(task_id or ""))
+    if _receipt:
+        body = body + _receipt
     # 🔴【2026-10-24 口径统一】@主控 识别已抽出为 _has_main_mention():
     #   本函数（派发）与「次级模型中断检测」共用同一实现 —— 用户在主控槽位改人设名，
     #   两处同步生效；禁止各写一套导致「检测认玲珑、派发认主控」的口径漂移。
@@ -2142,6 +2252,7 @@ _TOOL_PARAM_NAMES = {"file_name", "operation", "target_block", "content", "gzt_a
                      "root", "depth", "pattern", "symbol", "ext", "expr", "base",
                      "action", "text", "task_id", "max_lines", "dedupe", "grep", "args", "timeout",
                      "digest", "mainline", "report", "conclusion", "count", "archive", "source",
+                     "goal", "done_when", "done", "scope", "boundary", "owner", "role", "state", "limit", "section",
                      "manual", "manual_anchor", "manual_path", "anchor", "manual_file"}
 # 修改类工具（防死循环与回填口径，与主控保持一致）
 _TOOL_MODIFY_TOOLS = {"edit_file", "create_file", "delete_file", "rename_file", "write_file"}
@@ -2377,6 +2488,7 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
     """
     conv: List[dict] = list(messages or [])
     accumulated: List[str] = []
+    _native_retry = 0
     total = max(1, int(max_rounds or 1))
     # CTX-ORDER-001:分离 head(项目上下文) / tail(人设+工具+规则)，累积区 conv 不含这两段；
     # 每轮调用前重新组装，保证末尾 system 恒紧邻生成；工具结果 append 到 conv 后 tail 仍在末尾。
@@ -2388,6 +2500,7 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
     if conv and conv[0].get("role") == "system":
         _head_txt = str(conv.pop(0).get("content") or "")
     _empty_rounds = 0  # 【2026-12-09】空正文轮次计数（只有思考、没有正文）
+    _task_progress = False  # 【阶段二 P2】本轮是否通过 task_* 提交了进展
     for round_no in range(1, total + 1):
         # 流式改造:逐 delta 实时推送真思考 + 正文，让次级窗口具备与主对话页一致的逐字流式观感
         # CTX-ORDER-001:每轮重组消息——复用主控同一把尺子（含 SUPPORT_MULTI_SYSTEM 降级），主次不漂移。
@@ -2537,7 +2650,25 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
                 cur = _cur_fixed
         except Exception as _e_ac:
             print(f"[Orchestrator] 工具块补全失败(忽略，按原文解析): {str(_e_ac)[:120]}")
+        # 严格协议：原生工具调用 → 不执行，要求重发（最多 2 次）
+        try:
+            import tool_protocol_guard as _tpg2
+            _nat = _tpg2.detect_native_tool_call(cur)
+            if _nat and not _tpg2.has_platform_block(cur):
+                _native_retry += 1
+                if _native_retry > 2:
+                    return (f"【任务状态】未完成\n【未完成部分】模型未按工具协议输出"
+                            f"（{_nat.get('format')}），片段：{str(_nat.get('snippet'))[:300]}")
+                conv.append({"role": "assistant",
+                             "content": "[原生工具调用已拦截，已要求改用平台格式]"})
+                conv.append({"role": "user", "content": _tpg2.correction_message(str(_nat.get("format")))})
+                continue
+        except Exception as _tpg2_e:
+            print(f"[Orchestrator] 协议检测失败（忽略）: {_tpg2_e}")
         blocks = _tool_parse_blocks(cur)
+        if any(str(b.get("name") or "") in ("task_append", "task_close", "task_state", "task_claim")
+               for b in (blocks or [])):
+            _task_progress = True
         if not blocks:
             # 【2026-10-13 根因修复·取消静默闭环】
             # 原「无块即 break」把「解析失败/输出截断」当成了「模型已收尾」:
@@ -2595,7 +2726,7 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
             #     ② 无 @主控 → 判为中断 → 次级窗口气泡提示 + @主控 报警唤起主控，
             #        并把原因串写入 interrupt_out 供 _run_task 收尾标记「已中止」。
             #   注意:此处**不调用 finalize**（advance 无终态保护，会被 _run_task 覆盖）。
-            if not _has_main_mention(cur):
+            if not _has_main_mention(cur) and not _task_progress:
                 _ir_sender = "次级模型"
                 try:
                     for _it_p in (build_role_pool() or []):
@@ -3488,14 +3619,23 @@ def _run_task_impl(task_id: str, forced_slot: Optional[int] = None) -> None:
             return
         advance(task_id, STATE_DISPATCH_PENDING, f"主控已选定开发槽位 {dev_slot}", dev_slot=dev_slot)
 
+    # 【阶段二 P1】派发即认领：记录负责人，防止同一任务被重复执行
+    try:
+        import base_tools as _bt_cl
+        _role_name = ""
+        for _rp in (build_role_pool() or []):
+            if int(_rp.get("slot", 0) or 0) == int(dev_slot):
+                _role_name = str(_rp.get("persona_name") or "")
+                break
+        _bt_cl.task_claim(task_id, _role_name or f"slot{dev_slot}")
+    except Exception as _cl_e:
+        print(f"[Orchestrator] 任务认领失败（不影响派发）: {str(_cl_e)[:120]}")
+
     while True:
         if is_aborted(task_id):
             _close_report(dev_slot, _proj0, "任务已中止:用户手动中止")
             return
-        if time.time() > deadline:
-            _close_report(dev_slot, _proj0, "任务超时中止")
-            finalize(task_id, "超时中止", f"任务总耗时超过 {limits['task_timeout_sec']} 秒")  # 硬终止②
-            return
+        # 任务没有截止时间：只有用户确认归档才算结束
 
         # ---- 1 开发中 ----
         advance(task_id, STATE_DEV_RUNNING, f"派发开发（槽位 {dev_slot}）")
@@ -3886,7 +4026,7 @@ def tick_timeout() -> List[str]:
         # 【2026-12-04 A 方案】排队中的任务不计超时（计时从真正开始执行起算）
         if meta.get("queued"):
             continue
-        if now > float(meta.get("deadline_at", 0) or 0):
+        if False and now > float(meta.get("deadline_at", 0) or 0):
             tid = str(meta.get("task_id", name))
             _ABORT_FLAG[tid] = True
             finalize(tid, "超时中止", "守护线程判定总耗时超限")
@@ -3912,6 +4052,49 @@ def start_timeout_guard(interval: int = 30) -> threading.Thread:
 
 # ============================ 对外接口（供 api_server 调用） ============================
 
+def _reuse_task(task_id: str, requirement: str, slot: Optional[int],
+                assignee: str = "") -> Optional[Dict[str, Any]]:
+    """复用未完成任务卡：不新建任务，只追加轮次并派发。归档任务拒绝复用。"""
+    tid = str(task_id or "").strip()
+    if not tid:
+        return None
+    meta = get_task(tid)
+    if not meta:
+        return {"ok": False, "msg": f"任务不存在:{tid}"}
+    if str(meta.get("doc_state") or "") == "已完成":
+        return {"ok": False, "msg": f"任务已归档，不能复用:{tid}，请新建任务卡"}
+    rnd = int(meta.get("round") or 1) + 1
+    # 复用只写"本次增量"，压成单行，避免把整张派发卡塞进任务文档
+    _delta = " ".join(str(requirement or "").split())
+    for _kw in ("【派发】", "【/派发】", "任务:", "任务："):
+        _delta = _delta.replace(_kw, " ")
+    _delta = " ".join(_delta.split())[:120]
+    try:
+        import base_tools as _bt_r
+        _bt_r.task_append(tid, f"第 {rnd} 轮 [复用/{assignee or '角色'}] {_delta}", role="")
+        _bt_r.task_state(tid, "进行中")
+    except Exception:
+        pass
+    _st_name = "待审查" if "审查" in str(assignee or "") else "开发中"
+    try:
+        advance(tid, STATE_DEV_RUNNING, note=f"复用派发（第 {rnd} 轮）",
+                state_name=_st_name,
+                dev_slot=slot, round=rnd, assignee=assignee,
+                deadline_at=0, terminal=False, queued=False)
+    except Exception:
+        pass
+    # 复用派发也要广播 dispatch 信号，否则派单窗口不会唤起
+    try:
+        push_secondary_event(meta.get("session_id", "default"), "dispatch",
+                             f"第 {rnd} 轮复用派发：{_delta}",
+                             slot=slot, project=str(meta.get("project_name") or ""),
+                             gen=tid)
+    except Exception as _de:
+        print(f"[Orchestrator] 复用派发信号失败: {_de}")
+    threading.Thread(target=_run_task, args=(tid, slot),
+                     daemon=True, name=f"orch-{tid}-r{rnd}").start()
+    return {"ok": True, "task_id": tid, "reused": True, "round": rnd}
+
 def submit_task(requirement: str, session_id: str = "default",
                 project_name: str = "default",
                 card: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -3927,6 +4110,13 @@ def submit_task(requirement: str, session_id: str = "default",
     if not pool:
         return {"ok": False,
                 "msg": "无可用角色:请在模型配置页把 api_url / model_name / api_key / persona_name 填全并保存"}
+    _ref = str((card or {}).get("task_ref") or "").strip()
+    if _ref:
+        _asg = str((card or {}).get("assignee") or "").strip()
+        _s = match_role_slot(pool, _asg) if _asg else None
+        _r = _reuse_task(_ref, req, _s, _asg)
+        if _r is not None:
+            return _r
     meta = create_task(req, session_id, project_name, card=card)
     SessionWriter.append(main_session_path(), {
         "role": "user",
@@ -3980,6 +4170,12 @@ def submit_by_mention(requirement: str, session_id: str = "default",
     except Exception as _ge:
         print(f"[Gate] 校验异常（忽略）: {_ge}")
 
+    _ref2 = str((card or {}).get("task_ref") or "").strip()
+    if _ref2:
+        _asg2 = str((card or {}).get("assignee") or "").strip()
+        _r2 = _reuse_task(_ref2, req, forced, _asg2)
+        if _r2 is not None:
+            return _r2
     meta = create_task(req, session_id, project_name, card=card, main_turns=main_turns)
     # 【2026-12-06】卡片链登记（防"后端做完、前端卡忘了派"）
     try:
@@ -4076,8 +4272,9 @@ def query_task(task_id: str) -> Dict[str, Any]:
         "review": SessionWriter.read(task_file(task_id, "review"), default={"messages": []}),
     }
 
-def list_tasks(session_id: Optional[str] = None) -> Dict[str, Any]:
-    """列出会话下全部任务（按 task_id 升序）"""
+def list_tasks(session_id: Optional[str] = None,
+               project_name: Optional[str] = None) -> Dict[str, Any]:
+    """列出会话下任务（按 task_id 升序）；project_name 非空时按项目精确过滤"""
     _ensure_dirs()
     sid = _safe_name(session_id) if session_id else None
     items: List[Dict[str, Any]] = []
@@ -4088,9 +4285,12 @@ def list_tasks(session_id: Optional[str] = None) -> Dict[str, Any]:
                 continue
             if sid and meta.get("session_id") != sid:
                 continue
+            if project_name is not None and str(meta.get("project_name") or "default") != str(project_name):
+                continue
             items.append({k: meta.get(k) for k in
-                          ("task_id", "state_name", "rework_count",
-                           "degraded_review", "created_at", "updated_at")})
+                          ("task_id", "state_name", "project_name", "rework_count",
+                           "degraded_review", "created_at", "updated_at",
+                           "doc_state", "archived_path")})
     items.sort(key=lambda x: str(x.get("task_id", "")))
     return {"ok": True, "data": items}
 

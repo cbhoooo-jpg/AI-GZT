@@ -99,13 +99,7 @@
                       <span class="box-span-mugyd">{{ m.content }}</span>
                     </div>
                   </div>
-                  <div v-else-if="m.type === 'task'" class="box-div-taskcard">
-                    <span class="task-id">{{ m.content.task_id }}</span>
-                    <span class="task-state" :class="'st-' + m.content.state">{{ m.content.state_name }}</span>
-                    <span class="task-rework" v-if="m.content.rework_count > 0">回炉{{ m.content.rework_count }}</span>
-                    <button class="btn-task-abort" type="button" @click="handleAbortTask(m.content.task_id)">中止</button>
-                  </div>
-                  <div v-else-if="m.type === 'secondaryMsg'" class="box-div-e9vp9">
+                                    <div v-else-if="m.type === 'secondaryMsg'" class="box-div-e9vp9">
                     <!-- 【头像接入】改传整条消息:m 内同时含 slot（首选）与 role（反查兜底），
                          由 senderIcon() 内部决定切图，模板侧不再只看 role。 -->
                     <img class="box-span-fq7xn" :src="senderIcon(m)" alt="AI" />
@@ -173,6 +167,47 @@
           </div>
         </div>
       </div>
+
+      <!-- 右上角待确认入口：悬停展开列表，点击项打开右侧抽屉 -->
+      <div class="task-hover" v-if="pendingCount > 0"
+           @mouseenter="openTaskHover" @mouseleave="scheduleCloseTaskHover">
+        <button class="task-hover-btn" type="button">待确认 {{ pendingCount }} ▾</button>
+        <div class="task-hover-menu" :class="{ open: taskHoverOpen }">
+          <div class="task-hover-item" v-for="t in pendingItems" :key="t.task_id"
+               @click="openTaskDrawer(t.task_id)">
+            <span class="th-id">{{ t.task_id }}</span>
+            <span class="th-proj">{{ t.project_name || '' }}</span>
+          </div>
+          <div class="task-hover-empty" v-if="!pendingItems.length">暂无待确认</div>
+        </div>
+      </div>
+
+      <!-- 右侧任务抽屉 -->
+      <div class="task-drawer-mask" v-if="drawerOpen" @click.self="drawerOpen = false"></div>
+      <aside class="task-drawer" v-if="drawerOpen">
+        <div class="td-head">
+          <strong>任务 {{ drawerTaskId }}</strong>
+          <button class="td-close" type="button" @click="drawerOpen = false">×</button>
+        </div>
+        <div class="td-body" v-if="taskDetail">
+          <div class="td-row"><span class="td-k">状态</span><span>{{ taskDetail.meta?.state_name }} · {{ taskDetail.meta?.doc_state }}</span></div>
+          <div class="td-row"><span class="td-k">项目</span><span>{{ taskDetail.meta?.project_name || '（全局）' }}</span></div>
+          <div class="td-row"><span class="td-k">目标</span><span>{{ taskDetail.doc?.goal }}</span></div>
+          <div class="td-row"><span class="td-k">完成条件</span><span>{{ taskDetail.doc?.done_when }}</span></div>
+          <div class="td-row"><span class="td-k">边界</span><span>{{ taskDetail.doc?.scope }}</span></div>
+          <div class="td-section">最近进度</div>
+          <ul class="td-progress">
+            <li v-for="(x, i) in (taskDetail.doc?.recent || [])" :key="i">{{ x }}</li>
+          </ul>
+          <div class="td-row" v-if="taskDetail.meta?.archived_path">
+            <span class="td-k">归档</span><span>{{ taskDetail.meta.archived_path }}</span>
+          </div>
+        </div>
+        <div class="td-foot">
+          <button class="td-confirm" type="button" @click="confirmInDrawer">确认完成</button>
+          <span class="td-err" v-if="drawerError">{{ drawerError }}</span>
+        </div>
+      </aside>
     </div>
   </div>
 </template>
@@ -492,12 +527,137 @@ function senderIcon(m: any): string {
 /** 消息流数组 —— 5 类条目按发生顺序排列，任务卡随对话滚动、状态原地刷新 */
 const messages = ref<ChatMsg[]>([])
 
+/** 待用户确认收口的任务（文档状态=待确认） */
+const pendingTasks = computed(() =>
+  messages.value.filter((m) => m.type === 'task' && m.content && m.content.doc_state === '待确认')
+)
+
+/** 待确认数量（与消息流解耦：即使任务卡没进流，徽标也能显示） */
+const pendingCount = ref(0)
+/** 悬停展开状态：延迟 400ms 关闭，方便鼠标移入列表 */
+const taskHoverOpen = ref(false)
+let taskHoverTimer: any = null
+function openTaskHover() {
+  if (taskHoverTimer) { clearTimeout(taskHoverTimer); taskHoverTimer = null }
+  taskHoverOpen.value = true
+}
+function scheduleCloseTaskHover() {
+  if (taskHoverTimer) clearTimeout(taskHoverTimer)
+  taskHoverTimer = setTimeout(() => { taskHoverOpen.value = false }, 400)
+}
+/** 待确认任务原始列表（与消息流解耦，供悬停列表使用） */
+const pendingItems = ref<any[]>([])
+
+/** 拉取待确认任务并补成卡片，同时刷新徽标数量 */
+async function refreshPendingTasks() {
+  try {
+    const pn = currentProjectName()
+    const res = await fetch('/api/orch/list?session_id=' + encodeURIComponent(sessionId.value || 'default')
+      + '&project_name=' + encodeURIComponent(pn))
+    const j = await res.json()
+    const raw = j && j.data
+    const list = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.data) ? raw.data : [])
+    const pend = list.filter((t: any) => t && t.doc_state === '待确认')
+    pendingCount.value = pend.length
+    pendingItems.value = pend
+  } catch (e) {
+    // 拉取失败不阻塞主流程
+  }
+}
+
+/** 右侧任务抽屉 */
+const drawerOpen = ref(false)
+const drawerTaskId = ref('')
+const taskDetail = ref<any>(null)
+const drawerError = ref('')
+
+async function openTaskDrawer(taskId: string) {
+  drawerTaskId.value = taskId
+  drawerOpen.value = true
+  drawerError.value = ''
+  taskDetail.value = null
+  try {
+    const res = await fetch('/api/task/detail?task_id=' + encodeURIComponent(taskId))
+    taskDetail.value = await res.json()
+  } catch (e) {
+    drawerError.value = '读取任务详情失败'
+  }
+}
+
+async function confirmInDrawer() {
+  const id = drawerTaskId.value
+  if (!id) return
+  try {
+    const res = await fetch('/api/task/close', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ task_id: id }),
+    })
+    const j = await res.json()
+    if (j && j.ok) {
+      drawerOpen.value = false
+      pendingItems.value = pendingItems.value.filter((x) => x.task_id !== id)
+      pendingCount.value = Math.max(0, pendingCount.value - 1)
+      await refreshPendingTasks()
+    } else {
+      const fail = (j && j.failed) || []
+      drawerError.value = fail.length
+        ? '未通过：' + fail.map((x: any) => (x.raw || '') + ' ' + (x.detail || '')).join('；')
+        : ((j && j.summary) || '收口失败')
+    }
+  } catch (e) {
+    drawerError.value = '确认失败：' + e
+  }
+}
+
+/** 滚动到最近一个待确认任务卡 */
+async function focusPendingTask(taskId: string) {
+  if (!pendingTasks.value.length) await refreshPendingTasks()
+  const el = document.getElementById('task-' + taskId)
+  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+}
+
+async function scrollToPendingTask() {
+  if (!pendingItems.value.length) await refreshPendingTasks()
+  const list = pendingItems.value
+  if (!list.length) return
+  const last = list[list.length - 1]
+  const el = document.getElementById('task-' + last.task_id)
+  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+}
+
+/** 用户显式确认完成：调后端归档，成功后原地刷新卡片 */
+async function handleConfirmTask(taskId: string) {
+  try {
+    const res = await fetch('/api/task/close', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ task_id: taskId }),
+    })
+    const j = await res.json()
+    if (j && j.ok) {
+      // 收口成功后卡片直接消失，减少页面占用
+      messages.value = messages.value.filter((m) => !(m.type === 'task' && m.content.task_id === taskId))
+      await refreshPendingTasks()
+    } else {
+      const fail = (j && j.failed) || []
+      const lines = fail.map((x: any) => '- ' + (x.raw || '') + '：' + (x.detail || '')).join('\n')
+      window.alert('未通过完成条件：\n' + (lines || (j && j.summary) || '未知原因'))
+    }
+  } catch (e) {
+    window.alert('确认失败：' + e)
+  }
+}
+
 /** 任务卡 upsert:同 task_id 只原地刷新状态，不重复插卡（对齐 V1「随对话滚动、状态原地刷新」） */
 function upsertTaskCard(t: any) {
   const idx = messages.value.findIndex((m) => m.type === 'task' && m.content.task_id === t.task_id)
-  const card: ChatMsg = { type: 'task', content: t }
-  if (idx >= 0) messages.value[idx] = card
-  else messages.value.push(card)
+  if (idx >= 0) {
+    // 合并：SSE 只带 status 字段时，保留本地已拿到的 doc_state / archived_path
+    messages.value[idx].content = { ...messages.value[idx].content, ...t }
+  } else {
+    messages.value.push({ type: 'task', content: t })
+  }
 }
 
 /** [AI-FILL] click 事件:发送对话内容（普通对话发送 —— 无任何提交语义，派发由主模型输出触发） */
@@ -701,6 +861,9 @@ async function loadProjects() {
 
 /** ===== 选择项目:切换项目（照搬 chat_ui.html 的 switchProject，含 localStorage 跨页同步） ===== */
 async function switchProject() {
+  pendingCount.value = 0
+  pendingItems.value = []
+  setTimeout(() => { refreshPendingTasks() }, 300)
   const sel = curProject.value
   // 【修复②·切项目前先落盘】:此刻 loadedProjectName 仍是「旧项目」，
   //  persistMessages() 会把当前 messages（含刚发出的用户消息）完整写入旧项目缓存，并清掉待执行的防抖定时器。
@@ -826,7 +989,12 @@ async function loadProjectMessages() {
   try {
     const raw = localStorage.getItem(chatCacheKey())
     const saved = raw ? JSON.parse(raw) : []
-    messages.value = Array.isArray(saved) ? saved : []
+    // 清掉旧版本残留：被当作 AI 消息存下来的任务状态 JSON
+    const clean = (Array.isArray(saved) ? saved : []).filter((m: any) => {
+      const c = m && m.type === 'ai' && typeof m.content === 'string' ? m.content.trim() : ''
+      return !(c.startsWith('{"task_id"') && c.includes('"doc_state"'))
+    })
+    messages.value = clean
   } catch { messages.value = [] }
   // 【R5 修复·根因级】本地缓存恢复会"整体替换" messages.value:
   // roundThinkMsg / roundAiMsg 指向的是旧数组里的对象，替换后这两个引用就成了
@@ -1247,6 +1415,9 @@ function connectStatusSSE() {
         }
         if (msg.type === 'task_active') {
           taskActive.value = !!msg.active
+        } else if (msg.type === 'task_state_changed') {
+          // 任务状态变化：只刷新待确认入口，不再向消息流插卡
+          refreshPendingTasks()
         } else if (msg.type === 'ai_reasoning') {
           // 思考流:入帧节流缓冲，同一帧内合并提交，避免高频重排
           pendingThink += String(msg.content || '')
@@ -1454,7 +1625,14 @@ function onStorageChange(e: StorageEvent) {
   curProject.value = isGlobalProjectStr(e.newValue) ? '' : e.newValue
   switchProject()
 }
+/** 刷新/重开窗口后补载「待确认」任务卡，保证徽标与按钮不丢 */
+async function loadPendingTaskCards() {
+  await refreshPendingTasks()
+}
+
 onMounted(async () => {
+  loadPendingTaskCards()
+  setInterval(() => { refreshPendingTasks() }, 30000)
   // 恢复上次选择的项目（跨页同步）——必须先恢复项目，消息缓存键才正确
   try {
     const sp = localStorage.getItem('current_selected_project')
@@ -3012,4 +3190,51 @@ onUnmounted(() => {
   color: #ffffff;
   text-decoration: underline;
 }
+
+/* 待确认徽标 + 悬停展开 + 确认完成按钮 + 归档路径（阶段二） */
+.box-div-pending { padding: 0 0 6px 0; }
+.pending-wrap { position: relative; display: inline-block; }
+.box-button-pending { background: #fff7e6; color: #d46b08; border: 1px solid #ffd591; border-radius: 12px; padding: 4px 12px; font-size: 12px; cursor: pointer; }
+.box-button-pending:hover { background: #ffe7ba; }
+.pending-list { display: none; position: absolute; bottom: 100%; left: 0; min-width: 200px; margin-bottom: 4px; background: #fff; border: 1px solid #ffd591; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,.12); padding: 4px; z-index: 50; }
+.pending-wrap:hover .pending-list { display: block; }
+.pending-item { padding: 6px 8px; font-size: 12px; color: #333; border-radius: 6px; cursor: pointer; white-space: nowrap; }
+.pending-item:hover { background: #fff7e6; }
+.pending-tip { padding: 4px 8px 2px; font-size: 11px; color: #999; border-top: 1px dashed #eee; margin-top: 2px; }
+.box-div-taskcard { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.task-id, .task-state, .task-docstate, .task-rework, .btn-task-confirm, .btn-task-abort { white-space: nowrap; flex: 0 0 auto; }
+.task-archive { flex: 1 0 100%; margin-top: 2px; font-size: 12px; color: #86909c; }
+.task-docstate { margin-left: 6px; font-size: 12px; padding: 1px 6px; border-radius: 8px; }
+.doc-待确认 { background: #fff7e6; color: #d46b08; }
+.doc-已完成 { background: #f6ffed; color: #389e0d; }
+.doc-已中止 { background: #fff1f0; color: #cf1322; }
+.btn-task-confirm { margin-left: 8px; background: #52c41a; color: #fff; border: none; border-radius: 10px; padding: 2px 10px; font-size: 12px; cursor: pointer; }
+.btn-task-confirm:hover { background: #389e0d; }
+.task-archive { flex-basis: 100%; margin-top: 4px; font-size: 12px; color: #86909c; }
+
+/* 待确认入口（右上角，悬停展开） */
+.task-hover { position: fixed; top: 64px; right: 16px; z-index: 60; }
+.task-hover-btn { background: #fff7e6; color: #d46b08; border: 1px solid #ffd591; border-radius: 14px; padding: 5px 12px; font-size: 12px; cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,.08); }
+.task-hover:hover .task-hover-btn { background: #ffe7ba; }
+.task-hover-menu { display: none; position: absolute; top: 100%; right: 0; margin-top: 6px; min-width: 210px; background: #fff; border: 1px solid #ffd591; border-radius: 10px; box-shadow: 0 6px 18px rgba(0,0,0,.14); padding: 4px; }
+.task-hover-menu.open { display: block; }
+.task-hover-item { display: flex; justify-content: space-between; gap: 12px; padding: 7px 10px; border-radius: 6px; cursor: pointer; font-size: 12px; color: #333; }
+.task-hover-item:hover { background: #fff7e6; }
+.th-id { font-weight: 600; }
+.th-proj { color: #999; }
+.task-hover-empty { padding: 8px 10px; font-size: 12px; color: #999; }
+/* 右侧抽屉 */
+.task-drawer-mask { position: fixed; inset: 0; background: rgba(0,0,0,.18); z-index: 70; }
+.task-drawer { position: fixed; top: 0; right: 0; width: 380px; max-width: 88vw; height: 100vh; background: #fff; z-index: 80; box-shadow: -4px 0 18px rgba(0,0,0,.12); display: flex; flex-direction: column; }
+.td-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; border-bottom: 1px solid #eee; }
+.td-close { border: none; background: transparent; font-size: 20px; line-height: 1; cursor: pointer; color: #666; }
+.td-body { flex: 1; overflow-y: auto; padding: 12px 14px; }
+.td-row { display: flex; gap: 10px; padding: 6px 0; font-size: 13px; color: #333; border-bottom: 1px dashed #f2f2f2; }
+.td-k { flex: 0 0 64px; color: #999; }
+.td-section { margin: 12px 0 4px; font-size: 13px; color: #666; font-weight: 600; }
+.td-progress { margin: 0; padding-left: 18px; font-size: 12px; color: #555; line-height: 1.7; }
+.td-foot { padding: 12px 14px; border-top: 1px solid #eee; display: flex; flex-direction: column; gap: 8px; }
+.td-confirm { background: #52c41a; color: #fff; border: none; border-radius: 8px; padding: 8px 0; font-size: 13px; cursor: pointer; }
+.td-confirm:hover { background: #389e0d; }
+.td-err { color: #cf1322; font-size: 12px; word-break: break-all; }
 </style>

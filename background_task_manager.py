@@ -67,6 +67,10 @@ class BackgroundTaskManager:
                 target=self._monitor_loop, name="bg-task-monitor", daemon=True)
             self._monitor.start()
 
+    def set_done_hook(self, fn):
+        """后台任务进入终态时回调（用于通知主控/推进任务文档）"""
+        self._done_hook = fn
+
     def set_sse_pusher(self, pusher):
         """注入 SSE 推送回调，签名 pusher(session_id, payload:dict)"""
         self._sse_pusher = pusher
@@ -257,6 +261,11 @@ class BackgroundTaskManager:
         ev = "bg_task_done"
         self._push(t["session_id"], {"type": ev, "task_id": t["task_id"],
                                      "returncode": rc, "status": t["status"]})
+        try:
+            if getattr(self, "_done_hook", None):
+                self._done_hook(snap)
+        except Exception:
+            pass
 
     def _finalize_timeout(self, t):
         with self._lock:

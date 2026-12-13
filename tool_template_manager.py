@@ -92,7 +92,7 @@ class ToolTemplateManager:
         },
         "mainline_edit": {
             "required_params": ["path"],
-            "structure": {"__template_version": TEMPLATE_VERSION, "name": "mainline_edit", "parameters": {"path": "", "action": "add", "text": "", "task_id": "", "max_lines": "150"}}
+            "structure": {"__template_version": TEMPLATE_VERSION, "name": "mainline_edit", "parameters": {"path": "", "action": "add", "text": "", "task_id": "", "max_lines": "150", "section": ""}}
         },
         "doc_commit": {
             "required_params": [],

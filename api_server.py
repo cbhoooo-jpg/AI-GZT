@@ -706,6 +706,11 @@ def _enqueue_main_wake(text: str, sender: str = "", task_id: str = "",
             q[:] = [it for it in q if it.get("task_id") != str(task_id)]
         q.append({"text": body, "sender": str(sender or ""),
                   "task_id": str(task_id or ""), "ts": time.time()})
+        try:
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "wake_worker.log"), "a", encoding="utf-8") as _wf:
+                _wf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} enqueue task={task_id} len={len(body)}\n")
+        except Exception:
+            pass
         t = _WAKE_WORKERS.get(key)
         if t is None or not t.is_alive():
             t = threading.Thread(target=_wake_worker, args=(key,), daemon=True, name=f"wake-{key}")
@@ -733,11 +738,17 @@ def _wake_worker(session_id: str) -> None:
         query = _format_wake_batch(batch)
         try:
             import httpx
-            httpx.post(
+            _resp = httpx.post(
                 f"http://127.0.0.1:{port}/api/chat",
                 json={"query": query, "session_id": session_id, "attachments": []},
                 timeout=300,
             )
+            try:
+                with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "wake_worker.log"), "a", encoding="utf-8") as _wf:
+                    _wf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} post status={_resp.status_code} "
+                              f"batch={len(batch)} resp={str(_resp.text)[:120]}\n")
+            except Exception:
+                pass
             print(f"[Wake] 已提交回报汇总 {len(batch)} 条（合并窗口 {_wake_merge_seconds()}s）", flush=True)
         except Exception as e:
             print(f"[Wake] 回报汇总唤醒失败: {e}")
@@ -1067,6 +1078,19 @@ def safe_repo_path(rel_path: str, *, operation: str = "write",
 
 
 # 挂载为静态路由，前端可直接访问预览
+@app.middleware("http")
+async def _webapp_no_cache(request, call_next):
+    response = await call_next(request)
+    try:
+        p = request.url.path
+        if p.endswith("/webapp/") or p.endswith("/webapp/index.html"):
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+            response.headers["Pragma"] = "no-cache"
+    except Exception:
+        pass
+    return response
+
+
 app.mount("/upload", StaticFiles(directory=UPLOAD_ROOT), name="upload")
 
 # 阶段1（前端重构 · 决策C① · 步骤1.6）:新前端 AI-GZT-v2 静态产物挂载为 /webapp
@@ -1274,6 +1298,20 @@ def _build_running_tasks_block() -> str:
                 f"{t.get('project') or 'default'} · 已运行 {_m}m{_s:02d}s"
             )
         lines.append("（以上角色正在执行任务:不要重复派同一任务;派发前先判断是否需要等其完成）")
+    # 【2026-12-12】未归档任务（可复用）：给主控明确的任务号，派发时写「任务:T-xxx」
+    try:
+        _proj = (CURRENT_PROJECT or {}).get("project_name") or "default"
+        _tasks = (_orch.list_tasks("default", _proj).get("data") or [])
+    except Exception:
+        _tasks = []
+    _open = [t for t in _tasks if str(t.get("doc_state") or "") != "已完成"]
+    if _open:
+        lines.append("")
+        lines.append("========== 未归档任务（可复用） ==========")
+        for t in _open[-8:]:
+            lines.append(f"{t.get('task_id')} | {t.get('state_name')} | 文档:{t.get('doc_state') or '-'} | 轮次:{t.get('round') or 1}")
+        lines.append("同一未确认任务的反馈才复用（写「任务:T-xxx」并写本次增量）；不相关问题新建卡。")
+        lines.append("========================================")
     lines.append("==================================")
     return "\n".join(lines) + "\n"
 
@@ -1492,6 +1530,45 @@ def broadcast_scheduler_notice(text: str):
 
 # P1:把线程安全的SSE推送函数注入后台任务管理器（监控线程在提升/完成/取消/超时时推送事件，P2卡片消费）
 background_task_manager.background_task_manager.set_sse_pusher(push_sse_message)
+
+
+def _bg_done_notify(snap):
+    """后台任务完成：写系统通知；若只有一个进行中任务，推进其任务文档。
+    不做模型唤醒、不额外调用模型。"""
+    try:
+        tid = str(snap.get("task_id") or "")
+        rc = snap.get("returncode")
+        log_path = ""
+        try:
+            log_path = snap.get("handle", {}).get("log_path") if isinstance(snap.get("handle"), dict) else ""
+        except Exception:
+            log_path = ""
+        project = (CURRENT_PROJECT.get("project_name") if CURRENT_PROJECT else "default") or "default"
+        try:
+            import system_notice as _sn
+            _sn.push(project, f"后台任务 {tid} 已完成（退出码 {rc}）；日志：{log_path}")
+        except Exception:
+            pass
+        try:
+            import orchestrator as _orch
+            tasks = (_orch.list_tasks("default", project).get("data") or [])
+            running = [t for t in tasks if t.get("state_name") == "开发中"]
+            if len(running) == 1:
+                _t = running[0]["task_id"]
+                import base_tools as _bt
+                _bt.task_append(_t, f"后台任务 {tid} 完成（退出码 {rc}）", role="系统")
+                _orch.advance(_t, _orch.STATE_CLOSED, note="后台任务完成，等待用户确认",
+                              doc_state="待确认")
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+try:
+    background_task_manager.background_task_manager.set_done_hook(_bg_done_notify)
+except Exception:
+    pass
 
 # P1(阶段4):任务编排器挂接 —— SSE 推送复用同一线程安全函数；启动超时守护线程（硬终止②兜底）
 try:
@@ -2654,6 +2731,24 @@ async def _chat_impl(req: ChatRequest):
             sys_tail += req.system_prompt
         sys_tail += _fixed_block
         sys_tail += _roles_block
+        # 【阶段二】用户确认时提醒主控：先 task_close 归档，再补要点
+        try:
+            import base_tools as _bt_pc
+            import glob as _glob_pc
+            _tdir_pc = os.path.join(_bt_pc._work_root(), "项目文档", "任务")
+            _pend_pc = []
+            for _f_pc in _glob_pc.glob(os.path.join(_tdir_pc, "*.md")):
+                try:
+                    if "状态: 待确认" in open(_f_pc, encoding="utf-8").read():
+                        _pend_pc.append(os.path.basename(_f_pc)[:-3])
+                except Exception:
+                    continue
+            _confirm_words = ("可以了", "确认", "完成", "收口", "定稿", "归档")
+            if _pend_pc and any(w in str(req.query or "") for w in _confirm_words):
+                sys_tail += (f"\n任务 {','.join(_pend_pc[:3])} 已到「待确认」，等你确认。"
+                             f"确认完成后可用 task_close 归档（系统不会自动归档）；要点可在归档后补。\n")
+        except Exception as _pc_e:
+            print(f"[CTX] 待确认任务提醒注入失败（忽略）: {str(_pc_e)[:100]}")
         sys_head = ""
         if project_context_prompt.strip():
             sys_head += project_context_prompt
@@ -2775,6 +2870,8 @@ async def _chat_impl(req: ChatRequest):
     _usage_total = {"prompt": 0, "completion": 0, "hit": 0, "miss": 0, "calls": 0}
     current_round = 1  # 记录当前交互轮次
     structured_content = ""  # 存储结构化的交互内容，用于记忆写入
+    _empty_body_retried = False
+    _native_retry = 0
     while current_calls < max_tool_calls:
         # CTX-ORDER-001:每轮调用模型前重新组装 messages（末尾 system 恒紧邻生成）
         messages = _compose_chat_messages(sys_head, conv_msgs, sys_tail, SUPPORT_MULTI_SYSTEM)
@@ -2983,6 +3080,27 @@ async def _chat_impl(req: ChatRequest):
             # 【P0 兜底 2026-10-12】解析前先做一次"未闭合补足":AI 输出可能被模型/网络原生截断，
             #   或 AI 漏写结束标记 → 下方全量匹配会把这部分块静默丢弃 → 文件没写成 / 任务中断。
             #   这里只补结束标记、不补内容；残缺内容由 AI 在回读校验环节自行发现并续写剩余部分。
+            # 严格协议模式：检测到原生工具调用 → 不执行，要求模型用平台格式重发
+            try:
+                import tool_protocol_guard as _tpg
+                _native = _tpg.detect_native_tool_call(current_response)
+                if _native and not _tpg.has_platform_block(current_response):
+                    _native_retry += 1
+                    if _native_retry > 2:
+                        _raw_snip = str(_native.get("snippet") or "")[:400]
+                        response = (f"❌ 模型未按工具协议输出（{_native.get('format')}）。\n"
+                                    f"原始片段：\n{_raw_snip}\n"
+                                    "请改用平台格式，或换一个支持文本工具协议的模型。")
+                        break
+                    # 历史去污：不把原生调用原文留在对话里，避免模型下一轮模仿
+                    conv_msgs.append({"role": "assistant",
+                                      "content": "[原生工具调用已拦截，已要求改用平台格式]"})
+                    conv_msgs.append({"role": "user",
+                                      "content": _tpg.correction_message(str(_native.get("format")))})
+                    print(f"[API] 原生工具协议({_native.get('format')})，已要求重发 {_native_retry}/2")
+                    continue
+            except Exception as _tpg_e:
+                print(f"[API] 协议检测失败（忽略）: {_tpg_e}")
             _autoclosed_response, _autoclose_padded = _autoclose_tool_blocks(current_response)
             if _autoclose_padded > 0:
                 # 未补足时函数返回原文，此分支不进入，行为与改动前 100% 一致
@@ -3126,6 +3244,7 @@ async def _chat_impl(req: ChatRequest):
                              "root", "depth", "pattern", "symbol", "ext", "expr", "base",
                              "action", "text", "task_id", "max_lines", "dedupe", "grep", "args", "timeout",
                              "digest", "mainline", "report", "conclusion", "count", "archive", "source",
+                             "goal", "done_when", "done", "scope", "boundary", "owner", "role", "state", "limit", "section",
                              "manual", "manual_anchor", "manual_path", "anchor", "manual_file"}
                     # 动态添加当前插件的所有参数名（如果是插件调用）
                     current_param_names = ALL_PARAM_NAMES.copy()
@@ -4253,6 +4372,15 @@ async def _chat_impl(req: ChatRequest):
             # 本轮AI原文已在上方统一追加进response；此处仅在response为空时兜底，避免重复追加
             if not response.strip():
                 response = current_response.strip()
+            # 只有思考、没有正文：重试一次，明确要求输出正文
+            if (not str(current_response or "").strip()
+                    and not _empty_body_retried
+                    and str(reasoning_content or "").strip()):
+                _empty_body_retried = True
+                conv_msgs.append({"role": "assistant", "content": ""})
+                conv_msgs.append({"role": "user",
+                                  "content": "请直接输出正文（不要只输出思考）。"})
+                continue
             break
 
         except Exception as llm_e:
@@ -5538,6 +5666,133 @@ async def submit_task(req: TaskSubmitRequest, session_id: str = "default"):
     threading.Thread(target=run_task, daemon=True).start()
     return {"code": 200, "task_id": task_id, "msg": "任务已提交"}
 
+@app.get("/api/task/detail")
+async def api_task_detail(task_id: str):
+    """任务详情：meta + 任务文档摘要（供右侧抽屉展示）"""
+    try:
+        tid = str(task_id or "").strip()
+        if not tid:
+            return {"ok": False, "summary": "缺少 task_id"}
+        import orchestrator as orch
+        meta = orch.get_task(tid) or {}
+        import base_tools as _bt
+        raw = _bt.task_read(tid, "8")
+        try:
+            import json as _json
+            doc = _json.loads(raw)
+        except Exception:
+            doc = {"ok": False, "summary": str(raw)[:200]}
+        card = meta.get("card") or {}
+        if not card:
+            # 详情兜底：需求原文里可能内嵌【派发】任务单，尝试再解析一次
+            try:
+                import task_card as _tc
+                _parsed = _tc.parse_card(str(meta.get("requirement") or ""))
+                if _parsed:
+                    card = _parsed
+            except Exception:
+                pass
+        if not (doc.get("ok") and (doc.get("goal") or doc.get("done_when"))):
+            # 文档缺失/为空时，回读任务单或需求原文，保证详情不空白
+            doc = {
+                "ok": True,
+                "goal": card.get("goal") or str(meta.get("requirement") or "")[:200],
+                "done_when": card.get("verify") or "",
+                "scope": card.get("scope") or "",
+                "recent": [],
+                "fallback": True,
+            }
+        return {"ok": True, "task_id": tid, "meta": {
+            "state_name": meta.get("state_name", ""),
+            "project_name": meta.get("project_name", ""),
+            "doc_state": meta.get("doc_state", ""),
+            "archived_path": meta.get("archived_path", ""),
+            "created_at": meta.get("created_at"),
+            "card": card,
+        }, "doc": doc}
+    except Exception as e:
+        return {"ok": False, "summary": f"读取任务详情失败：{e}"}
+
+
+@app.post("/api/task/close")
+async def api_task_close(payload: dict):
+    """用户显式确认完成：只做归档+改状态，不写主线（主线由 doc_commit 负责）。"""
+    try:
+        task_id = str(payload.get("task_id") or "").strip()
+        if not task_id:
+            return {"ok": False, "summary": "缺少 task_id"}
+        import base_tools as _bt
+        raw = await asyncio.to_thread(_bt.task_close, task_id)
+        # task_close 对"文档不存在"返回的是纯文本 → 先自愈，再谈解析
+        if "任务不存在" in str(raw):
+            try:
+                import orchestrator as _orch0
+                if _orch0.get_task(task_id):
+                    _orch0.advance(task_id, _orch0.STATE_CLOSED,
+                                   note="任务文档缺失，清理待确认状态",
+                                   doc_state="已完成", archived_path="")
+                    return {"ok": True, "task_id": task_id, "archived": "",
+                            "summary": "任务文档已不存在，已清理待确认状态"}
+            except Exception:
+                pass
+            return {"ok": False, "summary": str(raw)[:200]}
+        try:
+            import json as _json
+            res = _json.loads(raw)
+        except Exception:
+            return {"ok": False, "summary": str(raw)[:200]}
+        # 任务文档已被清理但 meta 仍停在待确认：直接自愈，避免用户看到"任务不存在"
+        if not res.get("ok") and "任务不存在" in str(res.get("summary") or ""):
+            try:
+                import orchestrator as _orch
+                _m = _orch.get_task(task_id)
+                if _m:
+                    _orch.advance(task_id, _orch.STATE_CLOSED, note="任务文档缺失，清理待确认状态",
+                                  doc_state="已完成", archived_path="")
+                    return {"ok": True, "task_id": task_id, "archived": "",
+                            "summary": "任务文档已不存在，已清理待确认状态"}
+            except Exception:
+                pass
+        if res.get("ok"):
+            try:
+                import orchestrator as _orch
+                _meta_tc = _orch.get_task(task_id) or {}
+                _proj_tc = str(_meta_tc.get("project_name") or "default")
+                _orch.advance(task_id, _orch.STATE_CLOSED, note="用户确认收口",
+                              doc_state="已完成", archived_path=res.get("archived", ""),
+                              verify_passed=(res.get("verify") or {}).get("passed"),
+                              verify_total=(res.get("verify") or {}).get("total"))
+                # 系统通知：主控下一轮会看到（不唤醒模型、不额外消耗调用）
+                try:
+                    import system_notice as _sn_tc
+                    _sn_tc.push(_proj_tc,
+                                f"任务 {task_id} 已由用户确认完成并归档：{res.get('archived', '')}；"
+                                f"请在项目主线用 mainline_edit 写一行留痕（目标/结果/归档路径），不要写过程。")
+                    # 唤醒主控：把任务信息发给它，让它立刻写主线留痕
+                    try:
+                        _card_tc = _meta_tc.get("card") or {}
+                        _goal_tc = str(_card_tc.get("goal") or "")[:80]
+                        _body_tc = (f"任务 {task_id} 已归档。请在项目主线用 mainline_edit 写一行："
+                                    f"{task_id} | {_goal_tc} | 已完成 | {res.get('archived', '')}；"
+                                    f"不要写过程，不要新开任务。@主控")
+                        _woke = False
+                        try:
+                            _woke = _orch.wake_main_with_task(_body_tc, "系统", task_id)
+                        except Exception as _wake_e:
+                            print(f"[task_close] 直接唤醒异常: {_wake_e}")
+                        if not _woke:
+                            _orch.push_secondary_to_main("default", "系统", _body_tc, task_id, 0)
+                    except Exception as _wk_e:
+                        print(f"[task_close] 唤醒主控写主线失败: {_wk_e}")
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        return res
+    except Exception as e:
+        return {"ok": False, "summary": f"收口失败：{e}"}
+
+
 @app.get("/api/task/status")
 async def get_task_status(task_id: str):
     """查询异步任务进度和结果"""
@@ -5586,11 +5841,12 @@ async def orch_query(task_id: str):
 
 
 @app.get("/api/orch/list")
-async def orch_list(session_id: str = "default"):
-    """列出指定会话下全部编排任务（按 task_id 升序）"""
+async def orch_list(session_id: str = "default", project_name: str = ""):
+    """列出指定会话下的编排任务；project_name 非空时按项目过滤"""
     try:
         import orchestrator as orch
-        return {"code": 200, "msg": "ok", "data": orch.list_tasks(session_id)}
+        pn = str(project_name or "").strip() or None
+        return {"code": 200, "msg": "ok", "data": orch.list_tasks(session_id, pn)}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"编排任务列表失败: {str(e)}")
 

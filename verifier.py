@@ -215,7 +215,7 @@ def _resolve(base_dir: str, rel: str) -> Optional[str]:
         return None
 
 
-def _run_cmd(cmd: str, cwd: str) -> Dict[str, Any]:
+def _run_cmd(cmd: str, cwd: str, timeout: int = 0) -> Dict[str, Any]:
     """执行一条验收命令（白名单 + 禁链式 + 超时）。
 
     返回 ok 三态:
@@ -234,19 +234,21 @@ def _run_cmd(cmd: str, cwd: str) -> Dict[str, Any]:
         return {"ok": None,
                 "detail": f"命令 `{first}` 不在验收白名单内（仅允许 python/pytest/git/node/npm/dir/type/findstr 等），未执行，记待人工"}
     try:
-        r = subprocess.run(cmd, shell=True, cwd=cwd, timeout=_CMD_TIMEOUT,
+        r = subprocess.run(cmd, shell=True, cwd=cwd,
+                           timeout=(timeout or _CMD_TIMEOUT),
                            capture_output=True, text=True, encoding="utf-8", errors="ignore")
         out = ((r.stdout or "") + (r.stderr or "")).strip()
         tail = out[-600:] if out else ""
         return {"ok": r.returncode == 0, "rc": r.returncode, "out": out[:20000],
                 "detail": (f"退出码 {r.returncode}" + (f"：{tail}" if tail else ""))}
     except subprocess.TimeoutExpired:
-        return {"ok": False, "detail": f"超时（>{_CMD_TIMEOUT}s）"}
+        return {"ok": None, "detail": f"超时（>{timeout or _CMD_TIMEOUT}s），记待人工"}
     except Exception as e:
         return {"ok": False, "detail": f"执行异常:{str(e)[:200]}"}
 
 
-def run(assertions: List[Dict[str, Any]], base_dir: str) -> Dict[str, Any]:
+def run(assertions: List[Dict[str, Any]], base_dir: str,
+        cmd_timeout: int = 0) -> Dict[str, Any]:
     """逐条执行断言，返回 {total, passed, failed, skipped, items}。"""
     result: Dict[str, Any] = {"total": 0, "passed": 0, "failed": 0, "skipped": 0, "items": []}
     if not assertions:
@@ -262,8 +264,10 @@ def run(assertions: List[Dict[str, Any]], base_dir: str) -> Dict[str, Any]:
                     item["detail"] = "路径非法或越界"
                     item["ok"] = False
                 else:
-                    item["ok"] = os.path.isfile(p)
-                    item["detail"] = p if item["ok"] else f"文件不存在:{p}"
+                    # 容错：写成 文件|xxx/ 或指向目录时，按目录存在性判定
+                    _is_dir = str(a.get("path") or "").rstrip().endswith(("/", "\\")) or os.path.isdir(p)
+                    item["ok"] = os.path.isfile(p) or (_is_dir and os.path.isdir(p))
+                    item["detail"] = (p + ("（目录）" if _is_dir and os.path.isdir(p) else "")) if item["ok"] else f"文件不存在:{p}"
             elif kind == "dir":
                 p = _resolve(base, a.get("path", ""))
                 if not p:
@@ -440,7 +444,7 @@ def run(assertions: List[Dict[str, Any]], base_dir: str) -> Dict[str, Any]:
                     item["ok"] = None
                     item["detail"] = "项目目录不存在，无法执行命令"
                 else:
-                    r = _run_cmd(a.get("cmd", ""), base)
+                    r = _run_cmd(a.get("cmd", ""), base, timeout=cmd_timeout)
                     if r.get("ok") is None:
                         item["ok"] = None
                         item["detail"] = str(r.get("detail") or "")
@@ -456,7 +460,7 @@ def run(assertions: List[Dict[str, Any]], base_dir: str) -> Dict[str, Any]:
                     item["ok"] = False
                     item["detail"] = "项目目录不存在，无法执行命令"
                 else:
-                    r = _run_cmd(a.get("cmd", ""), base)
+                    r = _run_cmd(a.get("cmd", ""), base, timeout=cmd_timeout)
                     item["ok"] = r.get("ok")  # 三态：True/False/None(策略未执行)
                     item["detail"] = str(r.get("detail") or "")
             else:

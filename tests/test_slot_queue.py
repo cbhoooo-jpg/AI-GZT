@@ -51,7 +51,7 @@ killed = O.tick_timeout()
 check("排队任务不被判超时", meta["task_id"] not in killed, killed)
 O._set_task_fields(meta["task_id"], queued=False, deadline_at=1)
 killed2 = O.tick_timeout()
-check("取消排队标记后会被判超时", meta["task_id"] in killed2, killed2)
+check("取消排队后也不再判超时（任务无截止时间）", meta["task_id"] not in killed2, killed2)
 
 
 # ---- B4-lite:依赖解析 / 路径冲突 ----

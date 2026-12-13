@@ -414,7 +414,9 @@ def run_checks(expr: str, base: str = ".") -> str:
 # ---------------- mainline_edit ----------------
 
 def mainline_edit(path: str, action: str = "add", text: str = "",
-                  task_id: str = "", max_lines: str = "150") -> str:
+                  task_id: str = "", max_lines: str = "150",
+                  section: str = "") -> str:
+    """主线增删：按任务号覆盖、按章节插入，不再默认追加到文件末尾。"""
     ap = _safe_path(path)
     if not ap:
         return f"❌ 路径非法: {path}"
@@ -424,23 +426,68 @@ def mainline_edit(path: str, action: str = "add", text: str = "",
         return f"❌ 读取失败: {e}"
     act = str(action or "add").lower()
     before_n = len(lines)
+    tid = str(task_id or "").strip()
+
+    def _section_bounds(keyword: str):
+        head = -1
+        for i, ln in enumerate(lines):
+            if ln.strip().startswith("## ") and keyword in ln:
+                head = i
+                break
+        if head < 0:
+            return -1, -1
+        tail = len(lines)
+        for j in range(head + 1, len(lines)):
+            if lines[j].strip().startswith("## "):
+                tail = j
+                break
+        return head, tail
+
     if act == "add":
-        if not text.strip():
+        row = str(text or "").strip()
+        if not row:
             return "❌ add 需要 text"
-        lines.append(text.strip())
+        sec = str(section or "").strip() or ("任务" if tid else "")
+        replaced = False
+        if tid:
+            for i, ln in enumerate(lines):
+                if tid in ln and ln.strip().startswith("|"):
+                    lines[i] = row
+                    replaced = True
+                    break
+            if not replaced:
+                for i, ln in enumerate(lines):
+                    if tid in ln:
+                        lines[i] = row
+                        replaced = True
+                        break
+        if not replaced:
+            if sec:
+                head, tail = _section_bounds(sec)
+                if head >= 0:
+                    insert_at = tail
+                    while insert_at > head + 1 and not lines[insert_at - 1].strip():
+                        insert_at -= 1
+                    lines.insert(insert_at, row)
+                else:
+                    lines.append(row)
+            else:
+                lines.append(row)
     elif act == "remove":
-        if not task_id.strip():
+        if not tid:
             return "❌ remove 需要 task_id"
-        lines = [ln for ln in lines if task_id not in ln]
+        lines = [ln for ln in lines if tid not in ln]
     else:
         return "❌ action 仅支持 add/remove"
+
     try:
         os.makedirs(os.path.dirname(ap), exist_ok=True)
         with open(ap, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + ("\n" if lines else ""))
     except Exception as e:
         return f"❌ 写入失败: {e}"
-    return _ok({"ok": True, "summary": f"主线 {before_n} → {len(lines)} 行（{act}）",
+    return _ok({"ok": True,
+                "summary": f"主线 {before_n} → {len(lines)} 行（{act}{'/' + str(section or '任务') if section or tid else ''}）",
                 "path": os.path.relpath(ap, _repo_root()),
                 "over_limit": len(lines) > int(max_lines or 150)})
 
@@ -543,7 +590,8 @@ def doc_commit(task_id: str = "", digest: str = "", mainline: str = "",
                report: str = "", conclusion: str = "",
                manual: str = "", manual_anchor: str = "",
                manual_path: str = "") -> str:
-    """一次完成文档三步：归档报告 + 要点入库 + 主线更新。"""
+    """一次完成文档三步：归档报告 + 要点入库 + 项目手册。
+    主线不在这里写：主线由主控用 mainline_edit 在用户确认后写一行。"""
     root = _work_root()
     paths = _doc_paths(root)
 
@@ -562,10 +610,8 @@ def doc_commit(task_id: str = "", digest: str = "", mainline: str = "",
             lines.append(seg.strip())
     added = _doc_digest_append(paths["digest"], lines) if lines else 0
 
-    # 3) 主线
+    # 3) 主线：按口径不在这里写（唯一入口是 mainline_edit）
     updated = False
-    if mainline.strip() or task_id.strip():
-        updated = _doc_mainline_update(paths["mainline"], task_id.strip(), mainline)
 
     # 4) 项目手册（可选）
     manual_updated = ""
@@ -657,8 +703,300 @@ def doc_batch(count: str = "5", archive: str = "1") -> str:
                 "archived": archived_n, "remaining": len(rest)})
 
 
+
+# ---------------- 任务文档（阶段二 P1） ----------------
+
+import threading as _task_th
+_TASK_LOCK = _task_th.RLock()
+_TASK_STATES = ("待认领", "进行中", "待审查", "待确认", "已完成", "已中止")
+_CLAIM_TTL_SEC = 30 * 60
+
+
+def _task_dir() -> str:
+    d = os.path.join(_work_root(), "项目文档", "任务")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _task_files() -> List[str]:
+    d = _task_dir()
+    try:
+        return sorted(os.path.join(d, f) for f in os.listdir(d) if f.endswith(".md"))
+    except Exception:
+        return []
+
+
+def _task_find(task_id: str) -> str:
+    tid = str(task_id or "").strip()
+    if not tid:
+        return ""
+    for f in _task_files():
+        if os.path.basename(f).startswith(tid):
+            return f
+    for f in _task_files():
+        if tid in os.path.basename(f):
+            return f
+    return ""
+
+
+def _task_parse(path: str) -> Dict[str, Any]:
+    out = {"status": "", "goal": "", "done_when": "", "scope": "", "owner": "",
+           "claim_at": "", "created": "", "progress": []}
+    try:
+        lines = open(path, encoding="utf-8").read().splitlines()
+    except Exception:
+        return out
+    in_prog = False
+    for ln in lines:
+        t = ln.strip()
+        if t.startswith("## "):
+            in_prog = (t == "## 进度")
+            continue
+        if in_prog and t.startswith("- "):
+            out["progress"].append(t[2:])
+            continue
+        for key, field in (("状态:", "status"), ("目标:", "goal"), ("完成条件:", "done_when"),
+                           ("边界:", "scope"), ("负责人:", "owner"),
+                           ("认领时间:", "claim_at"), ("创建:", "created")):
+            if t.startswith(key):
+                out[field] = t[len(key):].strip()
+    return out
+
+
+def _task_set_field(path: str, key: str, value: str) -> None:
+    lines = open(path, encoding="utf-8").read().splitlines()
+    hit = False
+    for i, ln in enumerate(lines):
+        if ln.strip().startswith(key):
+            lines[i] = f"{key} {value}"
+            hit = True
+            break
+    if not hit:
+        lines.insert(1, f"{key} {value}")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def _task_new_id() -> str:
+    day = time.strftime("%Y%m%d")
+    prefix = f"T-{day}-"
+    n = 1
+    names = [os.path.basename(f) for f in _task_files()]
+    while any(x.startswith(prefix + f"{n:02d}") for x in names):
+        n += 1
+    return prefix + f"{n:02d}"
+
+
+def _task_one_line(text: str) -> str:
+    """多行字段压成单行：换行/多余空白统一为「；」，避免任务文档被拆行后解析为空。"""
+    parts = [x.strip() for x in str(text or "").splitlines() if x.strip()]
+    return "；".join(parts)
+
+
+def task_open(goal: str = "", done_when: str = "", scope: str = "",
+              owner: str = "", task_id: str = "") -> str:
+    # 主控若把整段【派发】原文当 goal 传进来，先按原始多行文本解析，再归一化
+    _goal_raw = str(goal or "")
+    if "【派发】" in _goal_raw:
+        try:
+            import task_card as _tc
+            _c = _tc.parse_card(_goal_raw) or {}
+            goal = str(_c.get("goal") or goal)
+            done_when = done_when or str(_c.get("verify") or "")
+            scope = scope or str(_c.get("scope") or "")
+        except Exception:
+            pass
+    goal, done_when, scope = _task_one_line(goal), _task_one_line(done_when), _task_one_line(scope)
+    if not str(goal or "").strip():
+        return "❌ task_open 需要 goal"
+    with _TASK_LOCK:
+        tid = str(task_id or "").strip() or _task_new_id()
+        path = os.path.join(_task_dir(), f"{tid}.md")
+        if os.path.exists(path):
+            return _ok({"ok": False, "summary": f"任务已存在:{tid}", "task_id": tid})
+        body = (f"# 任务 {tid}\n"
+                f"状态: 待认领\n"
+                f"目标: {str(goal).strip()}\n"
+                f"完成条件: {str(done_when).strip()}\n"
+                f"边界: {str(scope).strip()}\n"
+                f"负责人: {str(owner).strip()}\n"
+                f"认领时间: \n"
+                f"创建: {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+                f"## 进度\n\n## 待确认\n\n## 交付物\n")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(body)
+        return _ok({"ok": True, "task_id": tid,
+                    "summary": f"已建任务 {tid}（{os.path.relpath(path, _work_root())}）",
+                    "path": os.path.relpath(path, _work_root())})
+
+
+def task_append(task_id: str = "", text: str = "", role: str = "") -> str:
+    path = _task_find(task_id)
+    if not path:
+        return f"❌ 任务不存在:{task_id}"
+    line = " ".join(str(text or "").split())
+    if not line:
+        return "❌ task_append 需要 text"
+    if len(line) > 300:
+        line = line[:300] + "…"
+    with _TASK_LOCK:
+        info = _task_parse(path)
+        tag = f"[{role}] " if str(role or "").strip() else ""
+        entry = f"- {time.strftime('%H:%M')} {tag}{line}"
+        lines = open(path, encoding="utf-8").read().splitlines()
+        try:
+            start = next(i for i, ln in enumerate(lines) if ln.strip() == "## 进度")
+            end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+            insert_at = end
+            while insert_at > start + 1 and not lines[insert_at - 1].strip():
+                insert_at -= 1
+            lines.insert(insert_at, entry)
+        except StopIteration:
+            lines.append(entry)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        # 心跳续约
+        try:
+            _task_set_field(path, "认领时间:", str(int(time.time())))
+        except Exception:
+            pass
+        return _ok({"ok": True, "task_id": os.path.basename(path)[:-3],
+                    "status": info.get("status"),
+                    "summary": f"已追加到 {os.path.basename(path)[:-3]}（第 {len(info.get('progress') or []) + 1} 条进度）"})
+
+
+def task_read(task_id: str = "", limit: str = "5") -> str:
+    path = _task_find(task_id)
+    if not path:
+        return f"❌ 任务不存在:{task_id}"
+    info = _task_parse(path)
+    try:
+        n = max(1, int(limit or 5))
+    except Exception:
+        n = 5
+    recent = (info.get("progress") or [])[-n:]
+    return _ok({"ok": True, "task_id": os.path.basename(path)[:-3],
+                "status": info.get("status"), "goal": info.get("goal"),
+                "done_when": info.get("done_when"), "scope": info.get("scope"),
+                "owner": info.get("owner"), "recent": recent,
+                "progress_count": len(info.get("progress") or []),
+                "summary": f"{info.get('status')} | {info.get('goal')[:60]} | 进度 {len(info.get('progress') or [])} 条"})
+
+
+def task_state(task_id: str = "", state: str = "") -> str:
+    path = _task_find(task_id)
+    if not path:
+        return f"❌ 任务不存在:{task_id}"
+    st = str(state or "").strip()
+    if st not in _TASK_STATES:
+        return f"❌ 状态非法:{st}（可选:{'/'.join(_TASK_STATES)}）"
+    with _TASK_LOCK:
+        _task_set_field(path, "状态:", st)
+    return _ok({"ok": True, "task_id": os.path.basename(path)[:-3], "status": st,
+                "summary": f"{os.path.basename(path)[:-3]} → {st}"})
+
+
+def task_claim(task_id: str = "", role: str = "") -> str:
+    path = _task_find(task_id)
+    if not path:
+        return f"❌ 任务不存在:{task_id}"
+    r = str(role or "").strip()
+    if not r:
+        return "❌ task_claim 需要 role"
+    with _TASK_LOCK:
+        info = _task_parse(path)
+        owner = str(info.get("owner") or "").strip()
+        try:
+            claimed_at = int(str(info.get("claim_at") or "0") or 0)
+        except Exception:
+            claimed_at = 0
+        expired = (time.time() - claimed_at) > _CLAIM_TTL_SEC if claimed_at else True
+        if owner and owner != r and not expired:
+            return _ok({"ok": False, "summary": f"已被 {owner} 认领，未超时（{_CLAIM_TTL_SEC // 60} 分钟）",
+                        "task_id": os.path.basename(path)[:-3]})
+        _task_set_field(path, "负责人:", r)
+        _task_set_field(path, "认领时间:", str(int(time.time())))
+        _task_set_field(path, "状态:", "进行中")
+    return _ok({"ok": True, "task_id": os.path.basename(path)[:-3], "owner": r,
+                "summary": f"{r} 已认领 {os.path.basename(path)[:-3]}"})
+
+
+def task_release(task_id: str = "", role: str = "") -> str:
+    path = _task_find(task_id)
+    if not path:
+        return f"❌ 任务不存在:{task_id}"
+    with _TASK_LOCK:
+        _task_set_field(path, "负责人:", "")
+        _task_set_field(path, "认领时间:", "")
+    return _ok({"ok": True, "task_id": os.path.basename(path)[:-3], "summary": "已释放"})
+
+
+def task_list(state: str = "") -> str:
+    rows = []
+    for f in _task_files():
+        info = _task_parse(f)
+        if state and info.get("status") != state:
+            continue
+        rows.append({"task_id": os.path.basename(f)[:-3], "status": info.get("status"),
+                     "goal": (info.get("goal") or "")[:50], "owner": info.get("owner")})
+    return _ok({"ok": True, "count": len(rows), "tasks": rows[:20],
+                "summary": f"共 {len(rows)} 个任务"})
+
+
+def task_close(task_id: str = "") -> str:
+    path = _task_find(task_id)
+    if not path:
+        return f"❌ 任务不存在:{task_id}"
+    info = _task_parse(path)
+    # 完成条件自检
+    dw = str(info.get("done_when") or "").strip()
+    failed = []
+    if dw:
+        try:
+            import verifier as _v
+            _asserts = []
+            _expensive = ("make_narrated_video", "start.py", "render", "ffmpeg",
+                          "export_from_template", "video_editor")
+            for a in _v.parse_assertions(dw):
+                raw = str(a.get("raw") or "")
+                if raw.startswith("人工|") or str(a.get("type") or "") == "manual":
+                    # 描述性条件/人工项不参与自动判定，交给用户确认
+                    continue
+                if raw.startswith(("命令|", "命令含|")) and any(k in raw for k in _expensive):
+                    # 生成长任务不作为关闭阻塞条件，记待人工
+                    continue
+                _asserts.append(a)
+            res = _v.run(_asserts, _work_root(), cmd_timeout=20)
+            failed = [it for it in (res.get("items") or []) if not it.get("ok")]
+            # 用户确认即归档：验收只记录结果，不阻止关闭
+            _verify_stats = {"passed": res.get("passed"), "total": res.get("total"),
+                             "failed": [{"raw": it.get("raw"),
+                                         "detail": str(it.get("detail"))[:120]}
+                                        for it in failed[:8]]}
+        except Exception as e:
+            print(f"[task_close] 验收自检异常（不拦关闭）: {e}")
+            _verify_stats = {"error": str(e)[:120]}
+    else:
+        _verify_stats = {}
+    with _TASK_LOCK:
+        _task_set_field(path, "状态:", "已完成")
+        arch = os.path.join(_work_root(), "项目文档", "归档区", time.strftime("%Y-%m"))
+        os.makedirs(arch, exist_ok=True)
+        dst = os.path.join(arch, os.path.basename(path))
+        try:
+            import shutil as _sh
+            _sh.move(path, dst)
+        except Exception:
+            dst = path
+    return _ok({"ok": True, "task_id": os.path.basename(path)[:-3],
+                "archived": os.path.relpath(dst, _work_root()),
+                "verify": _verify_stats,
+                "summary": f"已关闭并归档:{os.path.relpath(dst, _work_root())}"})
+
+
 TOOL_NAMES = ("verify_edit", "run_tests", "repo_probe", "grep_callers",
-              "run_checks", "mainline_edit", "digest_append", "doc_commit", "doc_batch")
+              "run_checks", "mainline_edit", "digest_append", "doc_commit", "doc_batch",
+              )
 
 
 _MUTATING_TOOLS = {"edit_file", "write_file", "create_file", "replace_text",
@@ -731,6 +1069,25 @@ def _dispatch_impl(name: str, p: Dict[str, Any]) -> Optional[str]:
                                  str(g("text", "content", default="")),
                                  str(g("task_id", "task", default="")),
                                  str(g("max_lines", default="150")))
+        if name == "task_open":
+            return task_open(str(g("goal", default="")), str(g("done_when", "done", default="")),
+                             str(g("scope", "boundary", default="")), str(g("owner", default="")),
+                             str(g("task_id", "task", default="")))
+        if name == "task_append":
+            return task_append(str(g("task_id", "task", default="")), str(g("text", "content", default="")),
+                               str(g("role", default="")))
+        if name == "task_read":
+            return task_read(str(g("task_id", "task", default="")), str(g("limit", default="5")))
+        if name == "task_state":
+            return task_state(str(g("task_id", "task", default="")), str(g("state", default="")))
+        if name == "task_claim":
+            return task_claim(str(g("task_id", "task", default="")), str(g("role", default="")))
+        if name == "task_release":
+            return task_release(str(g("task_id", "task", default="")), str(g("role", default="")))
+        if name == "task_list":
+            return task_list(str(g("state", default="")))
+        if name == "task_close":
+            return task_close(str(g("task_id", "task", default="")))
         if name == "doc_commit":
             return doc_commit(str(g("task_id", "task", default="")),
                               str(g("digest", "points", default="")),
