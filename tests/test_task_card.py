@@ -105,5 +105,11 @@ check("链序无斜杠按1处理", _c2 and _c2.get("chain_seq") == 1, _c2)
 _c3 = parse_card("【派发】\n类型:功能\n派给:开发\n纯后端:定时任务无页面\n目标:x\n验收:命令|pytest\n【/派发】")
 check("纯后端字段解析", _c3 and _c3.get("backend_only") == "定时任务无页面", _c3)
 
+# ---- 2026-12-14:复用卡带「本次增量」列表，task_ref 只取任务号 ----
+_c4 = parse_card("【派发】\n类型:小改\n派给:开发\n任务:T-088\n本次增量:\n- 改成 15%\n- 保留参数\n目标:x\n完成条件:包含|README.md::15%\n参考:README.md\n【/派发】")
+check("复用+本次增量 task_ref", _c4 and _c4.get("task_ref") == "T-088", _c4)
+check("本次增量进 delta", _c4 and "15%" in str(_c4.get("delta")), _c4)
+check("参考字段解析", _c4 and _c4.get("ref") == "README.md", _c4)
+
 print(f"\n合计 PASS={ok} FAIL={fail}")
 sys.exit(0 if fail == 0 else 1)

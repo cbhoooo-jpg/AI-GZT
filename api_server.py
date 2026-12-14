@@ -252,7 +252,6 @@ def load_config() -> Dict:
         "repository_path": get_default_repository_path(), # 默认仓库路径
         "rag_max_file_size_kb": 512,
         "rag_cpu_threads": 0,
-        "max_chat_rounds": 15, # 每轮回复最大次数（安全上限，防止无限循环），AI完成任务后自动停止
         "forbidden_paths": _default_forbidden_paths, # 默认禁止路径列表，根据操作系统动态生成，用户可自由增删
         # 【SEC-01】服务监听与 Host 校验配置
         #   allow_lan=false（默认）:仅监听 127.0.0.1，局域网不可达；同时启用 Host 头白名单，阻断 DNS rebinding。
@@ -388,7 +387,8 @@ _MODEL_SLOT_FIELDS = {
     "temperature": 0.5,       # 温度参数
     "max_tokens": 0,          # 单次输出上限（0=自动，调用时不发送该参数，自动使用模型上限）
     "max_reply_rounds": 20,   # 每轮回复次数上限（承接旧界面「回复上限」的循环次数语义）
-    "max_chat_rounds": 10,    # 上下文轮数
+    "compact_threshold_ratio": 0.35,  # 上下文压缩阈值（占窗口比例）
+    "compact_retain_ratio": 0.10,     # 压缩后保留比例
     "enabled_plugins": [],    # 已启用插件ID列表（空数组=全量注入，向后兼容）
     "stream_output": True,    # 输出模式（流式开关）
     "persona_name": "",       # 人设名称
@@ -403,6 +403,13 @@ def _default_model_slot(slot: int) -> Dict:
     """生成单个槽位的默认配置（每次新建对象，避免多槽位共享同一引用）"""
     item = {"slot": int(slot)}
     item.update(_MODEL_SLOT_FIELDS)
+    # 默认压缩：主控/开发 35/10，其余次级与预设 25/6
+    if int(slot) in (1, 2):
+        item["compact_threshold_ratio"] = 0.35
+        item["compact_retain_ratio"] = 0.10
+    else:
+        item["compact_threshold_ratio"] = 0.25
+        item["compact_retain_ratio"] = 0.06
     return item
 
 
@@ -576,17 +583,6 @@ def load_global_history(rounds: int) -> List[Dict]:
         return []
 
 # 保存当前项目最近N轮对话历史，自动轮动
-def _compact_policy():
-    """返回 (是否启用压缩, 触发轮数, 保留轮数)。读 config.context。"""
-    try:
-        cfg = load_config().get("context") or {}
-        cap = int(cfg.get("compact_main_rounds", 30) or 30)
-        keep = int(cfg.get("compact_main_keep", 15) or 15)
-        return (cap > 0), cap, keep
-    except Exception:
-        return (False, 30, 15)
-
-
 def save_global_history(query: str, response: str, rounds: int):
     history_file = get_project_history_file()
     history = load_global_history(rounds)
@@ -596,8 +592,7 @@ def save_global_history(query: str, response: str, rounds: int):
         "timestamp": int(time.time() * 1000)
     })
     # 【2026-12-08】启用压缩时不再逐条滑动，只保留 2 倍安全上限，由压缩专线裁剪到 keep
-    _on, _cap, _keep = _compact_policy()
-    _limit = (_cap * 2) if _on else rounds
+    _limit = rounds
     if len(history) > _limit:
         history = history[-_limit:]
     with open(history_file, "w", encoding="utf-8") as f:
@@ -629,8 +624,7 @@ def append_main_context(text: str, sender: str = "") -> None:
         rounds = memory_cache.config["history_context_rounds"]
     except Exception:
         rounds = 20
-    _on2, _cap2, _k2 = _compact_policy()
-    _lim2 = (_cap2 * 2) if _on2 else rounds
+    _lim2 = rounds
     if len(history) > _lim2:
         history = history[-_lim2:]
     try:
@@ -2421,10 +2415,10 @@ async def _chat_impl(req: ChatRequest):
         CHAT_STOP_SIGNALS.discard(req.session_id)
     # 注意:正常运行时集合中无当前session_id，停止信号仅在用户点击停止/新请求发起终止旧任务时才会临时添加
     # 1. 合并当前会话历史+全局持久化历史，自动去重保留最近N轮，重启永不丢失
-    # 上下文轮数:优先读当前模型槽位 max_chat_rounds（页面「上下文轮数」），缺失回退全局 history_context_rounds
+    # 上下文轮数:使用全局 history_context_rounds（旧 max_chat_rounds 已移除）
     from model_registry import get_slot_config as _get_slot_cfg_hist
     _hist_slot_cfg = _get_slot_cfg_hist(int(getattr(req, "model_slot", 1) or 1)) or {}
-    history_rounds = int(_hist_slot_cfg.get("max_chat_rounds", 0) or 0) or memory_cache.config["history_context_rounds"]
+    history_rounds = 10 ** 9  # 由压缩阈值控制，不再按轮数截断
     session_history = memory_cache.get_session_history(req.session_id, rounds=history_rounds)
     global_history = load_global_history(history_rounds)
     # 合并去重：相同内容的历史只保留1份，按时间戳排序取最新的N轮
@@ -2615,8 +2609,9 @@ async def _chat_impl(req: ChatRequest):
     except Exception:
         _ctx_cfg = {}
     _real_hist_on = bool(_ctx_cfg.get("real_history", True))
-    _real_rounds = int(_ctx_cfg.get("real_history_rounds", 6) or 6)
-    _real_max_chars = int(_ctx_cfg.get("real_history_max_chars", 60000) or 60000)
+    # 【2026-12-14】取消历史轮数/字符上限：历史只追加，达到 token 阈值由压缩器处理
+    _real_rounds = 10 ** 9
+    _real_max_chars = 10 ** 9
     _real_msgs = []
     _anchor = 0
     if _real_hist_on:
@@ -2660,8 +2655,8 @@ async def _chat_impl(req: ChatRequest):
     try:
         _win_tokens = int(_ctx_cfg.get("context_window_tokens", 0) or 0)
         _ledger_max_cfg = int(_ctx_cfg.get("ledger_max_chars", 400000) or 400000)
-        _ledger_budget = (min(_ledger_max_cfg, int(_win_tokens * 0.6 * 1.6))
-                          if _win_tokens > 0 else _ledger_max_cfg)
+        # 账本不再按 60% 窗口裁剪，保留到窗口上限，由压缩器决定何时压
+        _ledger_budget = (int(_win_tokens * 1.8) if _win_tokens > 0 else 10 ** 9)
         print(f"[CTX] 账本预算 {_ledger_budget} 字符（窗口 {_win_tokens or '未配置'} token）")
     except Exception:
         _ledger_budget = 400000
@@ -2673,25 +2668,41 @@ async def _chat_impl(req: ChatRequest):
                 _real_msgs = _lm
                 _history_text = ""   # 账本已含历史，不再拼摘要文本
                 print(f"[CTX] 账本历史 {len(_lm)} 条 / {sum(len(str(m.get('content') or '')) for m in _lm)} 字符")
-                # 【2026-12-08】主控压缩走「压缩专线」:只投递后台任务，本轮不阻塞
+                # 【2026-12-13】token 压力同步压缩：发请求前判断，超阈值才压
                 try:
                     import context_compactor as _cc
-                    import compact_worker as _cw
-                    _cap = int(_ctx_cfg.get("compact_main_rounds", 30) or 30)
-                    _keep = int(_ctx_cfg.get("compact_main_keep", 15) or 15)
-                    _maxc = int(_ctx_cfg.get("compact_main_max_chars", 10000) or 10000)
-                    _rounds_now = _cc.count_rounds(_lm)
-                    if _cap > 0 and _rounds_now >= _cap:
-                        _comp, _keep = _cc.plan_half(_rounds_now)
-                        _key = f"main:{current_project_name}:{req.session_id}"
-                        if _cw.submit(_key, _run_main_compaction, current_project_name,
-                                      req.session_id, _slot_no, _cap, _maxc, _ledger_budget, False):
-                            print(f"[Compactor] 已投递后台压缩（{_rounds_now} 轮 → 压 {_comp} 留 {_keep}）")
+                    import context_compactor_tokens as _cct
+                    _win = int(_ctx_cfg.get("context_window_tokens", 1000000) or 1000000)
+                    _cmp = (_slot_cfg.get("compaction") or {}) if isinstance(_slot_cfg, dict) else {}
+                    _ratio = float((_slot_cfg or {}).get("compact_threshold_ratio")
+                                   or _cmp.get("threshold_ratio") or 0.7)
+                    _retain = float((_slot_cfg or {}).get("compact_retain_ratio")
+                                    or _cmp.get("retain_ratio") or 0.2)
+                    _sum_cap = int(_cmp.get("summary_max_chars") or 20000)
+                    try:
+                        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "compaction_events.jsonl"), "a", encoding="utf-8") as _cf:
+                            _cf.write(__import__("json").dumps({"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "event": "enter",
+                                                                "msgs": len(_lm), "win": _win, "ratio": _ratio,
+                                                                "retain": _retain}, ensure_ascii=False) + "\n")
+                    except Exception:
+                        pass
+                    _rest = _cct.compact_sync(current_project_name, req.session_id,
+                                              _slot_no, _win, _ratio, _retain,
+                                              max_summary_chars=_sum_cap)
+                    if _rest is not None:
+                        _real_msgs = _rest
                     _dg = _cc.load_digest(current_project_name, req.session_id)
                     if _dg:
                         _real_msgs = [_cc.digest_message(_dg)] + list(_real_msgs)
                 except Exception as _ce:
-                    print(f"⚠️ 主控压缩投递失败（保留原账本）: {_ce}")
+                    print(f"⚠️ 主控压缩失败（保留原账本）: {_ce}")
+                    try:
+                        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "compaction_events.jsonl"), "a", encoding="utf-8") as _cf:
+                            _cf.write(__import__("json").dumps({"ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                                                "event": "error", "msg": str(_ce)[:300]},
+                                                               ensure_ascii=False) + "\n")
+                    except Exception:
+                        pass
         except Exception as _le:
             print(f"⚠️ 账本读取失败（回退重建）: {_le}")
 
@@ -2724,13 +2735,15 @@ async def _chat_impl(req: ChatRequest):
         _memory_reversed = "\n【历史关联记忆召回】召回记忆作为参考\n" + "\n".join(_mem_items)
 
     _rule_anchor = "以上规则已在开头完整给出，最后重申：禁正文写工具结果、禁自拼 JSON、禁 reasoning 里放调用。"
+    # 【2026-12-14】动态内容统一放当前用户消息尾部，系统头保持稳定（缓存友好）
+    _dyn_tail = ""
 
     if _inject_order == "old":
         sys_tail = _persona_block
         if req.system_prompt:
             sys_tail += req.system_prompt
         sys_tail += _fixed_block
-        sys_tail += _roles_block
+        _dyn_tail += _roles_block
         # 【阶段二】用户确认时提醒主控：先 task_close 归档，再补要点
         try:
             import base_tools as _bt_pc
@@ -2772,11 +2785,11 @@ async def _chat_impl(req: ChatRequest):
             sys_tail += _memory_reversed + "\n"
         if project_context_prompt.strip():
             sys_tail += project_context_prompt
-        sys_tail += _roles_block
+        _dyn_tail += _roles_block
         sys_tail += "\n" + _rule_anchor + "\n"
     # 【2026-12-04】注入「进行中任务」:主控据此避让忙碌角色、回答"在跑什么"。
     try:
-        sys_tail += _build_running_tasks_block()
+        _dyn_tail += _build_running_tasks_block()
     except Exception as _rbe:
         print(f"⚠️ 进行中任务注入失败（不影响主对话）: {_rbe}")
     # 【2026-12-08】系统通知（合并注入，不占对话轮次、不唤醒）
@@ -2784,15 +2797,15 @@ async def _chat_impl(req: ChatRequest):
         import system_notice as _sn2
         _notices = _sn2.take(current_project_name)
         if _notices:
-            sys_tail += "\n========== 系统通知 ==========\n"
+            _dyn_tail += "\n========== 系统通知 ==========\n"
             for _nt in _notices[:5]:
-                sys_tail += f"- {_nt}\n"
-            sys_tail += "==================================\n"
+                _dyn_tail += f"- {_nt}\n"
+            _dyn_tail += "==================================\n"
     except Exception as _ne2:
         print(f"⚠️ 系统通知注入失败（不影响对话）: {_ne2}")
     # 【2026-12-06】未完成卡片链提醒
     try:
-        sys_tail += _build_card_chains_block()
+        _dyn_tail += _build_card_chains_block()
     except Exception as _cbe:
         print(f"⚠️ 卡片链注入失败（不影响主对话）: {_cbe}")
     # 【历史对话】不再拼成字符串塞进 system（原「最近N轮对话」段已删除），
@@ -2851,6 +2864,8 @@ async def _chat_impl(req: ChatRequest):
                     conv_msgs.append({"role": _m["role"], "content": _m["content"]})
     if _real_msgs:
         conv_msgs.extend(_real_msgs)
+    if _dyn_tail.strip():
+        content_list[0]['text'] = (content_list[0].get('text') or "") + "\n\n" + _dyn_tail
     conv_msgs.append({"role": "user", "content": content_list if use_direct_mode else content_list[0]['text']})
 
     # 【2026-12-04】按轮留存本轮的模型原文，供派发时挑选「含任务单/@角色」的那一轮。
@@ -3020,8 +3035,34 @@ async def _chat_impl(req: ChatRequest):
                             return int(v or 0)
                         _usage_total["prompt"] += _ug(_u, "prompt_tokens")
                         _usage_total["completion"] += _ug(_u, "completion_tokens")
-                        _usage_total["hit"] += _ug(_u, "prompt_cache_hit_tokens")
-                        _usage_total["miss"] += _ug(_u, "prompt_cache_miss_tokens")
+                        _hit_v = _ug(_u, "prompt_cache_hit_tokens")
+                        _miss_v = _ug(_u, "prompt_cache_miss_tokens")
+                        # 兼容 OpenAI 风格 usage.prompt_tokens_details.cached_tokens
+                        if not _hit_v:
+                            try:
+                                _det = getattr(_u, "prompt_tokens_details", None)
+                                if _det is None and isinstance(_u, dict):
+                                    _det = _u.get("prompt_tokens_details")
+                                if _det is not None:
+                                    _hit_v = int((getattr(_det, "cached_tokens", 0)
+                                                  if not isinstance(_det, dict)
+                                                  else _det.get("cached_tokens", 0)) or 0)
+                            except Exception:
+                                pass
+                        _usage_total["hit"] += _hit_v
+                        _usage_total["miss"] += _miss_v or max(0, _ug(_u, "prompt_tokens") - _hit_v)
+                        # 逐次调用单独记一条，便于区分"每次请求"与"每轮合计"
+                        try:
+                            import usage_stats as _us_call
+                            _us_call.record(slot=_slot_no,
+                                            model=str(_slot_cfg.get("model_name", "")),
+                                            prompt_tokens=_ug(_u, "prompt_tokens"),
+                                            completion_tokens=_ug(_u, "completion_tokens"),
+                                            cache_hit=_hit_v,
+                                            cache_miss=_miss_v or max(0, _ug(_u, "prompt_tokens") - _hit_v),
+                                            source="api_call", session_id=req.session_id, calls=1)
+                        except Exception:
+                            pass
                         _usage_total["calls"] += 1
                     except Exception:
                         pass
@@ -4438,8 +4479,9 @@ async def _chat_impl(req: ChatRequest):
                 completion_tokens=_usage_total["completion"],
                 cache_hit=_usage_total["hit"],
                 cache_miss=_usage_total["miss"],
-                source="api",
+                source="api_turn",
                 session_id=req.session_id,
+                calls=int(_usage_total.get("calls") or 0),
             )
             print(f"[Usage] 本轮 {_usage_total['calls']} 次调用累计: "
                   f"in={_usage_total['prompt']} out={_usage_total['completion']}")
@@ -4597,10 +4639,10 @@ async def _chat_impl(req: ChatRequest):
         # SSE 推不出去 → 页面切不动。改用 asyncio.to_thread 丢默认线程池，
         # 与 L1802 recall_memory 的既有写法保持一致（返回值未被使用，无需接住）。
         await asyncio.to_thread(memory_cache.add_memory, content, tags=tags)
-    # 同步更新全局持久化历史，自动按配置轮数轮动（取当前模型槽位 max_chat_rounds，缺失回退全局）
+    # 同步更新全局持久化历史，自动按配置轮数轮动（使用全局 history_context_rounds）
     from model_registry import get_slot_config as _get_slot_cfg_save
     _save_slot_cfg = _get_slot_cfg_save(int(getattr(req, "model_slot", 1) or 1)) or {}
-    _save_hist_rounds = int(_save_slot_cfg.get("max_chat_rounds", 0) or 0) or memory_cache.config["history_context_rounds"]
+    _save_hist_rounds = 10 ** 9  # 由压缩阈值控制_rounds"]
     # 【PERF-004 卡顿修复·方案A】原为裸同步调用:函数内部 load_global_history 读盘 +
     # json.dump 全量写盘，在事件循环线程执行会阻塞 SSE 推送与页面切换。
     # 改用 asyncio.to_thread 丢默认线程池（函数无返回值，无需接住）。
@@ -5721,6 +5763,17 @@ async def api_task_close(payload: dict):
         task_id = str(payload.get("task_id") or "").strip()
         if not task_id:
             return {"ok": False, "summary": "缺少 task_id"}
+        # 已归档的任务再次确认 → 直接返回，不重复归档、不重复唤醒
+        try:
+            import orchestrator as _orch_dup
+            _t_dup = _orch_dup.get_task(task_id)
+            if _t_dup and str(_t_dup.get("doc_state") or "") == "已完成":
+                return {"ok": True, "task_id": task_id,
+                        "archived": str(_t_dup.get("archived_path") or ""),
+                        "already": True,
+                        "summary": "该任务已归档，无需重复确认"}
+        except Exception:
+            pass
         import base_tools as _bt
         raw = await asyncio.to_thread(_bt.task_close, task_id)
         # task_close 对"文档不存在"返回的是纯文本 → 先自愈，再谈解析
@@ -7290,7 +7343,8 @@ class ModelConfigSaveRequest(BaseModel):
     temperature: Optional[float] = None
     max_tokens: Optional[int] = None
     max_reply_rounds: Optional[int] = None
-    max_chat_rounds: Optional[int] = None
+    compact_threshold_ratio: Optional[float] = None
+    compact_retain_ratio: Optional[float] = None
     stream_output: Optional[bool] = None
     persona_name: Optional[str] = None
     persona_prompt: Optional[str] = None
@@ -7372,7 +7426,16 @@ async def save_model(request: ModelConfigSaveRequest):
         add_operation_log("模型配置", f"✅ 保存模型{slot}配置")
         safe = dict(target)
         safe["api_key"] = _mask_api_key(safe.get("api_key"))
-        return {"code": 200, "msg": f"模型{slot}配置保存成功", "data": safe}
+        # 保存后探测一次：只做页面提示，不影响槽位可用性判断
+        probe_ok, probe_msg = None, ""
+        try:
+            import orchestrator as _o_probe
+            probe_ok, probe_msg = await asyncio.wait_for(
+                asyncio.to_thread(_o_probe.probe_slot, slot, True), timeout=20)
+        except Exception as _pe:
+            probe_ok, probe_msg = None, f"检测超时/失败（不影响使用）: {str(_pe)[:80]}"
+        return {"code": 200, "msg": f"模型{slot}配置保存成功", "data": safe,
+                "probe_ok": probe_ok, "probe_msg": str(probe_msg or "")[:200]}
     except Exception as e:
         add_operation_log("模型配置", f"❌ 保存模型配置失败:{str(e)}", "error")
         raise HTTPException(status_code=500, detail=f"保存模型配置失败: {str(e)}")

@@ -27,7 +27,7 @@ _LOCK = threading.Lock()
 
 def record(slot, model: str = "", prompt_tokens: int = 0, completion_tokens: int = 0,
            cache_hit: int = 0, cache_miss: int = 0, source: str = "api",
-           session_id: str = "") -> None:
+           session_id: str = "", calls: int = 0) -> None:
     try:
         row = {
             "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -37,6 +37,7 @@ def record(slot, model: str = "", prompt_tokens: int = 0, completion_tokens: int
             "completion_tokens": int(completion_tokens or 0),
             "cache_hit_tokens": int(cache_hit or 0),
             "cache_miss_tokens": int(cache_miss or 0),
+            "calls": int(calls or 0),
             "source": source,
             "session_id": str(session_id or ""),
         }

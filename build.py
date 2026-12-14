@@ -6,6 +6,7 @@ AI智能助手 PyInstaller 打包脚本
 """
 
 import os
+import shutil
 import sys
 import re
 import dis
@@ -375,6 +376,25 @@ else:
     print(f"❌ 未找到 Tk 核心运行时目录（需含 tk.tcl），中止打包。扫描候选: {_tcl_candidates}")
     sys.exit(1)
 # 执行打包（被占用时自动清理重试一次）
+def _build_frontend() -> None:
+    """打包前重建 Vite 前端，避免 dist 陈旧（源码改了但页面还是旧版）。"""
+    import subprocess
+    fe = os.path.join(BASE_DIR, "AI-GZT-v2")
+    if not os.path.isdir(os.path.join(fe, "node_modules")):
+        print("[Frontend] 未找到 node_modules，跳过前端构建（使用现有 dist）")
+        return
+    npm = shutil.which("npm") or r"C:\Program Files\nodejs\npm.cmd"
+    print("[Frontend] 重建 Vite 前端 ...")
+    r = subprocess.run([npm, "run", "build"], cwd=fe, shell=False,
+                       capture_output=True, text=True, encoding="utf-8", errors="ignore")
+    if r.returncode != 0:
+        print((r.stdout or "")[-1500:])
+        print((r.stderr or "")[-1500:])
+        raise SystemExit("前端构建失败，已中止打包")
+    print("[Frontend] 前端构建完成")
+
+
+_build_frontend()
 _run_pyinstaller_with_retry(cmd)
 
 # === PACK-TCL-FIX-001 C:产物后置校验（兜底闸门） ===

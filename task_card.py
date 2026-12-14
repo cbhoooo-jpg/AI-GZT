@@ -107,6 +107,10 @@ _FIELD_ALIASES = {
     "纯后端": "backend_only", "仅后端": "backend_only", "免前端": "backend_only",
     "backend_only": "backend_only",
     "链序": "chain_seq", "卡序": "chain_seq", "chain_seq": "chain_seq",
+    # 【2026-12-14】补齐提示词里实际会写的字段，避免未知字段让续行挂错
+    "参考": "ref", "参考文件": "ref", "ref": "ref",
+    "本次增量": "delta", "增量": "delta", "delta": "delta",
+    "说明": "note", "备注": "note", "note": "note",
 }
 
 
@@ -199,6 +203,8 @@ def parse_card(text: str) -> Optional[Dict[str, Any]]:
             continue
         field = _FIELD_ALIASES.get(key.strip().lower()) or _FIELD_ALIASES.get(key.strip())
         if not field:
+            # 未知字段：清空"上一字段"，防止后续 - 列表被误挂到任务号/验收上
+            last_field = ""
             continue
         last_field = field
         val = val.strip()
@@ -207,6 +213,12 @@ def parse_card(text: str) -> Optional[Dict[str, Any]]:
         elif val[:1] in ("-", "*") and len(val) > 1:
             val = val[1:].strip()
         card[field] = val
+
+    # task_ref 只保留任务号（T-123），后面的增量文字一律丢弃
+    if card.get("task_ref"):
+        import re as _re_tr
+        _m_tr = _re_tr.search(r"T-\d+", str(card.get("task_ref")))
+        card["task_ref"] = _m_tr.group(0) if _m_tr else ""
 
     if not str(card.get("verify") or "").strip():
         # 没有验收 = 任务没想清楚，不进入结构化通道（回退旧逻辑，由主控按提示词自行细化）

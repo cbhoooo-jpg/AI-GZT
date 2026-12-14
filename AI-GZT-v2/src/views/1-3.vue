@@ -34,8 +34,12 @@
         <div class="box-div-ttc3f">
           <p class="box-p-4ou8q">回复上限</p>
           <input class="box-input-93ypa" type="text" placeholder="每轮回复次数上限" v-model.number="form.max_reply_rounds" />
-          <p class="box-p-uos4m">上下文轮数</p>
-          <input class="box-input-weydu" type="text" placeholder="请输入内容" v-model.number="form.max_chat_rounds" />
+          </div>
+        <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+          <p class="box-p-uos4m">压缩阈值（%）</p>
+          <input class="box-input-weydu" type="text" placeholder="如 70" v-model.number="form.compact_threshold_pct" />
+          <p class="box-p-uos4m">压缩后保留（%）</p>
+          <input class="box-input-weydu" type="text" placeholder="如 20" v-model.number="form.compact_retain_pct" />
         </div>
         <div class="box-div-7f5v5">
           <p class="box-p-d8745">输出模式</p>
@@ -114,7 +118,8 @@ const form = reactive<ModelConfig & { enabled_plugins: string[] }>({
   temperature: 0.5,
   max_tokens: 0,
   max_reply_rounds: 20,
-  max_chat_rounds: 10,
+  compact_threshold_pct: 35,
+        compact_retain_pct: 10,
   stream_output: true,
   persona_name: '',
   persona_prompt: '',
@@ -145,7 +150,7 @@ const saving = ref(false)
 onMounted(async () => {
   try {
     const cfg = await getModel(SLOT)
-    Object.assign(form, cfg, { slot: SLOT })
+    Object.assign(form, cfg, { slot: SLOT, compact_threshold_pct: Math.round(Number(cfg.compact_threshold_ratio ?? 0.35) * 100), compact_retain_pct: Math.round(Number(cfg.compact_retain_ratio ?? 0.1) * 100) })
     // 兜底:后端未返回或返回 null 时置空数组（空数组 = 全量注入，与后端口径一致）
     form.enabled_plugins = Array.isArray(cfg?.enabled_plugins) ? cfg.enabled_plugins : []
   } catch (err) {
@@ -165,9 +170,10 @@ async function handleSave() {
   if (saving.value) return
   saving.value = true
   try {
-    const latest = await saveModel({ ...form, slot: SLOT })
-    Object.assign(form, latest, { slot: SLOT })
-    alert(`模型${SLOT}配置保存成功`)
+    const latest = await saveModel({ ...form, slot: SLOT, compact_threshold_ratio: Number(form.compact_threshold_pct || 35) / 100, compact_retain_ratio: Number(form.compact_retain_pct || 10) / 100 })
+    Object.assign(form, latest, { slot: SLOT, compact_threshold_pct: Math.round(Number(latest.compact_threshold_ratio ?? 0.35) * 100), compact_retain_pct: Math.round(Number(latest.compact_retain_ratio ?? 0.1) * 100) })
+    const probeTip = latest.probe_ok === true ? '连接正常' : (latest.probe_ok === false ? `连接失败：${latest.probe_msg || '请检查配置'}` : '未检测（不影响使用）')
+    alert(`模型${SLOT}配置保存成功；${probeTip}`)
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
     alert(`保存失败:${message}`)

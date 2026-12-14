@@ -33,8 +33,17 @@ export interface ModelConfig {
   max_tokens?: number
   /** 每轮回复次数上限（承接旧界面「回复上限」的循环次数语义） */
   max_reply_rounds?: number
-  /** 上下文轮数 */
-  max_chat_rounds?: number
+  /** 上下文压缩阈值（占窗口比例，0~1） */
+  compact_threshold_ratio?: number
+  /** 压缩后保留比例（0~1） */
+  compact_retain_ratio?: number
+  /** 页面输入：压缩阈值百分比 */
+  compact_threshold_pct?: number
+  /** 页面输入：压缩保留百分比 */
+  compact_retain_pct?: number
+  /** 保存时的连接检测结果（仅提示，不参与派发） */
+  probe_ok?: boolean | null
+  probe_msg?: string
   /** 输出模式:true 流式 / false 非流式 */
   stream_output?: boolean
   /** 人设名称（供任务模式选角色） */

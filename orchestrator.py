@@ -849,7 +849,7 @@ def _append_secondary_msg(slot: int, project_name: str, content: str) -> None:
     - 外层结构:纯数组 [{"content": str, "timestamp": 毫秒 int}],与主模型完全一致;
     - 条目粒度:1 条 = 1 轮(用户问 + 回答,必要时追加"工具执行结果:"段),不再拆成两条;
     - content 拼装由调用方负责(如 f"用户问:{ask}\\n回答:{answer}"),本函数只做落盘;
-    - 条数上限 = max_chat_rounds(1 条 = 1 轮),与主模型口径一致;
+    - 条数上限由全局次级历史配置控制;
     - 复用 SessionWriter 底座:单写锁(_IO_LOCK 为 RLock,read 可重入) + 原子写(_atomic_write_json)。
     - 兼容:文件内既有旧结构({"messages":[...]})时由 _load_secondary_history 归一读出,
       回写统一为新格式(纯数组),老条目靠回读侧兼容识别,不丢历史。
@@ -859,55 +859,122 @@ def _append_secondary_msg(slot: int, project_name: str, content: str) -> None:
     try:
         from model_registry import get_slot_config
         cfg = get_slot_config(int(slot)) or {}
-        rounds = int(cfg.get("max_chat_rounds", 0) or 0) or 10
+        rounds = 10
     except Exception:
         rounds = 10
-    # 【2026-12-08】16 条上限，到顶把最早 8 条压成摘要（不再逐条滑动）
+    # 【2026-12-13】token 压力同步压缩（阈值/保留按槽位配置）
     try:
         _ctx_cfg = (_ctx_config().get("context") or {})
     except Exception:
         _ctx_cfg = {}
-    _cap = int(_ctx_cfg.get("compact_sub_rounds", 16) or 16)
-    _keep = int(_ctx_cfg.get("compact_sub_keep", 8) or 8)
-    _maxc = int(_ctx_cfg.get("compact_sub_max_chars", 5000) or 5000)
+    _win = int(_ctx_cfg.get("context_window_tokens", 1000000) or 1000000)
+    _ratio, _retain, _sum_cap = 0.5, 0.15, 20000
+    try:
+        from model_registry import get_slot_config as _gsc
+        _slotc = _gsc(int(slot)) or {}
+        _sc = _slotc.get("compaction") or {}
+        _ratio = float(_slotc.get("compact_threshold_ratio")
+                       or _sc.get("threshold_ratio") or _ratio)
+        _retain = float(_slotc.get("compact_retain_ratio")
+                        or _sc.get("retain_ratio") or _retain)
+        _sum_cap = int(_sc.get("summary_max_chars") or _sum_cap)
+    except Exception:
+        pass
     with _IO_LOCK:
         msgs = _load_secondary_history(slot, project_name)
         digest = _load_secondary_digest(slot, project_name)
         item = {"content": str(content or ""), "timestamp": int(time.time() * 1000)}
         msgs.append(item)
         _atomic_write_json(path, {"digest": digest, "messages": msgs})
-    # 【2026-12-08】达到上限 → 投递「压缩专线」，后台压缩前 N 条（不阻塞任务收尾）
-    if _cap > 0 and len(msgs) >= _cap:
-        try:
-            import compact_worker as _cw
-            _cw.submit(f"sub:{int(slot)}:{project_name}", _run_sub_compaction,
-                       int(slot), project_name, _cap, _maxc)
-            print(f"[Compactor] 次级槽位{slot} 已投递后台压缩（{len(msgs)} 条 → 保留 {_keep} 条）")
-        except Exception as _ce:
-            print(f"[Compactor] 次级压缩投递失败（保留原样）: {_ce}")
-
-
-def _run_sub_compaction(slot: int, project_name: str, cap: int, maxc: int) -> None:
-    """压缩专线任务：按当前条数的一半压缩次级历史（动态）。"""
     try:
+        _run_sub_compaction(int(slot), project_name, _win, _ratio, _retain, _sum_cap)
+    except Exception as _ce:
+        print(f"[Compactor] 次级压缩失败（保留原样）: {_ce}")
+
+
+def _sub_log(event: str, **kw) -> None:
+    try:
+        import json as _j, time as _t, os as _o
+        _d = _o.path.join(_o.path.dirname(_o.path.abspath(__file__)), "logs")
+        _o.makedirs(_d, exist_ok=True)
+        rec = {"ts": _t.strftime("%Y-%m-%d %H:%M:%S"), "event": event}
+        rec.update({k: v for k, v in kw.items() if isinstance(v, (int, float, str, bool))})
+        with open(_o.path.join(_d, "compaction_events.jsonl"), "a", encoding="utf-8") as _f:
+            _f.write(_j.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _run_sub_compaction(slot: int, project_name: str, window: int,
+                        threshold_ratio: float, retain_ratio: float,
+                        summary_max_chars: int) -> None:
+    """次级历史：超 token 阈值时同步压缩，保留尾部，单摘要。"""
+    try:
+        import context_compactor_tokens as _cct
+        import context_compactor as _cc
         path = secondary_history_path(slot, project_name)
         with _IO_LOCK:
             msgs = _load_secondary_history(slot, project_name)
             digest = _load_secondary_digest(slot, project_name)
-            n = len(msgs)
-            if n < 2 or n < int(cap):
+            est = _cct.estimate_tokens(msgs)
+            threshold = min(int(window * float(threshold_ratio or 0.5)),
+                            int(window) - 8192 - 65536)
+            try:
+                import json as _j2, time as _t2, os as _o2
+                _d2 = _o2.path.join(_o2.path.dirname(_o2.path.abspath(__file__)), "logs")
+                _o2.makedirs(_d2, exist_ok=True)
+                with open(_o2.path.join(_d2, "compaction_events.jsonl"), "a", encoding="utf-8") as _f2:
+                    _f2.write(_j2.dumps({"ts": _t2.strftime("%Y-%m-%d %H:%M:%S"),
+                                         "event": "sub_check", "slot": slot,
+                                         "est": est, "threshold": threshold,
+                                         "ratio": threshold_ratio}, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
+            if est <= threshold:
                 return
-            import context_compactor as _cc
-            comp, keep = _cc.plan_half(n)
-            if comp <= 0:
+            chunk, rest = _cct.split_for_retain(msgs, window, retain_ratio)
+            if not chunk:
                 return
-            chunk_text = "\n".join(str(m.get("content") or "") for m in msgs[:comp])
-            new_digest = _cc.summarize(int(slot), digest, chunk_text, int(maxc))
-            rest = msgs[comp:]
+            text = _cc.messages_to_text(chunk, limit_chars=10 ** 9)
+            budget = max(1200, min(int(summary_max_chars or 20000),
+                                   _cct.summary_budget(len(text))))
+            _sub_log("sub_split", slot=slot, chunk=len(chunk), rest=len(rest),
+                     text_chars=len(text), budget=budget)
+            _sub_log("sub_summarizing", slot=slot, text_chars=len(text))
+            new_digest = _cct.summarize_chunked(int(slot), digest, text, budget)
+            _sub_log("sub_summary_done", slot=slot, summary_chars=len(new_digest or ""))
             _atomic_write_json(path, {"digest": new_digest, "messages": rest})
-        print(f"[Compactor] 次级槽位{slot} 后台压缩完成：{n} 条 → 压 {comp} 留 {keep}，摘要 {len(new_digest)} 字")
+            _sub_log("sub_saved", slot=slot, digest_chars=len(new_digest or ""),
+                     rest=len(rest))
+        print(f"[Compactor] 次级槽位{slot} 同步压缩：{est} → {_cct.estimate_tokens(rest)} token，"
+              f"压 {len(chunk)} 留 {len(rest)}，摘要 {len(new_digest)} 字", flush=True)
+        try:
+            import json as _json_c, time as _time_c, os as _os_c
+            _d = _os_c.path.join(_os_c.path.dirname(_os_c.path.abspath(__file__)), "logs")
+            _os_c.makedirs(_d, exist_ok=True)
+            with open(_os_c.path.join(_d, "compaction_events.jsonl"), "a", encoding="utf-8") as _f:
+                _f.write(_json_c.dumps({"ts": _time_c.strftime("%Y-%m-%d %H:%M:%S"),
+                                        "event": "sub_compacted", "slot": slot,
+                                        "before_tokens": est,
+                                        "after_tokens": _cct.estimate_tokens(rest),
+                                        "compressed": len(chunk), "kept": len(rest),
+                                        "summary_chars": len(new_digest)},
+                                       ensure_ascii=False) + "\n")
+        except Exception:
+            pass
     except Exception as e:
-        print(f"[Compactor] 次级后台压缩失败（保留原样）: {e}")
+        print(f"[Compactor] 次级压缩失败（保留原样）: {e}")
+        try:
+            import json as _j3, time as _t3, os as _o3
+            _d3 = _o3.path.join(_o3.path.dirname(_o3.path.abspath(__file__)), "logs")
+            _o3.makedirs(_d3, exist_ok=True)
+            with open(_o3.path.join(_d3, "compaction_events.jsonl"), "a", encoding="utf-8") as _f3:
+                _f3.write(_j3.dumps({"ts": _t3.strftime("%Y-%m-%d %H:%M:%S"),
+                                     "event": "sub_error", "slot": slot,
+                                     "msg": str(e)[:300]}, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
 
 # ============================ 角色池（自适应） ============================
 
@@ -2009,21 +2076,21 @@ def _build_secondary_history(slot: Optional[int] = None, project_name: str = "")
       导致上下文膨胀与自我复读；真正需要跨任务保留的只有 dispatch（user）与 report（assistant）。
     - 轮数口径:1 轮 = 1 条（user+assistant 合并落盘），回读时拆成 2 条，
       实际进入上下文条数上限 = 4 轮（【SEC-PERSIST-001·滚动窗口对齐】与前端次级页 4 轮滚动窗口严格一致；
-      max_chat_rounds 配置大于 4 时同样钳到 4）× 2；
+      上限固定为 4 轮）× 2；
     - 时间戳口径:与主控逐条时间戳一致，前缀 [YYYY-MM-DD HH:MM]；
       ts 由 SessionWriter.append 自动补（秒级 float），兼容毫秒（>1e11 自动 /1000），缺失用当前时间兜底；
     - 三档压缩（L1/L2）已按口径弃用，不再生成「[历史摘要]」条目。
     """
     # 【SEC-PERSIST-001·滚动窗口对齐】默认 4 轮、上限钳到 4:
     #   与前端次级页 4 轮滚动窗口严格一致，避免"镜像为空时回退真源"返回超过 4 轮的旧历史，
-    #   造成前端数组被真源回灌撑大（max_chat_rounds 配置 > 4 时同样以 4 为准）。
+    #   造成前端数组被真源回灌撑大（上限固定为 4 轮）。
     # 【2026-12-08】改为"账本式":不再硬截 4 轮，保留全部（上限=压缩阈值 16），
     #   两次压缩之间只追加、不滑动，前缀才能稳定命中。
     try:
         _ctxc = (_ctx_config().get("context") or {})
-        SEC_MAX_ROUNDS = int(_ctxc.get("compact_sub_rounds", 16) or 16)
+        SEC_MAX_ROUNDS = 10 ** 9  # 不截断，压缩阈值控制
     except Exception:
-        SEC_MAX_ROUNDS = 16
+        SEC_MAX_ROUNDS = 10 ** 9
     rounds = SEC_MAX_ROUNDS   # 上限=压缩阈值(16)，两次压缩之间全部注入、只追加
     raw = _load_secondary_history(int(slot or 0), str(project_name or ""))
     _digest_txt = _load_secondary_digest(int(slot or 0), str(project_name or "")) if slot else ""
@@ -3593,7 +3660,8 @@ def _run_task_impl(task_id: str, forced_slot: Optional[int] = None) -> None:
                                  slot=_slot_i, project=_proj_s, gen=str(task_id))
         except Exception as _e_cr:
             print(f"[Orchestrator] 收尾事件推送失败（不影响终态落盘）: {_e_cr}")
-    pool = build_role_pool(with_probe=True)
+    # 【2026-12-14】任务链路不再自动探针：配置完整即视为可用，真实调用失败再处理
+    pool = build_role_pool(with_probe=False)
     if not pool:
         _close_report(forced_slot, meta.get("project_name", ""), "任务已驳回:无可用角色")
         finalize(task_id, "已驳回", "无可用角色:字段未填全或探针全部失败")
