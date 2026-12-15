@@ -1290,6 +1290,11 @@ def create_task(requirement: str, session_id: str = "default",
       全流程与改造前完全一致（旧链路零回归）。
     """
     _ensure_dirs()
+    try:
+        import mainline_ensure as _me0
+        _me0.ensure_mainline()
+    except Exception:
+        pass
     limits = _limits()
     _card = dict(card) if isinstance(card, dict) else {}
     _type = str(_card.get("type") or "")
@@ -2001,6 +2006,25 @@ def _build_secondary_sys_tail(slot: int) -> str:
         fv = str(cfg.get(fk, "") or "").strip()
         if fv:
             parts.append(fv)
+    try:
+        import tool_registry as _tr2
+        _mcp_tools2 = []
+        try:
+            import mcp_client as _mc2
+            _mcp_tools2 = _mc2.list_tools()
+        except Exception:
+            pass
+        _extra2 = list(_mcp_tools2 or [])
+        try:
+            import tool_recipes as _trc3
+            _extra2 += _trc3.render_for_registry()
+        except Exception:
+            pass
+        _tools_text2 = _tr2.render(cfg.get("enabled_tools") or [], extra=_extra2)
+        if _tools_text2.strip():
+            parts.append(_tools_text2)
+    except Exception as _tre2:
+        print(f"[Orchestrator] 工具清单注入失败: {_tre2}")
     tool_ctx = _build_tool_context(int(slot))
     if tool_ctx.strip():
         parts.append(tool_ctx.strip())
@@ -2326,8 +2350,13 @@ _TOOL_MODIFY_TOOLS = {"edit_file", "create_file", "delete_file", "rename_file", 
 
 
 def _tool_param_names(tool_name: str) -> set:
-    """参数名白名单:内置工具 + 动态加载插件参数（与主控口径一致）"""
+    """参数名白名单:注册表 + 旧集合兼容 + 插件参数。"""
     names = set(_TOOL_PARAM_NAMES)
+    try:
+        import tool_registry as _trp2
+        names |= set(_trp2.param_names(tool_name))
+    except Exception:
+        pass
     if tool_name == "read_file":
         names.update({"start_line", "end_line"})
     if tool_name == "locate_symbol":
@@ -2411,6 +2440,7 @@ def _tool_parse_params(tool_name: str, params_str: str) -> Dict[str, Any]:
     # 新增含长内容参数的工具时，必须同步加入此集合；加入前须确认该参数位于参数列表末尾。
     _BULK_PARAMS = {"cmd", "content", "gzt_newtext"}
     names = _tool_param_names(tool_name)
+    _is_mcp = str(tool_name).startswith("mcp__") or str(tool_name).startswith("recipe__")
     cur_name = None
     cur_val: List[str] = []
     for line in raw.split("\n"):
@@ -2422,7 +2452,7 @@ def _tool_parse_params(tool_name: str, params_str: str) -> Dict[str, Any]:
         # 吞内容型参数生效中:跳过新参数识别,整行原样追加
         if (cur_name not in _BULK_PARAMS) and (not line.startswith((" ", "\t"))) and ":" in check_line.strip():
             k = check_line.split(":", 1)[0].strip()
-            if k in names and k not in params:
+            if ((_is_mcp and k) or k in names) and k not in params:
                 if cur_name is not None:
                     params[cur_name] = "\n".join(cur_val).rstrip("\n")
                 cur_name = k
@@ -2884,6 +2914,68 @@ def _slot_max_rounds(slot: int, default: int = 20) -> int:
 
 
 def _execute_tool_sync(tool_name: str, params: Dict[str, Any], session_id: str) -> str:
+    # 次级文件工具统一接入备份（内容寻址 + 影子 Git）
+    if str(tool_name) in ("edit_file", "create_file", "delete_file", "rename_file", "write_file"):
+        try:
+            import backup_service as _bs
+            import api_server as _api_bk
+            _p = params or {}
+            _raw = (_p.get("file_name") or _p.get("path") or _p.get("file")
+                    or _p.get("old_path") or "")
+            if _raw:
+                _abs = _raw if os.path.isabs(str(_raw)) else _api_bk.get_real_physical_path(str(_raw))
+                _bs.snapshot(_abs, source="secondary:" + str(tool_name))
+                _root = (getattr(_api_bk, "CURRENT_PROJECT", {}) or {}).get("project_root") or _api_bk.REPOSITORY_PATH
+                _bs.schedule_git_commit(_root, "[AI-GZT] secondary " + str(tool_name))
+        except Exception:
+            pass
+    if str(tool_name) in ("schedule_task_create", "schedule_task_list", "schedule_task_cancel", "schedule_task_delete"):
+        try:
+            import schedule_tools as _st2
+            return _st2.dispatch(str(tool_name), params or {})
+        except Exception as _e:
+            return f"❌ 定时任务工具失败: {_e}"
+    if str(tool_name) in ("screenshot_full", "screenshot_window", "list_windows", "focus_window",
+                          "mouse_click", "key_type", "hotkey", "clipboard_write", "clipboard_read", "ui_tree",
+                          "clipboard_write_image", "clipboard_read_image", "uia_tree", "uia_action",
+                          "screen_info", "wechat_search_contact"):
+        try:
+            import desktop_tools as _dt2
+            return _dt2.dispatch(str(tool_name), params or {})
+        except Exception as _e:
+            return f"❌ 桌面工具失败: {_e}"
+    if str(tool_name) in ("web_fetch", "web_search"):
+        try:
+            import web_tools as _wt2
+            return _wt2.dispatch(str(tool_name), params or {})
+        except Exception as _e:
+            return f"❌ 网络工具失败: {_e}"
+    if str(tool_name).startswith("recipe__"):
+        try:
+            import tool_recipes as _trc4
+            return _trc4.execute(str(tool_name)[len("recipe__"):], params or {}, session_id)
+        except Exception as _e:
+            return f"❌ 配方执行失败: {_e}"
+    if str(tool_name) in ("tool_recipe_create", "tool_recipe_list", "tool_recipe_test",
+                          "tool_recipe_enable", "tool_recipe_get"):
+        try:
+            import tool_recipes as _trc5
+            return _trc5.dispatch_admin(str(tool_name), params or {})
+        except Exception as _e:
+            return f"❌ 配方管理失败: {_e}"
+    if str(tool_name) in ("mcp_runtime_check", "mcp_install_preset", "mcp_test_server",
+                          "mcp_enable", "mcp_config_get", "mcp_config_save"):
+        try:
+            import mcp_tools as _mt2
+            return _mt2.dispatch(str(tool_name), params or {})
+        except Exception as _e:
+            return f"❌ MCP 管理工具失败: {_e}"
+    if str(tool_name).startswith("mcp__"):
+        try:
+            import mcp_client as _mc3
+            return _mc3.call_tool(str(tool_name), params or {})
+        except Exception as _e:
+            return f"❌ MCP 调用失败: {_e}"
     """A1:次级工具执行器（同步阻塞,与主控 api_server /api/chat 工具分支同源同口径）
 
     覆盖:只读类（get_project_tree/read_file/rag_search/locate_symbol）+ 执行类（exec_cmd）

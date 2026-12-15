@@ -73,10 +73,19 @@ class SchedulerManager:
             self.tasks = []
     
     def save_tasks(self):
-        """保存任务列表到JSON文件"""
+        """保存任务列表到JSON文件（原子写，防损坏）"""
         try:
-            with open(TASKS_FILE, "w", encoding="utf-8") as f:
+            tmp = TASKS_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(self.tasks, f, ensure_ascii=False, indent=2)
+                f.flush()
+                try:
+                    import os as _os
+                    _os.fsync(f.fileno())
+                except Exception:
+                    pass
+            import os as _os
+            _os.replace(tmp, TASKS_FILE)
         except Exception as e:
             print(f"❌ 保存任务文件失败: {str(e)}")
     
@@ -191,65 +200,54 @@ class SchedulerManager:
             pass
     
     def _execute_task(self, task_id):
-        """执行任务（被APScheduler回调）"""
+        """到点只投递到主控队列（不再同步自调用 /api/chat）。"""
         with EXECUTION_LOCK:
             task = self.get_task(task_id)
             if not task or task["status"] != "active":
                 return
-            
-            print(f"⏰ 开始执行定时任务: {task['name']}")
-            executed_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            status = "success"
-            error_msg = ""
-            
+            print(f"⏰ 定时任务到点，投递主控队列: {task['name']}")
             try:
-                # 调用内部对话处理，使用动态端口，避免硬编码导致跨工作台误触发
-                import httpx
-                response = httpx.post(
-                    f"http://127.0.0.1:{self.server_port}/api/chat",
-                    json={
-                        "query": f"【定时任务触发】{task['prompt']}",
-                        "session_id": "scheduler_task",
-                        "task_name": task.get("name", ""),
-                        "system_prompt": "",
-                        "attachments": []
-                    },
-                    timeout=300
-                )
-                if response.status_code != 200:
-                    status = "fail"
-                    error_msg = f"HTTP {response.status_code}: {response.text[:200]}"
+                import api_server as _api_d
+                _api_d._trace_sched(f"scheduler_due task={task.get('id')} name={task.get('name')}")
+            except Exception:
+                pass
+            executed_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            try:
+                import api_server as _api
+                _api._enqueue_scheduled_task(task)
             except Exception as e:
-                status = "fail"
-                error_msg = str(e)
                 traceback.print_exc()
-            
-            # 更新任务执行记录
+                self.record_result(task_id, "fail", str(e)[:300])
+                return
             task["last_executed"] = executed_at
-            task["history"].insert(0, {
-                "executed_at": executed_at,
-                "status": status,
-                "error": error_msg
-            })
-            # 只保留最近20条记录
-            if len(task["history"]) > 20:
-                task["history"] = task["history"][:20]
-            
-            # 如果是一次性任务，执行后标记为已完成
             if task["type"] == "one_time":
                 task["status"] = "completed"
                 self._remove_job_from_scheduler(task_id)
-            
-            # 更新下次执行时间
             job = self.scheduler.get_job(task_id)
             if job:
                 next_run = getattr(job, 'next_run_time', None)
                 task["next_run_time"] = next_run.strftime("%Y-%m-%d %H:%M:%S") if next_run else None
             else:
                 task["next_run_time"] = None
-            
             self.save_tasks()
-            print(f"✅ 定时任务执行完成: {task['name']} ({status})")
+
+    def record_result(self, task_id, status, error="", summary=""):
+        """主控队列执行完后回填执行结果（供历史与报告列表）。"""
+        try:
+            with EXECUTION_LOCK:
+                task = self.get_task(task_id)
+                if not task:
+                    return
+                task["last_executed"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                hist = {"executed_at": task["last_executed"], "status": status,
+                        "error": str(error or "")[:300]}
+                if summary:
+                    hist["summary"] = str(summary)[:300]
+                task["history"].insert(0, hist)
+                task["history"] = task["history"][:20]
+                self.save_tasks()
+        except Exception as e:
+            print(f"[Scheduler] 回填结果失败: {e}")
 
 # 全局单例
 scheduler_manager = SchedulerManager()

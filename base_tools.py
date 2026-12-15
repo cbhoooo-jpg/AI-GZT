@@ -141,21 +141,37 @@ def _snap_path(path: str) -> str:
 
 
 def snapshot_before(path: str) -> None:
-    """写入/编辑前保存当前内容，供 verify_edit 做基线。"""
+    """修改前保存基线（统一备份 .ai_backup）。"""
     try:
         ap = _safe_path(path)
         if not ap or not os.path.isfile(ap):
             return
-        os.makedirs(_SNAPS, exist_ok=True)
-        with open(ap, "r", encoding="utf-8", errors="ignore") as f:
-            data = f.read()
-        with open(_snap_path(ap), "w", encoding="utf-8") as f:
-            f.write(data)
+        import backup_service as _bs
+        _bs.snapshot(ap, source="verify_baseline")
     except Exception:
         pass
 
 
 # ---------------- verify_edit ----------------
+
+def migrate_snapshot(old_path: str, new_path: str) -> None:
+    """重命名时迁移 verify_edit 基线（兼容正/反斜杠路径）。"""
+    try:
+        import shutil as _sh
+        src = None
+        for cand in {old_path, os.path.normpath(old_path),
+                     old_path.replace("/", "\\").replace("\\\\", "\\")}:
+            sp = _snap_path(cand)
+            if os.path.exists(sp):
+                src = sp
+                break
+        if src:
+            dst = _snap_path(os.path.normpath(new_path))
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            _sh.copy2(src, dst)
+    except Exception:
+        pass
+
 
 def verify_edit(path: str, grep: str = "") -> str:
     """对比快照与当前文件，返回变更摘要（只回变更块，不回整文件）。"""
@@ -168,17 +184,31 @@ def verify_edit(path: str, grep: str = "") -> str:
     except Exception as e:
         return f"❌ 读取失败: {e}"
 
-    snap = _snap_path(ap)
-    if not os.path.exists(snap):
+    before = ""
+    _has_baseline = False
+    try:
+        import backup_service as _bs_v
+        _ent = _bs_v.latest_entry(ap)
+        if _ent:
+            before = _bs_v.read_object(_ent.get("hash", ""))
+            _has_baseline = True
+    except Exception:
+        pass
+    if not _has_baseline:
+        # 兼容旧数据：回退到 logs/snapshots
+        snap = _snap_path(ap)
+        if os.path.exists(snap):
+            try:
+                with open(snap, "r", encoding="utf-8", errors="ignore") as f:
+                    before = f.read()
+                _has_baseline = True
+            except Exception:
+                before = ""
+    if not _has_baseline:
         return _ok({"ok": False, "changed": None,
                     "summary": "无编辑基线（该文件未经本工具写入，或基线已清理）；可先 edit 再 verify",
                     "file": os.path.relpath(ap, _repo_root()),
                     "lines": after.count("\n") + 1})
-    try:
-        with open(snap, "r", encoding="utf-8", errors="ignore") as f:
-            before = f.read()
-    except Exception:
-        before = ""
 
     if before == after:
         return _ok({"ok": True, "changed": False, "summary": "文件与基线一致（无改动）",
@@ -267,28 +297,50 @@ def run_tests(root: str = ".", args: str = "", timeout: str = "300") -> str:
         r = subprocess.run(cmd, cwd=ap, capture_output=True, text=True,
                            timeout=int(timeout or 300), encoding="utf-8", errors="ignore")
         out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+        _pytest_compat = ""
+        if 'lineno" missing from alias' in out or "lineno' missing from alias" in out:
+            # pytest 4.x 在 Python 3.11 下断言重写失败 → 关闭断言重写重试
+            cmd2 = list(cmd) + ["--assert=plain"]
+            _env2 = dict(os.environ)
+            _env2["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+            r = subprocess.run(cmd2, cwd=ap, capture_output=True, text=True,
+                               timeout=int(timeout or 300), encoding="utf-8", errors="ignore",
+                               env=_env2)
+            out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+            _pytest_compat = "旧版 pytest 与 Python 3.11 不兼容，已自动用 --assert=plain 并禁用第三方插件重试；建议升级 pytest>=7。"
         tail = out[-1500:]
         if "No module named pytest" in out:
             return ("❌ 当前 Python 环境没有 pytest。请先在项目里安装依赖"
                     "（pip install pytest），或为项目创建 .venv 后再试。")
-        m = re.search(r"(\d+) passed", out)
-        f = re.search(r"(\d+) failed", out)
+        _out_clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", out)
+        m = re.search(r"(\d+) passed", _out_clean)
+        f = re.search(r"(\d+) failed", _out_clean)
         passed = int(m.group(1)) if m else 0
         failed = int(f.group(1)) if f else 0
         _approx = False
         if not m:
-            # pytest -q 某些版本只输出点阵（每个点=通过），没有 "N passed" 汇总行
+            # pytest -q 只输出点阵（每个点=通过），可能带 [100%] 进度标记
             _dots = 0
-            for _ln in out.splitlines():
+            for _ln in _out_clean.splitlines():
                 _t = _ln.strip()
-                if _t and set(_t) <= set(".sxFEX"):
-                    _dots += len(_t)
+                _mm = re.match(r"^[.sxXF]+", _t)
+                if _mm:
+                    _dots += len(_mm.group(0))
+            if _dots:
+                passed = _dots
+                _approx = True
             if _dots:
                 passed = _dots
                 _approx = True
         detail = _write_log("pytest", out)
+        if r.returncode != 0 and ("lineno" in out and "missing from alias" in out or "load_setuptools_entrypoints" in out) and passed == 0 and failed == 0:
+            return (f"❌ pytest 环境与当前 Python 不兼容（旧版 pytest 4.x）。"
+                    f"请在该 Python 环境执行：python -m pip install -U pytest；"
+                    f"已尝试 --assert=plain 与禁用插件，仍未跑起来（exit {r.returncode}）。")
         summary = (f"pytest: 约 {passed} 个用例通过（-q 无汇总行，exit {r.returncode}）"
                    if _approx else f"pytest: {passed} passed, {failed} failed（exit {r.returncode}）")
+        if _pytest_compat:
+            summary += "；" + _pytest_compat
         return _ok({"ok": r.returncode == 0, "summary": summary,
                     "stats": {"passed": passed, "failed": failed}, "tail": tail,
                     "detail_path": detail})
@@ -417,6 +469,11 @@ def mainline_edit(path: str, action: str = "add", text: str = "",
                   task_id: str = "", max_lines: str = "150",
                   section: str = "") -> str:
     """主线增删：按任务号覆盖、按章节插入，不再默认追加到文件末尾。"""
+    try:
+        import mainline_ensure as _me
+        _ml_created = _me.ensure_mainline()
+    except Exception:
+        _ml_created = False
     ap = _safe_path(path)
     if not ap:
         return f"❌ 路径非法: {path}"
@@ -486,9 +543,13 @@ def mainline_edit(path: str, action: str = "add", text: str = "",
             f.write("\n".join(lines) + ("\n" if lines else ""))
     except Exception as e:
         return f"❌ 写入失败: {e}"
+    _summary = f"主线 {before_n} → {len(lines)} 行（{act}{'/' + str(section or '任务') if section or tid else ''}）"
+    if _ml_created:
+        _summary += "；系统已创建主线骨架，请补全目标/阶段/任务/关键决策/文件索引"
     return _ok({"ok": True,
-                "summary": f"主线 {before_n} → {len(lines)} 行（{act}{'/' + str(section or '任务') if section or tid else ''}）",
+                "summary": _summary,
                 "path": os.path.relpath(ap, _repo_root()),
+                "mainline_created": _ml_created,
                 "over_limit": len(lines) > int(max_lines or 150)})
 
 
@@ -648,9 +709,26 @@ def doc_commit(task_id: str = "", digest: str = "", mainline: str = "",
             except Exception:
                 manual_updated = ""
 
+    # 若带 task_id 且任务文档存在：同步关闭任务并清掉待确认列表（主控手动归档入口）
+    task_closed = ""
+    if task_id and _task_find(task_id):
+        try:
+            _raw_close = task_close(task_id)
+            _rc = json.loads(_raw_close)
+            if _rc.get("ok"):
+                task_closed = _rc.get("archived", "")
+                try:
+                    import orchestrator as _o_dc
+                    _o_dc.advance(task_id, _o_dc.STATE_CLOSED, note="主控手动归档",
+                                   doc_state="已完成", archived_path=task_closed)
+                except Exception:
+                    pass
+        except Exception:
+            pass
     return _ok({"ok": True,
-                "summary": f"归档{'✓' if archived else '—'} 要点+{added}条 主线{'✓' if updated else '—'} 手册{'✓' if manual_updated else '—'}",
+                "summary": f"归档{'✓' if archived else '—'} 要点+{added}条 主线{'✓' if updated else '—'} 手册{'✓' if manual_updated else '—'}" + (" 任务已关闭" if task_closed else ""),
                 "archived": archived, "digest_added": added,
+                "task_closed": task_closed,
                 "mainline": paths["mainline"] if updated else "",
                 "manual": os.path.relpath(manual_updated, root) if manual_updated else "",
                 "paths": paths})
@@ -944,6 +1022,11 @@ def task_list(state: str = "") -> str:
 
 
 def task_close(task_id: str = "") -> str:
+    try:
+        import mainline_ensure as _me
+        _ml_created = _me.ensure_mainline()
+    except Exception:
+        _ml_created = False
     path = _task_find(task_id)
     if not path:
         return f"❌ 任务不存在:{task_id}"
@@ -990,13 +1073,82 @@ def task_close(task_id: str = "") -> str:
             dst = path
     return _ok({"ok": True, "task_id": os.path.basename(path)[:-3],
                 "archived": os.path.relpath(dst, _work_root()),
+                "mainline_created": _ml_created,
                 "verify": _verify_stats,
                 "summary": f"已关闭并归档:{os.path.relpath(dst, _work_root())}"})
 
 
 TOOL_NAMES = ("verify_edit", "run_tests", "repo_probe", "grep_callers",
               "run_checks", "mainline_edit", "digest_append", "doc_commit", "doc_batch",
+              "task_archive", "backup_list", "backup_restore",
+              "log_tail", "task_state_list", "task_state_get", "scheduler_status", "system_health",
               )
+
+
+def backup_list(keyword: str = "", limit: str = "20") -> str:
+    try:
+        import backup_service as _bs
+        rows = _bs.list_entries(keyword=str(keyword or ""), limit=int(limit or 20))
+        if not rows:
+            return "（暂无备份记录）"
+        lines = []
+        for x in rows:
+            lines.append(f"[{x.get('id')}] {x.get('time')} {x.get('path')} ({x.get('source') or '修改'})")
+        return "\n".join(lines)
+    except Exception as e:
+        return f"❌ 读取备份失败: {e}"
+
+
+def backup_restore(entry_id: str = "") -> str:
+    try:
+        import backup_service as _bs
+        return _bs.restore(str(entry_id or ""))
+    except Exception as e:
+        return f"❌ 恢复备份失败: {e}"
+
+
+def task_archive(task_ids: str = "", task_id: str = "") -> str:
+    """主控手动归档：关闭任务文档并同步 meta（清掉待确认列表）。支持多个 ID。"""
+    raw_ids = str(task_ids or task_id or "").strip()
+    ids = [x for x in re.split(r"[,，;；\s、]+", raw_ids) if x.strip()]
+    if not ids:
+        return "❌ 需要 task_ids（如 T-091,T-092）"
+    ok_n, items, fails = 0, [], []
+    for tid in ids:
+        raw = task_close(tid)
+        try:
+            res = json.loads(raw)
+        except Exception:
+            res = {"ok": False, "summary": str(raw)[:200]}
+        if res.get("ok"):
+            ok_n += 1
+            try:
+                import orchestrator as _o
+                _o.advance(tid, _o.STATE_CLOSED, note="主控手动归档",
+                           doc_state="已完成", archived_path=res.get("archived", ""))
+            except Exception:
+                pass
+            items.append({"task_id": tid, "archived": res.get("archived", "")})
+        else:
+            # 幂等：任务已归档时 task_close 会报"任务不存在"，按已归档成功处理
+            _already = False
+            try:
+                import orchestrator as _o2
+                _m2 = _o2.get_task(tid) or {}
+                if _m2 and (str(_m2.get("doc_state") or "") == "已完成"
+                            or str(_m2.get("state_name") or "") == "已闭环"):
+                    _already = True
+                    ok_n += 1
+                    items.append({"task_id": tid, "already": True,
+                                  "archived": _m2.get("archived_path", "")})
+            except Exception:
+                pass
+            if not _already:
+                fails.append({"task_id": tid, "error": str(res.get("summary") or raw)[:200]})
+    summary = f"已归档 {ok_n}/{len(ids)} 个任务，待确认列表已同步更新"
+    if fails:
+        summary += "；失败: " + "; ".join(f"{x['task_id']}({x['error'][:60]})" for x in fails[:5])
+    return _ok({"ok": not fails, "summary": summary, "items": items, "failed": fails})
 
 
 _MUTATING_TOOLS = {"edit_file", "write_file", "create_file", "replace_text",
@@ -1022,8 +1174,15 @@ def dispatch(name: str, params: Dict[str, Any]) -> Optional[str]:
         try:
             _pth = (p.get("file_name") or p.get("path") or p.get("file")
                     or p.get("old_path") or p.get("source") or "")
-            if _pth:
+            if _pth and name != "rename_file":
                 snapshot_before(str(_pth))
+                try:
+                    import backup_service as _bs
+                    _abs = _pth if os.path.isabs(str(_pth)) else os.path.join(_work_root(), str(_pth))
+                    _bs.snapshot(_abs, source=name)
+                    _bs.schedule_git_commit(_work_root(), f"[AI-GZT] {name}")
+                except Exception:
+                    pass
         except Exception:
             pass
         return None
@@ -1068,7 +1227,8 @@ def _dispatch_impl(name: str, p: Dict[str, Any]) -> Optional[str]:
             return mainline_edit(str(g("path", "file")), str(g("action", default="add")),
                                  str(g("text", "content", default="")),
                                  str(g("task_id", "task", default="")),
-                                 str(g("max_lines", default="150")))
+                                 str(g("max_lines", default="150")),
+                                 str(g("section", default="")))
         if name == "task_open":
             return task_open(str(g("goal", default="")), str(g("done_when", "done", default="")),
                              str(g("scope", "boundary", default="")), str(g("owner", default="")),
@@ -1099,6 +1259,16 @@ def _dispatch_impl(name: str, p: Dict[str, Any]) -> Optional[str]:
                               str(g("manual_path", "manual_file", default="")))
         if name == "doc_batch":
             return doc_batch(str(g("count", default="5")), str(g("archive", default="1")))
+        if name == "task_archive":
+            return task_archive(str(g("task_ids", "task_id", "task", default="")),
+                                str(g("task_id", "task", default="")))
+        if name == "backup_list":
+            return backup_list(str(g("keyword", default="")), str(g("limit", default="20")))
+        if name == "backup_restore":
+            return backup_restore(str(g("entry_id", "id", default="")))
+        if name in ("log_tail", "task_state_list", "task_state_get", "scheduler_status", "system_health"):
+            import debug_tools as _dbg
+            return _dbg.dispatch(name, p)
         if name == "digest_append":
             return digest_append(str(g("path", "file")), str(g("text", "content")),
                                  str(g("dedupe", default="1")))

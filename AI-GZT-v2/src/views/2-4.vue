@@ -38,9 +38,9 @@
           </div>
           <p class="box-p-eq6e0">可开启查看实时运行日志，保存后重启生效</p>
         </div>
+        </div>
       </div>
     </div>
-  </div>
   </Layout4>
   </LayoutPageO0x2f>
 </template>
@@ -55,6 +55,7 @@ import Layout4 from '@/layouts/Layout4.vue'
 const config = ref<Record<string, any>>({
   theme_primary_color: '#165DFF',
   show_debug_console: true,
+  web_search: { provider: 'auto', api_key: '', base_url: 'https://api.deepseek.com' },
 })
 
 // 配色预设（色值口径与 web_settings.html 保持一致）
@@ -106,7 +107,84 @@ async function saveConfig() {
   }
 }
 
-onMounted(loadConfig)
+// ---------------- MCP 服务管理 ----------------
+const mcpServers = ref<Array<{ name: string; command: string; argsText: string; enabled: boolean }>>([])
+const recipeList = ref<Array<any>>([])
+async function loadRecipes() {
+  try {
+    const data = await get<any[]>('/api/recipes/list')
+    recipeList.value = (Array.isArray(data) ? data : []).map((r) => ({ ...r, _show: false }))
+  } catch (e) { console.error('加载配方失败', e) }
+}
+async function toggleRecipe(r: any) {
+  try { await post('/api/recipes/enable', { name: r.name, enabled: r.enabled === false }) ; await loadRecipes() } catch (e) { console.error(e) }
+}
+async function deleteRecipe(r: any) {
+  if (!confirm(`删除配方 ${r.name}？`)) return
+  try { await post('/api/recipes/delete', { name: r.name }); await loadRecipes() } catch (e) { console.error(e) }
+}
+const mcpTip = ref('')
+
+async function loadMcpServers() {
+  try {
+    const data = await get<Array<any>>('/api/mcp/servers')
+    mcpServers.value = (Array.isArray(data) ? data : []).map((x) => ({
+      name: x.name || '',
+      command: x.command || '',
+      argsText: Array.isArray(x.args) ? x.args.join(' ') : '',
+      enabled: x.enabled !== false,
+    }))
+  } catch (e) {
+    console.error('加载 MCP 配置失败', e)
+  }
+}
+
+function addMcp() {
+  mcpServers.value.push({ name: '', command: '', argsText: '', enabled: true })
+}
+
+function removeMcp(idx: number) {
+  mcpServers.value.splice(idx, 1)
+}
+
+function addPlaywrightPreset() {
+  mcpServers.value.push({ name: 'playwright', command: 'npx', argsText: '@playwright/mcp@latest', enabled: false })
+}
+
+async function testMcp(srv: { name: string; command: string; argsText: string; enabled: boolean }) {
+  mcpTip.value = '测试中…'
+  try {
+    const data: any = await post('/api/mcp/test', {
+      name: srv.name,
+      command: srv.command,
+      args: srv.argsText.split(/\s+/).filter(Boolean),
+      env: {},
+      enabled: true,
+    }, 60000)
+    mcpTip.value = `连接成功：${(Array.isArray(data) ? data : []).join(', ')}`
+  } catch (e: any) {
+    mcpTip.value = `失败：${e?.message || e}`
+  }
+}
+
+async function saveMcp() {
+  try {
+    const payload = mcpServers.value.map((s) => ({
+      name: s.name.trim(),
+      command: s.command.trim(),
+      args: s.argsText.split(/\s+/).filter(Boolean),
+      env: {},
+      enabled: !!s.enabled,
+    }))
+    await post('/api/mcp/servers', { servers: payload })
+    mcpTip.value = '已保存'
+    await loadMcpServers()
+  } catch (e: any) {
+    mcpTip.value = `保存失败：${e?.message || e}`
+  }
+}
+
+onMounted(async () => { await loadConfig(); await loadMcpServers(); await loadRecipes() })
 </script>
 
 <style scoped>

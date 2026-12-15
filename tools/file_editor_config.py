@@ -33,7 +33,7 @@ if os.path.exists(CONFIG_PATH):
 # 全局开关
 DEBUG: bool = False  # 是否输出匹配调试日志
 ENABLE_AUTO_RETRY: bool = True  # 匹配失败是否自动重试
-ENABLE_BACKUP: bool = True  # 修改前是否自动备份原文件
+ENABLE_BACKUP: bool = False  # 已停用旧系统：备份改由 backup_service 统一处理
 
 # 匹配引擎参数
 MATCH_THRESHOLD: float = 0.85  # 全内容相似度阈值，建议0.85~0.95
@@ -79,7 +79,7 @@ BACKUP_GLOBAL_MAX: int = 5000
 #   max_per_file   : 每文件最多保留份数，每次备份后立即淘汰（0 表示禁用）
 #   global_max     : 全库最多保留份数，仅启动兜底与手动清理时生效（0 表示禁用）
 DEFAULT_BACKUP_CONFIG: Dict[str, Any] = {
-    "enable_backup": True,
+    "enable_backup": False,
     "retention_days": 30,
     "max_per_file": 10,
     "global_max": 5000,

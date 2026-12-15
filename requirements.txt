@@ -69,3 +69,4 @@ pywin32-ctypes==0.2.2  # PyInstaller Windows平台硬依赖
 pefile==2023.2.7  # PyInstaller PE文件解析硬依赖
 # 进程监控插件依赖（process_monitor插件所需）
 psutil>=5.9.0
+mcp==2.3.0

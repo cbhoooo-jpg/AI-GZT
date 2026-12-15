@@ -57,7 +57,9 @@ export interface ModelConfig {
   /** 固定提示 3 */
   fixed_prompt_3?: string
   /** 已启用插件ID列表（空数组/缺失 = 全量注入，向后兼容；与后端 _MODEL_SLOT_FIELDS 逐字对齐） */
-  enabled_plugins?: string[] | null
+  enabled_plugins?: string[]
+  /** 已启用工具名（空=全部） */
+  enabled_tools?: string[] | null
 }
 
 /** 角色简表（/api/models/roles 返回值） */

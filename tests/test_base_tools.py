@@ -26,6 +26,8 @@ def main():
     tmp = tempfile.mkdtemp(prefix="gzt_bt_")
     B._repo_root = lambda: tmp
     B._SNAPS = os.path.join(tmp, "snaps")
+    import backup_service as _BS_T
+    _BS_T.repo_root = lambda: tmp
     B._TOOL_LOGS = os.path.join(tmp, "tool_logs")
 
     # verify_edit
@@ -75,7 +77,8 @@ def main():
     open(f, "w", encoding="utf-8").write("def a():\n    return 4\n")
     out = B.dispatch("edit_file", {"file_name": f, "content": "x"})
     check("写类工具返回 None（走原链路）", out is None, out)
-    check("写类工具已存快照", os.path.exists(B._snap_path(f)), B._snap_path(f))
+    _ent = _BS_T.latest_entry(f)
+    check("写类工具已存快照（统一备份）", bool(_ent), _ent)
 
 
     # 模板管理器已注册（否则主控侧工具调用会被判“工具名称不合法”）

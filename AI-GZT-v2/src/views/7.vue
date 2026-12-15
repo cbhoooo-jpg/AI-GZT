@@ -11,6 +11,7 @@
         <div class="box-div-6czfh">
           <h2 class="box-h2-c1q7h">定时任务管理</h2>
           <div class="box-div-o3pms">
+            <button class="box-button-b537u" type="button" @click="openReports">执行报告</button>
             <button class="box-button-b537u" type="button" @click="loadTasks">刷新任务</button>
             <button class="box-button-vmks5" type="button" @click="openCreateModal">新建任务</button>
           </div>
@@ -162,6 +163,47 @@
             <div class="tk-modal-footer">
               <button class="tk-btn tk-btn-secondary" type="button" @click="closeModal">取消</button>
               <button class="tk-btn tk-btn-primary" type="button" @click="saveTask">保存任务</button>
+            </div>
+          </div>
+        </div>
+        <!-- 执行报告弹窗 -->
+        <div v-if="reportsVisible" class="tk-modal-mask" @click.self="reportsVisible = false">
+          <div class="tk-modal" style="width: 920px; max-width: 94vw;">
+            <div class="tk-modal-header">
+              <span class="tk-modal-title">执行报告</span>
+              <span class="tk-modal-close" @click="reportsVisible = false">×</span>
+            </div>
+            <div class="tk-modal-body" style="display: flex; gap: 12px; min-height: 320px;">
+              <div style="width: 280px; display: flex; flex-direction: column; gap: 8px;">
+                <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap;">
+                  <select class="tk-input" v-model="reportRange" style="width: 92px; height: 30px; padding: 2px 6px;" @change="loadReports">
+                    <option value="all">全部</option>
+                    <option value="today">今天</option>
+                    <option value="week">本周</option>
+                    <option value="month">本月</option>
+                  </select>
+                  <button class="tk-btn tk-btn-danger" type="button" style="height: 30px; padding: 0 10px;" @click="cleanupReports">清理1个月前</button>
+                </div>
+                <p v-if="reportMsg" style="margin: 0; font-size: 12px; color: #4e5969;">{{ reportMsg }}</p>
+                <div style="width: 100%; max-height: 54vh; overflow: auto; border-right: 1px solid #eee; padding-right: 8px;">
+                <div v-for="r in reportList" :key="r.file" class="tk-item"
+                     :class="{ active: currentReport && currentReport.file === r.file }"
+                     @click="selectReport(r)">
+                  <div class="tk-item-header">
+                    <span class="tk-item-name">{{ r.name || r.task_id }}</span>
+                    <span class="tk-badge" :class="r.status === '成功' ? 'badge-once' : 'badge-long'">{{ r.status }}</span>
+                    <button class="tk-btn tk-btn-danger" type="button" style="margin-left: auto; height: 22px; padding: 0 6px; font-size: 12px;" @click.stop="deleteReport(r)">删除</button>
+                  </div>
+                  <div class="tk-item-schedule">{{ r.executed_at }}</div>
+                  <div class="tk-item-prompt">{{ r.summary }}</div>
+                </div>
+                <div v-if="!reportList.length" class="tk-empty">暂无报告</div>
+                </div>
+              </div>
+              <div style="flex: 1; min-width: 0; max-height: 60vh; overflow: auto;">
+                <pre v-if="reportContent" style="white-space: pre-wrap; word-break: break-word; font-size: 13px; line-height: 1.6; margin: 0;">{{ reportContent }}</pre>
+                <div v-else class="tk-empty">请选择左侧报告</div>
+              </div>
             </div>
           </div>
         </div>
@@ -413,6 +455,54 @@ async function deleteTask(id: string) {
   } catch (e) {
     console.error('删除任务失败', e)
   }
+}
+
+const reportsVisible = ref(false)
+const reportList = ref<any[]>([])
+const currentReport = ref<any>(null)
+const reportContent = ref('')
+const reportRange = ref('all')
+const reportMsg = ref('')
+async function openReports() {
+  reportsVisible.value = true
+  reportMsg.value = ''
+  await loadReports()
+}
+async function loadReports() {
+  try {
+    const resp = await fetch('/api/scheduler/reports?range=' + encodeURIComponent(reportRange.value))
+    const data = await resp.json()
+    reportList.value = data.data || []
+    if (reportList.value.length) await selectReport(reportList.value[0])
+    else { currentReport.value = null; reportContent.value = '' }
+  } catch (e) { console.error('加载报告失败', e) }
+}
+async function deleteReport(r: any) {
+  if (!confirm(`删除报告「${r.name || r.task_id}」？`)) return
+  try {
+    const resp = await fetch('/api/scheduler/reports/' + encodeURIComponent(r.file), { method: 'DELETE' })
+    const data = await resp.json()
+    reportMsg.value = data.msg || ''
+    if (currentReport.value && currentReport.value.file === r.file) { currentReport.value = null; reportContent.value = '' }
+    await loadReports()
+  } catch (e) { reportMsg.value = '删除失败' }
+}
+async function cleanupReports() {
+  if (!confirm('删除 30 天前的所有定时任务报告？')) return
+  try {
+    const resp = await fetch('/api/scheduler/reports/cleanup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ days: 30 }) })
+    const data = await resp.json()
+    reportMsg.value = data.msg || ''
+    await loadReports()
+  } catch (e) { reportMsg.value = '清理失败' }
+}
+async function selectReport(r: any) {
+  currentReport.value = r
+  try {
+    const resp = await fetch('/api/scheduler/reports/' + encodeURIComponent(r.file))
+    const data = await resp.json()
+    reportContent.value = data.data || ''
+  } catch (e) { reportContent.value = '❌ 读取报告失败' }
 }
 
 onMounted(loadTasks)

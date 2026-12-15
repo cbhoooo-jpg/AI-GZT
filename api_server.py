@@ -390,6 +390,7 @@ _MODEL_SLOT_FIELDS = {
     "compact_threshold_ratio": 0.35,  # 上下文压缩阈值（占窗口比例）
     "compact_retain_ratio": 0.10,     # 压缩后保留比例
     "enabled_plugins": [],    # 已启用插件ID列表（空数组=全量注入，向后兼容）
+    "enabled_tools": [],      # 已启用工具名（空数组=全部启用）
     "stream_output": True,    # 输出模式（流式开关）
     "persona_name": "",       # 人设名称
     "persona_prompt": "",     # 人设提示词
@@ -645,6 +646,55 @@ _EVENT_LOOP_THREAD_ID: int = 0
 # ---- B:回报合并队列（主控回合串行 + 5 秒合并窗口，2026-12-04） ----
 _WAKE_QUEUE: Dict[str, list] = {}
 _WAKE_LOCK = threading.Lock()
+# 主控回合执行中收到的用户补充消息（等下一次工具回执注入）
+_PENDING_USER: Dict[str, list] = {}
+_PENDING_USER_LOCK = threading.Lock()
+
+
+def _pending_user_push(session_id: str, query: str) -> str:
+    import uuid as _uuid
+    mid = _uuid.uuid4().hex[:10]
+    with _PENDING_USER_LOCK:
+        _PENDING_USER.setdefault(str(session_id or "default"), []).append(
+            {"id": mid, "query": str(query or ""), "ts": time.time()})
+    return mid
+
+
+def _pending_user_pop(session_id: str) -> list:
+    with _PENDING_USER_LOCK:
+        rows = _PENDING_USER.get(str(session_id or "default")) or []
+        _PENDING_USER[str(session_id or "default")] = []
+    return rows
+
+
+def _pending_user_has(session_id: str, mid: str) -> bool:
+    with _PENDING_USER_LOCK:
+        return any(x.get("id") == mid for x in (_PENDING_USER.get(str(session_id or "default")) or []))
+
+
+def _pending_user_take(session_id: str, mid: str):
+    with _PENDING_USER_LOCK:
+        rows = _PENDING_USER.get(str(session_id or "default")) or []
+        hit = next((x for x in rows if x.get("id") == mid), None)
+        if hit:
+            _PENDING_USER[str(session_id or "default")] = [x for x in rows if x.get("id") != mid]
+        return hit
+
+
+def _user_queue_fallback(session_id: str, mid: str, query: str) -> None:
+    """若本回合没有工具调用可注入，等回合锁释放后把消息作为下一轮用户补充唤醒。"""
+    try:
+        lk = _get_main_turn_lock(session_id)
+        for _ in range(600):
+            time.sleep(0.5)
+            if not lk.locked():
+                break
+        if _pending_user_has(session_id, mid):
+            hit = _pending_user_take(session_id, mid)
+            if hit:
+                _enqueue_main_wake(str(hit.get("query") or query), "用户补充", "", session_id)
+    except Exception:
+        pass
 _WAKE_WORKERS: Dict[str, threading.Thread] = {}
 
 # 主控回合锁:同一会话同时只允许一轮 /api/chat 在跑（用户消息与回报唤醒共用）
@@ -669,6 +719,12 @@ def _wake_merge_seconds() -> int:
         return max(1, min(60, int(v)))
     except Exception:
         return 5
+
+
+def _enqueue_scheduled_task(task: dict) -> None:
+    """定时任务到点：把消息投递到主控会话队列（与用户发消息同一执行链路）。"""
+    body = f"【定时任务触发】{task.get('prompt', '')}"
+    _enqueue_main_wake(body, "定时任务", task_id=str(task.get("id") or ""), session_id="default")
 
 
 def _format_wake_batch(batch: list) -> str:
@@ -730,22 +786,77 @@ def _wake_worker(session_id: str) -> None:
             print("[Wake] 端口未注入，丢弃本批回报")
             return
         query = _format_wake_batch(batch)
+        _resp_text = ""
+        _status = "success"
+        _err = ""
         try:
+            _trace_sched(f"wake_post_start session={session_id} batch={len(batch)}")
             import httpx
-            _resp = httpx.post(
-                f"http://127.0.0.1:{port}/api/chat",
-                json={"query": query, "session_id": session_id, "attachments": []},
-                timeout=300,
-            )
+            _resp = None
+            _last_err = ""
+            for _attempt in range(2):
+                try:
+                    _resp = httpx.post(
+                        f"http://127.0.0.1:{port}/api/chat",
+                        json={"query": query, "session_id": session_id, "attachments": []},
+                        timeout=600,
+                    )
+                    if _resp.status_code == 200:
+                        break
+                    _last_err = f"HTTP {_resp.status_code}: {str(_resp.text)[:300]}"
+                except Exception as _post_err:
+                    _last_err = str(_post_err)
+                if _attempt == 0:
+                    _trace_sched(f"wake_post_retry session={session_id}")
+                    time.sleep(5)
+            if _resp is None:
+                raise RuntimeError(_last_err or "request failed")
+            _resp_text = str(_resp.text or "")
+            _trace_sched(f"wake_post_done session={session_id} status={_resp.status_code}")
+            if _resp.status_code != 200:
+                _status = "fail"
+                _err = f"HTTP {_resp.status_code}: {_resp_text[:300]}"
+            else:
+                try:
+                    _j = _resp.json()
+                    _resp_text = str(_j.get("response") or _resp_text)
+                except Exception:
+                    pass
             try:
                 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "wake_worker.log"), "a", encoding="utf-8") as _wf:
                     _wf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} post status={_resp.status_code} "
-                              f"batch={len(batch)} resp={str(_resp.text)[:120]}\n")
+                              f"batch={len(batch)} resp={_resp_text[:200]}\n")
             except Exception:
                 pass
             print(f"[Wake] 已提交回报汇总 {len(batch)} 条（合并窗口 {_wake_merge_seconds()}s）", flush=True)
         except Exception as e:
+            _status = "fail"
+            _err = str(e)
             print(f"[Wake] 回报汇总唤醒失败: {e}")
+        # 定时任务：自动落盘报告 + 回填调度记录
+        _scheduled = [it for it in batch if str(it.get("sender") or "") == "定时任务"]
+        if _scheduled:
+            try:
+                import task_reports as _tr
+                import scheduler_manager as _sm
+                _ids = [str(it.get("task_id") or "") for it in _scheduled]
+                _summary = re.sub(r"\s+", " ", _resp_text)[:300]
+                for it in _scheduled:
+                    _tid = str(it.get("task_id") or "")
+                    _task = _sm.scheduler_manager.get_task(_tid) or {}
+                    _name = str(_task.get("name") or "定时任务")
+                    _path = _tr.write_report(
+                        _tid, _name,
+                        _status, summary=_summary, detail=_resp_text, error=_err,
+                        triggered_at=str(it.get("ts_text") or ""), batch_ids=_ids)
+                    _sm.scheduler_manager.record_result(_tid, _status, _err, _summary)
+                    try:
+                        broadcast_scheduler_notice(
+                            f"⏰ 定时任务【{_name}】执行{'成功' if _status == 'success' else '失败'}，报告已保存")
+                    except Exception:
+                        pass
+            except Exception as e:
+                print(f"[Wake] 写定时任务报告失败: {e}")
 
 
 def wake_main(text: str, sender: str = "", task_id: str = "") -> None:
@@ -1442,6 +1553,63 @@ def _sse_frame(payload) -> str:
         s = s[6:] if s.startswith("data: ") else s[5:]
         s = s.lstrip()
     return f"data: {s}\n\n"
+
+
+_DIAG_LOG = None
+
+
+def _trace_sched(msg: str) -> None:
+    """排查用计时日志：定时任务/主控回合各阶段时间点。"""
+    try:
+        import time as _t
+        path = os.path.join(os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__)), "logs", "sched_trace.log")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"{_t.strftime('%Y-%m-%d %H:%M:%S')}.{int((_t.time()%1)*1000):03d} {msg}\n")
+    except Exception:
+        pass
+
+
+_DIAG_LOOP = None
+_DIAG_TASK = None
+_DIAG_STACK = ""
+
+
+def _diag_stack_sampler():
+    global _DIAG_STACK
+    import time as _t, traceback, sys as _sys
+    while True:
+        try:
+            _t.sleep(0.5)
+            frame = _sys._current_frames().get(_EVENT_LOOP_THREAD_ID)
+            if frame is not None:
+                _DIAG_STACK = "".join(traceback.format_stack(frame))[-2000:]
+        except Exception:
+            pass
+
+
+async def _diag_lag_watch():
+    import time as _t
+    while True:
+        _t0 = _t.time()
+        await asyncio.sleep(0.25)
+        _lag = _t.time() - _t0 - 0.25
+        if _lag > 0.5:
+            _trace_sched(f"EVENT_LOOP_LAG {_lag:.2f}s stack={_DIAG_STACK.replace(chr(10), ' | ')[-800:]}")
+
+
+def _ensure_diag_watch():
+    global _DIAG_LOOP, _DIAG_TASK, _DIAG_STACK, _EVENT_LOOP_THREAD_ID
+    try:
+        loop = asyncio.get_running_loop()
+        if _EVENT_LOOP_THREAD_ID == 0:
+            _EVENT_LOOP_THREAD_ID = threading.get_ident()
+            threading.Thread(target=_diag_stack_sampler, daemon=True, name="diag-stack").start()
+        if _DIAG_LOOP is not loop or _DIAG_TASK is None or _DIAG_TASK.done():
+            _DIAG_LOOP = loop
+            _DIAG_TASK = loop.create_task(_diag_lag_watch())
+    except Exception:
+        pass
 
 
 def push_sse_message(session_id: str, data: dict):
@@ -2380,12 +2548,27 @@ async def chat(req: ChatRequest):
     - 用户消息不抢占，等当前回合结束后自然轮到（按用户拍板口径）。
     这样从根上消除"两个主控回合并发执行"导致的双派发/历史交错。
     """
+    _trace_sched(f"chat_enter session={req.session_id} query={str(req.query)[:40]!r}")
+    _ensure_diag_watch()
+    _t0 = time.time()
     _lk = _get_main_turn_lock(req.session_id)
+    if _lk.locked():
+        _mid = _pending_user_push(req.session_id, req.query)
+        _trace_sched(f"user_queued session={req.session_id} id={_mid}")
+        try:
+            threading.Thread(target=_user_queue_fallback, args=(req.session_id, _mid, req.query),
+                             daemon=True, name="user-queue-fallback").start()
+        except Exception:
+            pass
+        return {"response": "⏳ 你的补充信息已收到，将在当前任务的下一次工具回执时送达主控（若本回合没有工具调用，将在回合结束后送达）。",
+                "queued": True, "queued_id": _mid}
     async with _lk:
+        _trace_sched(f"chat_lock_acquired session={req.session_id} wait={time.time()-_t0:.2f}s")
         return await _chat_impl(req)
 
 
 async def _chat_impl(req: ChatRequest):
+    _trace_sched(f"impl_start session={req.session_id}")
     global CURRENT_PROJECT
     # 【PERF-002 阶段二·返工】原此处局部 import asyncio 冗余（全局 L15 已导入），已删除，避免 symtable 误报 is_local=True
     # ⚠️ 工具清单同步提醒（新增工具必须同步，缺一处即故障）
@@ -2686,9 +2869,12 @@ async def _chat_impl(req: ChatRequest):
                                                                 "retain": _retain}, ensure_ascii=False) + "\n")
                     except Exception:
                         pass
-                    _rest = _cct.compact_sync(current_project_name, req.session_id,
-                                              _slot_no, _win, _ratio, _retain,
-                                              max_summary_chars=_sum_cap)
+                    _trace_sched(f"compaction_start session={req.session_id} msgs={len(_lm)}")
+                    _rest = await asyncio.to_thread(
+                        _cct.compact_sync, current_project_name, req.session_id,
+                        _slot_no, _win, _ratio, _retain,
+                        max_summary_chars=_sum_cap)
+                    _trace_sched(f"compaction_done session={req.session_id}")
                     if _rest is not None:
                         _real_msgs = _rest
                     _dg = _cc.load_digest(current_project_name, req.session_id)
@@ -2715,6 +2901,27 @@ async def _chat_impl(req: ChatRequest):
         _fixed_block += "\n========== 固定召回内容 ==========\n"
         _fixed_block += fixed_prompt + "\n"
         _fixed_block += "==================================\n"
+    # 工具清单（按槽位 enabled_tools 过滤，空=全部）
+    try:
+        import tool_registry as _tr
+        _mcp_tools = []
+        try:
+            import mcp_client as _mc
+            _mcp_tools = _mc.list_tools_fast()
+        except Exception as _mce:
+            print(f"⚠️ MCP 工具发现失败（忽略）: {_mce}")
+        _extra_tools = list(_mcp_tools or [])
+        try:
+            import tool_recipes as _trc
+            _extra_tools += _trc.render_for_registry()
+        except Exception as _tre:
+            print(f"⚠️ 配方工具注入失败（忽略）: {_tre}")
+        _tools_text = _tr.render((_slot_cfg or {}).get("enabled_tools") or [], extra=_extra_tools)
+        _trace_sched(f"tools_ready session={req.session_id} count={len(_extra_tools)}")
+        if _tools_text.strip():
+            _fixed_block += "\n" + _tools_text + "\n"
+    except Exception as _tre:
+        print(f"⚠️ 工具清单注入失败（不影响对话）: {_tre}")
     # 可派发角色清单段
     _roles_block = ""
     try:
@@ -2914,6 +3121,8 @@ async def _chat_impl(req: ChatRequest):
                 _cd_main.record(getattr(req, "model_slot", 1), req.session_id, messages, tag="main")
             except Exception:
                 pass
+            if current_calls == 0:
+                _trace_sched(f"model_call_start session={req.session_id}")
             _slot_call_kwargs = {
                 "model": _slot_cfg.get("model_name", ""),
                 "messages": messages,
@@ -2934,6 +3143,8 @@ async def _chat_impl(req: ChatRequest):
                 return await asyncio.to_thread(lambda: _slot_client.chat.completions.create(**kw))
             try:
                 output_stream = await _create_stream_with(_slot_call_kwargs)
+                if current_calls == 0:
+                    _trace_sched(f"model_stream_open session={req.session_id}")
             except Exception as _call_err:
                 _emsg = str(_call_err)
                 _dropped = False
@@ -3012,6 +3223,9 @@ async def _chat_impl(req: ChatRequest):
                     _stream_stop.set()
                     print(f"⚠️ 模型流式输出卡住超过 {_stall_sec}s（槽位 {_slot_no}），按中断处理")
                     raise RuntimeError(f"模型流式输出卡住超过 {_stall_sec}s（上游未结束流）")
+                if current_calls == 0 and not locals().get("_first_chunk_traced"):
+                    _first_chunk_traced = True
+                    _trace_sched(f"model_first_chunk session={req.session_id}")
                 if chunk is _chunk_sentinel:
                     break
                 if isinstance(chunk, tuple) and len(chunk) == 2 and chunk[0] == "__stream_error__":
@@ -3288,7 +3502,11 @@ async def _chat_impl(req: ChatRequest):
                              "goal", "done_when", "done", "scope", "boundary", "owner", "role", "state", "limit", "section",
                              "manual", "manual_anchor", "manual_path", "anchor", "manual_file"}
                     # 动态添加当前插件的所有参数名（如果是插件调用）
-                    current_param_names = ALL_PARAM_NAMES.copy()
+                    try:
+                        import tool_registry as _trp
+                        current_param_names = ALL_PARAM_NAMES | set(_trp.param_names(tool_name))
+                    except Exception:
+                        current_param_names = ALL_PARAM_NAMES.copy()
                     # 翻页参数仅read_file需要，按工具名放行，避免进入全局白名单污染其它工具的参数解析
                     if tool_name == "read_file":
                         current_param_names.update({"start_line", "end_line"})
@@ -3318,7 +3536,9 @@ async def _chat_impl(req: ChatRequest):
                         if not line.startswith((' ', '\t')) and ':' in line_stripped:
                             k_part, v_part = line_for_check.split(':', 1)
                             k = k_part.strip()
-                            if k in current_param_names and k not in params:
+                            _is_mcp = str(tool_name).startswith("mcp__") or str(tool_name).startswith("recipe__")
+                            # MCP 工具参数名来自服务端 schema，白名单里不可能预置；直接按 key: value 接收
+                            if (_is_mcp and k and k not in params) or (k in current_param_names and k not in params):
                                 # 保存上一个参数内容
                                 if current_param is not None:
                                     params[current_param] = '\n'.join(current_value).rstrip('\n')
@@ -3393,7 +3613,11 @@ async def _chat_impl(req: ChatRequest):
                 if parse_success:
                     # 【2026-12-09】基础工具直达:不走模板生成/回显链路，避免被判"块不完整"
                     _BASE_NAMES = ("verify_edit", "run_tests", "repo_probe", "grep_callers",
-                                   "run_checks", "mainline_edit", "digest_append")
+                                   "run_checks", "mainline_edit", "digest_append",
+                                   "doc_commit", "doc_batch", "task_archive",
+                                   "backup_list", "backup_restore",
+                                   "log_tail", "task_state_list", "task_state_get",
+                                   "scheduler_status", "system_health")
                     if tool_name in _BASE_NAMES:
                         try:
                             import base_tools as _bt_direct
@@ -3633,6 +3857,84 @@ async def _chat_impl(req: ChatRequest):
                             
                             all_exec_results.append(exec_result)
                             continue
+                        # ==================== 定时任务工具 ====================
+                        _sch_name = str(func_call.get("name") or "")
+                        if _sch_name in ("schedule_task_create", "schedule_task_list", "schedule_task_cancel", "schedule_task_delete"):
+                            try:
+                                import schedule_tools as _st
+                                _sch_res = await asyncio.to_thread(_st.dispatch, _sch_name, func_call.get("parameters") or {})
+                                all_exec_results.append(f"🔧 定时任务结果（{_sch_name}）：\n{_sch_res}")
+                            except Exception as _ste:
+                                all_exec_results.append(f"❌ 定时任务工具失败: {_ste}")
+                            continue
+
+                        # ==================== 桌面工具 ====================
+                        _desk_name = str(func_call.get("name") or "")
+                        if _desk_name in ("screenshot_full", "screenshot_window", "list_windows", "focus_window",
+                                          "mouse_click", "key_type", "hotkey", "clipboard_write", "clipboard_read", "ui_tree",
+                                          "clipboard_write_image", "clipboard_read_image", "uia_tree", "uia_action",
+                                          "screen_info", "wechat_search_contact"):
+                            try:
+                                import desktop_tools as _dt
+                                _desk_res = await asyncio.to_thread(_dt.dispatch, _desk_name, func_call.get("parameters") or {})
+                                all_exec_results.append(f"🔧 桌面结果（{_desk_name}）：\n{_desk_res}")
+                            except Exception as _dte:
+                                all_exec_results.append(f"❌ 桌面工具失败: {_dte}")
+                            continue
+
+                        # ==================== 网络工具 ====================
+                        _web_name = str(func_call.get("name") or "")
+                        if _web_name in ("web_fetch", "web_search"):
+                            try:
+                                import web_tools as _wt
+                                _web_res = await asyncio.to_thread(_wt.dispatch, _web_name, func_call.get("parameters") or {})
+                                all_exec_results.append(f"🔧 网络结果（{_web_name}）:\n{_web_res}")
+                            except Exception as _wte:
+                                all_exec_results.append(f"❌ 网络工具失败: {_wte}")
+                            continue
+
+                        # ==================== 配方 / 配方管理 ====================
+                        _rec_name = str(func_call.get("name") or "")
+                        if _rec_name in ("tool_recipe_create", "tool_recipe_list", "tool_recipe_test",
+                                         "tool_recipe_enable", "tool_recipe_get") or _rec_name.startswith("recipe__"):
+                            try:
+                                import tool_recipes as _trc2
+                                if _rec_name.startswith("recipe__"):
+                                    _rec_res = await asyncio.to_thread(
+                                        _trc2.execute, _rec_name[len("recipe__"):],
+                                        func_call.get("parameters") or {}, req.session_id)
+                                else:
+                                    _rec_res = await asyncio.to_thread(
+                                        _trc2.dispatch_admin, _rec_name, func_call.get("parameters") or {})
+                                all_exec_results.append(f"🔧 配方结果（{_rec_name}）:\n{_rec_res}")
+                            except Exception as _rce:
+                                all_exec_results.append(f"❌ 配方执行失败: {_rce}")
+                            continue
+
+                        # ==================== MCP 管理工具 ====================
+                        _mcp_admin = str(func_call.get("name") or "")
+                        if _mcp_admin in ("mcp_runtime_check", "mcp_install_preset", "mcp_test_server",
+                                          "mcp_enable", "mcp_config_get", "mcp_config_save"):
+                            try:
+                                import mcp_tools as _mt
+                                _mcp_admin_res = await asyncio.to_thread(_mt.dispatch, _mcp_admin, func_call.get("parameters") or {})
+                                all_exec_results.append(f"🔧 MCP 管理结果（{_mcp_admin}）:\n{_mcp_admin_res}")
+                            except Exception as _mte:
+                                all_exec_results.append(f"❌ MCP 管理工具失败: {_mte}")
+                            continue
+
+                        # ==================== MCP 工具 ====================
+                        _mcp_name = str(func_call.get("name") or "")
+                        if _mcp_name.startswith("mcp__"):
+                            try:
+                                import mcp_client as _mc2
+                                _mcp_args = func_call.get("parameters") or {}
+                                _mcp_res = await asyncio.to_thread(_mc2.call_tool, _mcp_name, _mcp_args)
+                                all_exec_results.append(f"🔧 MCP 结果（{_mcp_name}）:\n{_mcp_res}")
+                            except Exception as _mcp_err:
+                                all_exec_results.append(f"❌ MCP 调用失败: {_mcp_err}")
+                            continue
+
                         # ==================== 媒体读取（read_media）:图片直通 / 视频抽帧 ====================
                         # 设计要点:工具层只做「转码 + 登记像素 + 返回文字」，像素由消息构造层补插一条 user 多模态消息送达模型
                         if func_call.get("name") == "read_media":
@@ -4005,6 +4307,13 @@ async def _chat_impl(req: ChatRequest):
                                 # 自动补全绝对路径返回
                                 write_abs_path = get_real_physical_path(write_path)
                                 exec_result = f"✅ 写入文件成功:{file_name}（绝对路径:{write_abs_path}）"
+                                try:
+                                    import backup_service as _bs_w
+                                    _bid = _bs_w.latest_id(write_abs_path)
+                                    if _bid:
+                                        exec_result += f"\n🧷 修改前快照:{_bid}（统一备份 .ai_backup）"
+                                except Exception:
+                                    pass
                                 add_operation_log("文件操作", f"✅ 写入文件成功:{file_name}，绝对路径:{write_abs_path}")
                                 # 异步更新RAG（局部 import asyncio 已删，改用全局 L15）
                                 _rag_queue.enqueue(write_path)
@@ -4070,6 +4379,13 @@ async def _chat_impl(req: ChatRequest):
                                     create_abs_path = get_real_physical_path(create_path)
                                     if content:
                                         exec_result = f"✅ 文件创建+写入成功:{path}（绝对路径:{create_abs_path}），共写入{len(content)}字符"
+                                        try:
+                                            import backup_service as _bs_c
+                                            _bid = _bs_c.latest_id(create_abs_path)
+                                            if _bid:
+                                                exec_result += f"\n🧷 创建前快照:{_bid}（统一备份 .ai_backup）"
+                                        except Exception:
+                                            pass
                                         add_operation_log("文件操作", f"✅ 文件创建+写入成功:{path}，绝对路径:{create_abs_path}")
                                     else:
                                         exec_result = f"✅ 空文件创建成功:{path}（绝对路径:{create_abs_path}）"
@@ -4119,6 +4435,13 @@ async def _chat_impl(req: ChatRequest):
                                 # 自动补全绝对路径返回
                                 delete_abs_path = get_real_physical_path(delete_path)
                                 exec_result = f"✅ 删除成功:{file_name}（绝对路径:{delete_abs_path}）"
+                                try:
+                                    import backup_service as _bs_d
+                                    _bid = _bs_d.latest_id(delete_abs_path)
+                                    if _bid:
+                                        exec_result += f"\n🧷 删除前快照:{_bid}（统一备份 .ai_backup）"
+                                except Exception:
+                                    pass
                                 add_operation_log("文件操作", f"✅ 删除成功:{file_name}，绝对路径:{delete_abs_path}")
                                 # 异步更新RAG索引（局部 import asyncio 已删，改用全局 L15）
                                 asyncio.create_task(_run_rag(rag_manager.delete_file, delete_path))
@@ -4177,9 +4500,24 @@ async def _chat_impl(req: ChatRequest):
                                 continue
                             try:
                                 os.rename(old_abs_path, new_abs_path)
+                                # verify_edit 基线随重命名迁移（统一备份 + 旧快照兜底）
+                                try:
+                                    import base_tools as _bt_rn2
+                                    _bt_rn2.migrate_snapshot(old_abs_path, new_abs_path)
+                                    import backup_service as _bs_rn
+                                    _bs_rn.rename_path(old_abs_path, new_abs_path)
+                                except Exception:
+                                    pass
                                 # 自动补全绝对路径返回
                                 new_abs_path_std = get_real_physical_path(new_abs_path)
                                 exec_result = f"✅ 重命名成功:{old_path} → {new_name}（新路径绝对路径:{new_abs_path_std}）"
+                                try:
+                                    import backup_service as _bs_r
+                                    _bid = _bs_r.latest_id(new_abs_path)
+                                    if _bid:
+                                        exec_result += f"\n🧷 重命名前快照:{_bid}（统一备份 .ai_backup）"
+                                except Exception:
+                                    pass
                                 add_operation_log("文件操作", f"✅ 重命名成功:{old_path} → {new_name}，新路径:{new_abs_path_std}")
                                 # 异步更新RAG索引（删除旧路径，添加新路径，局部 import asyncio 已删，改用全局 L15）
                                 asyncio.create_task(_run_rag(rag_manager.delete_file, old_abs_path))
@@ -4343,6 +4681,15 @@ async def _chat_impl(req: ChatRequest):
                 else:
                     progress_info = f"\n📊 当前进度:第{current_calls}次/当前轮次回复次数上限{max_tool_calls}次（剩余{remaining_calls}次）"
                 final_result += progress_info
+                # 用户紧急补充：在主控下一次工具回执时合并送入
+                try:
+                    _puser = _pending_user_pop(req.session_id)
+                    if _puser:
+                        _ulines = "\n".join(f"- {str(x.get('query') or '')}" for x in _puser)
+                        final_result += ("\n\n【用户紧急补充信息（任务执行中追加，请优先处理）】\n" + _ulines)
+                        _trace_sched(f"user_injected session={req.session_id} count={len(_puser)}")
+                except Exception:
+                    pass
                 
                 # ✅ 全量追加所有工具执行结果到结构化记忆
                 structured_content += f"工具执行结果:{final_result}\n"
@@ -5775,6 +6122,11 @@ async def api_task_close(payload: dict):
         except Exception:
             pass
         import base_tools as _bt
+        try:
+            import mainline_ensure as _me1
+            _ml_created = _me1.ensure_mainline()
+        except Exception:
+            _ml_created = False
         raw = await asyncio.to_thread(_bt.task_close, task_id)
         # task_close 对"文档不存在"返回的是纯文本 → 先自愈，再谈解析
         if "任务不存在" in str(raw):
@@ -5818,16 +6170,19 @@ async def api_task_close(payload: dict):
                 # 系统通知：主控下一轮会看到（不唤醒模型、不额外消耗调用）
                 try:
                     import system_notice as _sn_tc
+                    _ml_note = ""
+                    if _ml_created or res.get("mainline_created"):
+                        _ml_note = "；系统已创建项目主线骨架，请补全目标/阶段/任务/关键决策/文件索引"
                     _sn_tc.push(_proj_tc,
                                 f"任务 {task_id} 已由用户确认完成并归档：{res.get('archived', '')}；"
-                                f"请在项目主线用 mainline_edit 写一行留痕（目标/结果/归档路径），不要写过程。")
+                                f"请在项目主线用 mainline_edit 写一行留痕（目标/结果/归档路径），不要写过程。{_ml_note}")
                     # 唤醒主控：把任务信息发给它，让它立刻写主线留痕
                     try:
                         _card_tc = _meta_tc.get("card") or {}
                         _goal_tc = str(_card_tc.get("goal") or "")[:80]
                         _body_tc = (f"任务 {task_id} 已归档。请在项目主线用 mainline_edit 写一行："
                                     f"{task_id} | {_goal_tc} | 已完成 | {res.get('archived', '')}；"
-                                    f"不要写过程，不要新开任务。@主控")
+                                    f"不要写过程，不要新开任务。{_ml_note}@主控")
                         _woke = False
                         try:
                             _woke = _orch.wake_main_with_task(_body_tc, "系统", task_id)
@@ -5841,6 +6196,8 @@ async def api_task_close(payload: dict):
                     pass
             except Exception:
                 pass
+        if _ml_created:
+            res["mainline_created"] = True
         return res
     except Exception as e:
         return {"ok": False, "summary": f"收口失败：{e}"}
@@ -6753,6 +7110,14 @@ async def rename_file(request: FileRenameRequest):
     
     try:
         os.rename(old_path, new_path)
+        # verify_edit 基线跟随重命名迁移，避免改名后“无编辑基线”
+        try:
+            import base_tools as _bt_rn
+            _bt_rn.migrate_snapshot(old_path, new_path)
+            import backup_service as _bs_rn2
+            _bs_rn2.rename_path(old_path, new_path)
+        except Exception:
+            pass
         # 异步更新RAG索引
         import asyncio
         asyncio.create_task(_run_rag(rag_manager.delete_file, old_path))
@@ -7352,6 +7717,7 @@ class ModelConfigSaveRequest(BaseModel):
     fixed_prompt_2: Optional[str] = None
     fixed_prompt_3: Optional[str] = None
     enabled_plugins: Optional[List[str]] = None
+    enabled_tools: Optional[List[str]] = None
 
 
 @app.get("/api/models/list")
@@ -7439,6 +7805,84 @@ async def save_model(request: ModelConfigSaveRequest):
     except Exception as e:
         add_operation_log("模型配置", f"❌ 保存模型配置失败:{str(e)}", "error")
         raise HTTPException(status_code=500, detail=f"保存模型配置失败: {str(e)}")
+
+
+class MCPServersPayload(BaseModel):
+    servers: List[dict]
+
+
+@app.get("/api/mcp/servers")
+async def mcp_servers_get():
+    try:
+        import mcp_store
+        return {"code": 200, "data": mcp_store.load()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取 MCP 配置失败: {e}")
+
+
+@app.post("/api/mcp/servers")
+async def mcp_servers_save(payload: MCPServersPayload):
+    try:
+        import mcp_store
+        mcp_store.save(payload.servers or [])
+        import mcp_client as _mc
+        _mc.refresh()
+        return {"code": 200, "msg": "MCP 配置已保存"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"保存 MCP 配置失败: {e}")
+
+
+@app.post("/api/mcp/test")
+async def mcp_test(payload: dict):
+    try:
+        import mcp_client as _mc
+        names = _mc.test_server(payload or {})
+        return {"code": 200, "data": names}
+    except Exception as e:
+        return {"code": 500, "msg": f"连接失败: {e}"}
+
+
+@app.get("/api/recipes/list")
+async def recipes_list():
+    try:
+        import tool_recipes as _tr
+        return {"code": 200, "data": _tr.load()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取配方失败: {e}")
+
+
+@app.post("/api/recipes/enable")
+async def recipes_enable(payload: dict):
+    try:
+        import tool_recipes as _tr
+        return {"code": 200, "msg": _tr.set_enabled(str(payload.get("name") or ""),
+                                                    bool(payload.get("enabled")))}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"操作失败: {e}")
+
+
+@app.post("/api/recipes/delete")
+async def recipes_delete(payload: dict):
+    try:
+        import tool_recipes as _tr
+        name = str(payload.get("name") or "")
+        rs = [r for r in _tr.load() if str(r.get("name")) != name]
+        _tr.save(rs)
+        return {"code": 200, "msg": f"已删除配方: {name}"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"删除失败: {e}")
+
+
+@app.get("/api/tools/list")
+async def list_tools():
+    """返回工具清单（按分组），供模型配置页勾选。"""
+    try:
+        import tool_registry as _tr
+        data = [{"name": n, "group": t["group"], "desc": t["desc"]}
+                for n, t in _tr.TOOLS.items()]
+        return {"code": 200, "data": data}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取工具清单失败: {e}")
 
 
 @app.get("/api/models/roles")
@@ -8918,6 +9362,44 @@ async def open_browser(request: BrowserOpenRequest):
     browser_window.show()
     return {"code": 200, "msg": "浏览器已启动"}
 # ========================== 定时任务管理接口 ==========================
+@app.get("/api/scheduler/reports")
+async def scheduler_reports(range: str = "all", date: str = "", limit: int = 200):
+    try:
+        import task_reports as _tr
+        return {"code": 200, "data": _tr.list_reports(limit=limit, range_=range, date=date)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取报告失败: {e}")
+
+
+@app.post("/api/scheduler/reports/cleanup")
+async def scheduler_reports_cleanup(payload: dict = None):
+    try:
+        import task_reports as _tr
+        days = int((payload or {}).get("days") or 30)
+        return {"code": 200, "msg": _tr.cleanup_reports(days)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"清理报告失败: {e}")
+
+
+@app.get("/api/scheduler/reports/{filename}")
+async def scheduler_report_detail(filename: str):
+    try:
+        import task_reports as _tr
+        return {"code": 200, "data": _tr.read_report(filename)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取报告失败: {e}")
+
+
+@app.delete("/api/scheduler/reports/{filename}")
+async def scheduler_report_delete(filename: str):
+    try:
+        import task_reports as _tr
+        msg = _tr.delete_report(filename)
+        return {"code": 200 if msg.startswith("✅") else 400, "msg": msg}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"删除报告失败: {e}")
+
+
 @app.get("/api/scheduler/tasks")
 async def get_scheduler_tasks():
     """获取所有定时任务列表"""
@@ -9190,183 +9672,73 @@ class BackupCleanRequest(BaseModel):
     retention_days: Optional[int] = None
     max_count: Optional[int] = None
 
-@app.get("/api/backup/list")
-async def get_backup_list():
-    """获取所有文件备份列表（返回平铺格式，前端自行分组，100%兼容原有逻辑）
-
-    【PERF-003 P1】同步磁盘 IO 投递默认线程池，避免阻塞事件循环。
-    """
+@app.get("/api/backup2/projects")
+async def backup2_projects():
     try:
-        success, backup_list = await asyncio.to_thread(intelligent_file_editor.get_backup_list)
-        if not success:
-            raise HTTPException(status_code=500, detail="获取备份列表失败")
-        return {"code": 200, "data": backup_list}
+        import backup_service as _bs
+        return {"code": 200, "data": _bs.projects()}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取备份列表失败:{str(e)}")
+        raise HTTPException(status_code=500, detail=f"读取项目失败: {e}")
 
-@app.post("/api/backup/restore")
-async def restore_backup(req: BackupRestoreRequest):
-    """恢复指定备份文件到原路径
 
-    【PERF-003 P1】同步磁盘 IO 投递默认线程池，避免阻塞事件循环。
-    """
+@app.get("/api/backup2/list")
+async def backup2_list(project: str = "", keyword: str = "", days: int = 0, limit: int = 500):
     try:
-        success, msg = await asyncio.to_thread(intelligent_file_editor.restore_backup, req.backup_file_name)
-        if success:
-            add_operation_log("备份管理", f"✅ 恢复备份成功:{req.backup_file_name}")
-            # 触发文件变动广播
-            broadcast_file_change()
-            return {"code": 200, "msg": msg}
-        else:
-            add_operation_log("备份管理", f"❌ 恢复备份失败:{req.backup_file_name}，错误:{msg}", "error")
-            raise HTTPException(status_code=500, detail=msg)
+        import backup_service as _bs
+        return {"code": 200, "data": _bs.list_entries(project=project, keyword=keyword, days=days, limit=limit)}
     except Exception as e:
-        add_operation_log("备份管理", f"❌ 恢复备份异常:{str(e)}", "error")
-        raise HTTPException(status_code=500, detail=f"恢复备份失败: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"读取备份失败: {e}")
 
-@app.post("/api/backup/delete")
-async def delete_backup(req: BackupDeleteRequest):
-    """删除指定备份文件
 
-    【PERF-003 P1】同步磁盘 IO 投递默认线程池，避免阻塞事件循环。
-    """
+@app.post("/api/backup2/restore")
+async def backup2_restore(payload: dict):
     try:
-        success, msg = await asyncio.to_thread(intelligent_file_editor.delete_backup, req.backup_file_name)
-        if success:
-            add_operation_log("备份管理", f"✅ 删除备份成功:{req.backup_file_name}")
-            return {"code": 200, "msg": msg}
-        else:
-            add_operation_log("备份管理", f"❌ 删除备份失败:{req.backup_file_name}，错误:{msg}", "error")
-            raise HTTPException(status_code=500, detail=msg)
+        import backup_service as _bs
+        return {"code": 200, "msg": _bs.restore(str((payload or {}).get("id") or ""))}
     except Exception as e:
-        add_operation_log("备份管理", f"❌ 删除备份异常:{str(e)}", "error")
-        raise HTTPException(status_code=500, detail=f"删除备份失败: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"恢复失败: {e}")
 
-@app.post("/api/backup/clean")
-async def clean_expired_backup(req: BackupCleanRequest):
-    """清理过期备份，按保留天数/最大数量清理"""
+
+@app.post("/api/backup2/delete")
+async def backup2_delete(payload: dict):
     try:
-        # 【PERF-003 P1】同步磁盘 IO 投递默认线程池；to_thread 支持关键字参数原样转发
-        success, msg, deleted_count = await asyncio.to_thread(
-            intelligent_file_editor.clean_expired_backup,
-            retention_days=req.retention_days,
-            max_count=req.max_count
-        )
-        if success:
-            add_operation_log("备份管理", f"✅ 清理过期备份成功，共删除{deleted_count}个备份文件")
-            return {"code": 200, "msg": msg, "deleted_count": deleted_count}
-        else:
-            add_operation_log("备份管理", f"❌ 清理过期备份失败，错误:{msg}", "error")
-            raise HTTPException(status_code=500, detail=msg)
+        import backup_service as _bs
+        return {"code": 200, "msg": _bs.delete_entry(str((payload or {}).get("id") or ""))}
     except Exception as e:
-        add_operation_log("备份管理", f"❌ 清理过期备份异常:{str(e)}", "error")
-        raise HTTPException(status_code=500, detail=f"清理备份失败: {str(e)}")
-
-def _full_backup_sync(root_path: str, backup_scope: str) -> tuple:
-    """【PERF-003 P1】全量备份同步实现:递归遍历磁盘 + 逐文件备份，属重 IO，必须经线程池调用。
-
-    参数:
-        root_path:    备份根目录（当前选中项目目录，或整个仓库目录）
-        backup_scope: 备份范围中文描述，仅用于写操作日志
-    返回:
-        (success_count, fail_count, skip_count) 三元组
-    说明:
-        · 本函数不抛 HTTPException（那是路由层职责），单文件异常按粒度吞掉并计入 fail_count；
-        · add_operation_log 纯同步（内部 _schedule_log_persist 用 threading.Timer 防抖，
-          不依赖事件循环），故可安全在线程池线程内调用，日志写入保留在此处。
-    """
-    # 过滤不需要备份的目录:复用统一剪枝器（点开头默认排除 + 虚拟环境变体指纹识别 + 动态隔离路径），
-    # 另加备份场景特有排除"上传文件夹"（用户上传的原始附件不纳入代码备份）；
-    # 剪枝后不再遍历 dist/.venv 等数万文件，备份速度大幅提升
-    # 二进制/大文件后缀黑名单（图片、视频、音频、压缩包、模型、临时文件）
-    blacklist_exts = {".tmp", ".log", ".pyc", ".zip", ".rar", ".7z", ".gz", ".tar", ".gguf", ".bin",
-                      ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".svg", ".ico",
-                      ".mp4", ".avi", ".mov", ".mkv", ".flv", ".wmv", ".webm",
-                      ".mp3", ".wav", ".flac", ".aac", ".ogg",
-                      ".exe", ".dll", ".so", ".dylib", ".iso", ".dmg", ".pkg",
-                      ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"}
-    MAX_BACKUP_FILE_SIZE = 20 * 1024 * 1024  # 单文件最大备份20MB，超过自动跳过
-
-    success_count = 0
-    fail_count = 0
-    skip_count = 0
-    # 递归遍历所有文件
-    for root, dirs, files in os.walk(root_path):
-        # 复用统一剪枝器:点开头默认排除 + 虚拟环境变体指纹识别 + 动态隔离路径
-        file_filter_config.prune_walk_dirs(dirs, root)
-        dirs[:] = [d for d in dirs if d not in {"上传文件夹"}]
-        for file in files:
-            ext = os.path.splitext(file)[1].lower()
-            file_path = os.path.join(root, file)
-            # 跳过文件夹
-            if not os.path.isfile(file_path):
-                continue
-            # 规则1:后缀在黑名单内直接跳过
-            if ext in blacklist_exts:
-                skip_count += 1
-                continue
-            # 规则2:仅备份支持编辑的文本/代码文件，彻底排除二进制文件
-            if ext not in SUPPORTED_FILE_TYPES:
-                skip_count += 1
-                continue
-            # 规则3:超过20MB的大文件自动跳过
-            try:
-                file_size = os.path.getsize(file_path)
-                if file_size > MAX_BACKUP_FILE_SIZE:
-                    skip_count += 1
-                    continue
-            except Exception:
-                skip_count += 1
-                continue
-            try:
-                # 调用智能文件编辑器的公开备份方法
-                success, _ = intelligent_file_editor.backup_single_file(file_path)
-                if success:
-                    success_count += 1
-                else:
-                    fail_count += 1
-            except Exception:
-                fail_count += 1
-                continue
-
-    log_content = f"✅ 全量备份完成，范围:{backup_scope}，成功备份{success_count}个文件，失败{fail_count}个，跳过{skip_count}个非文本/大文件"
-    add_operation_log("备份管理", log_content)
-    return success_count, fail_count, skip_count
+        raise HTTPException(status_code=500, detail=f"删除失败: {e}")
 
 
-@app.post("/api/backup/full")
-async def full_backup():
-    """全量备份所有项目文件（当前选中项目/全仓库）
-
-    【PERF-003 P1】原实现在事件循环内递归遍历 + 逐文件备份，同步阻塞导致整页卡死；
-    现抽成同步函数 _full_backup_sync 并投递默认线程池，事件循环全程可响应。
-    """
+@app.post("/api/backup2/cleanup")
+async def backup2_cleanup(payload: dict = None):
     try:
-        # 判断备份范围:有选中项目则备份当前项目，否则备份整个仓库
-        if CURRENT_PROJECT["project_root"]:
-            root_path = CURRENT_PROJECT["project_root"]
-            backup_scope = f"当前项目【{CURRENT_PROJECT['project_name']}】"
-        else:
-            root_path = REPOSITORY_PATH
-            backup_scope = "整个仓库"
-
-        # 重 IO 投递线程池；操作日志已在同步函数内写入，此处不再重复写
-        success_count, fail_count, skip_count = await asyncio.to_thread(
-            _full_backup_sync, root_path, backup_scope
-        )
-        log_content = f"✅ 全量备份完成，范围:{backup_scope}，成功备份{success_count}个文件，失败{fail_count}个，跳过{skip_count}个非文本/大文件"
-        return {
-            "code": 200,
-            "msg": log_content,
-            "success_count": success_count,
-            "fail_count": fail_count,
-            "skip_count": skip_count
-        }
+        import backup_service as _bs
+        days = int((payload or {}).get("days") or 30)
+        return {"code": 200, "msg": _bs.cleanup(days)}
     except Exception as e:
-        err_msg = f"❌ 全量备份异常:{str(e)}"
-        add_operation_log("备份管理", err_msg, "error")
-        raise HTTPException(status_code=500, detail=err_msg)
-# -------------------------- 操作日志接口 --------------------------
+        raise HTTPException(status_code=500, detail=f"清理失败: {e}")
+
+
+@app.post("/api/backup2/git_commit")
+async def backup2_git_commit(payload: dict = None):
+    try:
+        import backup_service as _bs
+        root = CURRENT_PROJECT.get("project_root") or REPOSITORY_PATH
+        msg = str((payload or {}).get("message") or "[AI-GZT] 手动快照")
+        return {"code": 200, "msg": _bs.git_commit(root, msg)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Git 快照失败: {e}")
+
+
+@app.get("/api/backup2/git_status")
+async def backup2_git_status():
+    try:
+        import backup_service as _bs
+        root = CURRENT_PROJECT.get("project_root") or REPOSITORY_PATH
+        return {"code": 200, "data": _bs.git_status(root)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取 Git 状态失败: {e}")
+
+
 @app.get("/api/log/list")
 async def get_operation_log(keyword: str = "", page: int = 1, page_size: int = 50, last_id: int = 0):
     """分页获取操作日志列表，支持关键词搜索、增量拉取"""

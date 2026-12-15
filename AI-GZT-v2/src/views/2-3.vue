@@ -84,6 +84,22 @@
           </div>
           <p style="font-size: 12px; color: #999; margin-top: 6px;">不勾选或全部清空 = 全量注入所有插件（默认行为）</p>
         </div>
+        <!-- 已启用工具：不勾选/清空 = 全部启用（后端口径） -->
+        <div style="margin-top: 12px;">
+          <p style="font-size: 14px; color: #333; margin-bottom: 8px;">已启用工具</p>
+          <div style="display: flex; gap: 8px; margin-bottom: 8px;">
+            <button type="button" @click="handleSelectAllTools" style="padding: 4px 12px; font-size: 13px; cursor: pointer;">全选</button>
+            <button type="button" @click="handleClearTools" style="padding: 4px 12px; font-size: 13px; cursor: pointer;">清空</button>
+          </div>
+          <div style="display: flex; flex-wrap: wrap; gap: 12px; max-height: 150px; overflow: auto;">
+            <label v-for="t in toolList" :key="t.name" style="display: flex; align-items: center; gap: 4px; font-size: 13px; cursor: pointer;">
+              <input type="checkbox" :value="t.name" v-model="form.enabled_tools" />
+              <span>{{ t.name }}</span>
+            </label>
+            <p v-if="!toolList.length" style="font-size: 13px; color: #999;">加载中…</p>
+          </div>
+          <p style="font-size: 12px; color: #999; margin-top: 6px;">不勾选或全部清空 = 启用全部工具（推荐默认）</p>
+        </div>
       </div>
     </div>
   </div>
@@ -111,6 +127,7 @@ const SLOT = 3
 /** 表单数据（字段与 ModelConfig 逐一对齐，默认值取自 models_config.json 结构） */
 const form = reactive<ModelConfig & { enabled_plugins: string[] }>({
   slot: SLOT,
+  enabled_tools: [],
   api_url: '',
   model_name: '',
   api_key: '',
@@ -132,6 +149,9 @@ const form = reactive<ModelConfig & { enabled_plugins: string[] }>({
 
 /** 已注册插件列表（/api/plugin/list 返回，供勾选；失败静默降级为空数组） */
 const pluginList = ref<Array<{ plugin_id: string; name?: string }>>([])
+const toolList = ref<Array<{ name: string; group?: string; desc?: string }>>([])
+function handleSelectAllTools() { form.enabled_tools = toolList.value.map((t) => t.name) }
+function handleClearTools() { form.enabled_tools = [] }
 
 /** 全选所有已注册插件 */
 function handleSelectAllPlugins() {
@@ -160,6 +180,11 @@ onMounted(async () => {
   try {
     const res: any = await get('/api/plugin/list')
     pluginList.value = Array.isArray(res?.installed) ? res.installed : []
+    try {
+      const tr = await fetch('/api/tools/list')
+      const tj = await tr.json()
+      toolList.value = Array.isArray(tj?.data) ? tj.data : []
+    } catch (e) { console.error('加载工具清单失败', e) }
   } catch (err) {
     console.error('加载插件列表失败:', err)
   }

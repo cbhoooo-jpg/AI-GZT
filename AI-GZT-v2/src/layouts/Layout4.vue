@@ -11,9 +11,9 @@
         <span class="box-span-cr64v"></span>
         <span class="box-span-31c2k">系统配置</span>
         <button class="box-button-v14cc" type="button" @click="goPage4()" :class="{ 'lc-nav-active': route.path === '/4' }">安全-存储</button>
-        <button class="box-button-zdo16" type="button" @click="goPage14()" :class="{ 'lc-nav-active': route.path === '/1-4' }">记忆召回</button>
+        <button class="box-button-zdo16" type="button" @click="goPage14()" :class="{ 'lc-nav-active': route.path === '/1-4' }">工具管理</button>
         <button class="box-button-o3fep" type="button" @click="goPage24()" :class="{ 'lc-nav-active': route.path === '/2-4' }">界面主题</button>
-        <button class="box-button-jjl4j" type="button" @click="goPage34()" :class="{ 'lc-nav-active': route.path === '/3-4' }">工具输出与任务防中断</button>
+        <button class="box-button-jjl4j" type="button" @click="goPage34()" :class="{ 'lc-nav-active': route.path === '/3-4' }">工具与运行环境</button>
       </div>
       <div class="box-div-xvg97"><slot /></div>
     </div>

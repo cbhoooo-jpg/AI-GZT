@@ -58,6 +58,16 @@ _TEST_FILES = [
     "tests/test_dsml_parse.py",
     "tests/test_stage1_tools.py",
     "tests/test_protocol_guard.py",
+    "tests/test_tool_registry.py",
+    "tests/test_mcp_store.py",
+    "tests/test_recipes.py",
+    "tests/test_web_tools.py",
+    "tests/test_mainline_ensure.py",
+    "tests/test_mainline_dispatch.py",
+    "tests/test_schedule_tools.py",
+    "tests/test_task_reports.py",
+    "tests/test_backup_service.py",
+    "tests/test_verify_backup.py",
     "tests/test_task_tools.py",
     "tests/test_no_echo_pollution.py",
     "tests/test_no_sync_rag.py",
@@ -227,6 +237,11 @@ hidden_imports = [
     'media_reader',         # 媒体读取核心模块（阶段B新增:api_server/orchestrator函数内延迟import，显式登记不依赖自动扫描，漏登记则打包版读图/读视频必崩）
     'task_card',            # 【B1】任务单协议（api_server 顶层 import，显式登记不依赖自动扫描）
     'orch_metrics',         # 【B0】编排度量（orchestrator 顶层 import，显式登记不依赖自动扫描）
+    'tool_registry',        # 工具注册表（P0）
+    'mcp_client',           # MCP 客户端（P1）
+    'mcp_manager',          # MCP 持久会话
+    'mcp_store', 'mcp_tools', 'tool_recipes', 'desktop_tools', 'mainline_ensure', 'schedule_tools', 'task_reports', 'backup_service', 'debug_tools', 'uiautomation', 'comtypes',
+    'mcp', 'mcp.client.stdio', 'mcp.server.mcpserver',
     'cache_diag',
     'usage_stats',
     'context_builder',

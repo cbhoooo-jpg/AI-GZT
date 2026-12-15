@@ -161,3 +161,14 @@ version.txt
 项目文档/提示词设计/角色能力库.md
 项目文档/提示词设计/手册草稿/
 项目文档/提示词设计/手册/主控作业手册.md
+
+# ===== 非项目必须的测试/诊断脚本（本地保留，不提交）=====
+tests/cache_diag_report.py
+tests/smoke_e2e.py
+tests/verify_quality_report.py
+tests/mcp_echo_server.py
+
+# MCP 与配方运行时配置（本机数据，不进仓库）
+mcp_servers.json
+tool_recipes.json
+项目文档/提示词设计/工具适配层方案.md

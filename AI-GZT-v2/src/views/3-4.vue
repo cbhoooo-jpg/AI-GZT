@@ -9,130 +9,72 @@
   <div class="box-div-zvafx">
     <div class="box-div-y2o29">
       <div class="box-div-8j9ko">
-        <div class="box-div-lfnhv">
-          <h2 class="box-h2-3af74">工具输出与任务防中断</h2>
-          <!-- 保存结果页内提示（非阻塞，替代 alert；成功绿/失败红，2 秒自动消失） -->
-          <div style="display: flex; align-items: center; gap: 12px;">
-            <p v-if="saveMsg" class="box-p-savemsg" :style="{ color: saveErr ? '#f53f3f' : '#00b42a' }">{{ saveMsg }}</p>
-            <button class="box-button-pv1yq" type="submit" @click="saveConfig">保存配置</button>
+                <div class="box-div-3mfbf">
+          <h2 class="box-h2-3af74">向量环境检索检测</h2>
+        </div>
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">运行模式</p>
+          <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 12px;">
+            <span :style="{ padding: '4px 12px', borderRadius: '4px', fontSize: '13px', color: '#ffffff', backgroundColor: vectorEnv.current_mode === 'full' ? '#67C23A' : '#E6A23C' }">
+              {{ vectorEnv.current_mode === 'full' ? '✅ 完整模式' : '⚠️ 降级模式' }}
+            </span>
+            <span style="color: #606266; font-size: 14px;">Python版本: {{ vectorEnv.python_version }}</span>
           </div>
         </div>
-        <div class="box-div-n3xpg">
-          <p class="box-p-ylqpr">入口超长截断</p>
-          <div
-            class="box-div-q2dx2"
-            @click="config.tool_output.truncate_enabled = !config.tool_output.truncate_enabled"
-            :style="{ justifyContent: config.tool_output.truncate_enabled ? 'flex-end' : 'flex-start', backgroundColor: config.tool_output.truncate_enabled ? 'var(--primary)' : '#c9cdd4' }"
-          >
-            <div class="box-div-7rfq7"></div>
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">依赖状态</p>
+          <div style="display: flex; gap: 12px; flex-wrap: wrap;">
+            <span :style="{ padding: '2px 10px', borderRadius: '4px', fontSize: '12px', color: '#ffffff', backgroundColor: vectorEnv.torch_installed ? '#67C23A' : '#F56C6C' }">
+              torch {{ vectorEnv.torch_installed ? '已安装' : '未安装' }}
+            </span>
+            <span :style="{ padding: '2px 10px', borderRadius: '4px', fontSize: '12px', color: '#ffffff', backgroundColor: vectorEnv.sentence_transformers_installed ? '#67C23A' : '#F56C6C' }">
+              sentence_transformers {{ vectorEnv.sentence_transformers_installed ? '已安装' : '未安装' }}
+            </span>
+            <span :style="{ padding: '2px 10px', borderRadius: '4px', fontSize: '12px', color: '#ffffff', backgroundColor: vectorEnv.transformers_installed ? '#67C23A' : '#F56C6C' }">
+              transformers {{ vectorEnv.transformers_installed ? '已安装' : '未安装' }}
+            </span>
           </div>
-          <p class="box-p-11gcg">单条工具输出超过触发阈值时，按整行保留头部+尾部、中间部分落盘并替换为指针</p>
         </div>
-        <div class="box-div-013ky">
-          <p class="box-p-1lu9i">截断触发阈值</p>
-          <input class="box-input-eygjy" type="text" placeholder="请输入内容" v-model.number="config.tool_output.trigger_chars" />
-          <p class="box-p-b3dih">单条输出字符数超过该值才触发头尾截断，默认120000</p>
-        </div>
-        <div class="box-div-ix909">
-          <p class="box-p-hqfrg">头部保留字符</p>
-          <input class="box-input-w9964" type="text" placeholder="请输入内容" v-model.number="config.tool_output.head_chars" />
-          <p class="box-p-jcv0m">尾部保留字符</p>
-          <input class="box-input-c2bcj" type="text" placeholder="请输入内容" v-model.number="config.tool_output.tail_chars" />
-        </div>
-        <div class="box-div-kei8g">
-          <p class="box-p-s0kyv">超长内容落盘</p>
-          <div
-            class="box-div-bri10"
-            @click="config.tool_output.save_to_disk = !config.tool_output.save_to_disk"
-            :style="{ justifyContent: config.tool_output.save_to_disk ? 'flex-end' : 'flex-start', backgroundColor: config.tool_output.save_to_disk ? 'var(--primary)' : '#c9cdd4' }"
-          >
-            <div class="box-div-j1t3q"></div>
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">状态说明</p>
+          <div style="flex: 1; min-width: 0;">
+            <div v-if="vectorEnv.current_mode === 'full'" style="color: #67C23A; font-size: 14px;">
+              ✅ 向量检索功能已启用，记忆检索开启，RAG功能开启
+            </div>
+            <div v-else-if="!vectorEnv.torch_installed || !vectorEnv.sentence_transformers_installed || !vectorEnv.transformers_installed" style="color: #e6a23c; font-size: 14px;">
+              ⚠️ 向量检索功能已禁用，当前仅保留元数据记忆。请安装以下依赖以启用完整模式:
+              <div style="margin-top: 8px; padding: 8px; background-color: #fdf6ec; border-radius: 4px;">
+                <div>1. 安装Python 3.11 (需与程序内置版本一致)</div>
+                <div>2. 找到安装文件中的(Python和依赖安装.bat)文件双击运行会自动安装Python 3.11和相关依赖</div>
+                <div>3. 安装完成后重启程序</div>
+              </div>
+            </div>
+            <div v-else-if="!vectorEnv.model_installed" style="color: #e6a23c; font-size: 14px;">
+              ⚠️ 向量检索功能已禁用，当前仅保留元数据记忆。依赖已安装，但未检测到本地中文语义向量模型文件。
+              <div style="margin-top: 8px; padding: 8px; background-color: #fdf6ec; border-radius: 4px;">
+                <div>1. 下载中文语义向量模型 gte-small-zh（含 pytorch_model.bin 等文件）</div>
+                <div>2. 将模型文件放入程序目录下的 gte-small-zh 文件夹中</div>
+                <div>3. 点击"重新检测"后关闭工作台重新启动后即可启用完整模式</div>
+              </div>
+            </div>
+            <div v-else style="color: #e6a23c; font-size: 14px;">
+              ⚠️ 向量检索功能已禁用，当前仅保留元数据记忆。依赖与模型文件均已就绪，但模型加载失败，请查看日志后重启程序。
+            </div>
           </div>
-          <p class="box-p-21e60">截断的中段与完整输出写入本地目录，对话中仅保留指针，需要时可按路径取回</p>
         </div>
-        <div class="box-div-f1zer">
-          <p class="box-p-1zhpo">落盘目录名称</p>
-          <input class="box-input-fnym2" type="text" placeholder="请输入内容" v-model="config.tool_output.output_dir_name" />
-          <p class="box-p-yl27h">落盘目录名（相对项目根目录），默认tool_outputs</p>
-        </div>
-        <div class="box-div-b9jeb">
-          <p class="box-p-n6tdd">落盘文件上限</p>
-          <input class="box-input-2jcdw" type="text" placeholder="请输入内容" v-model.number="config.tool_output.max_saved_files" />
-          <p class="box-p-1022p">命令超时(秒)</p>
-          <input class="box-input-g5upg" type="text" placeholder="请输入内容" v-model.number="config.tool_output.exec_cmd_timeout" />
-        </div>
-        <div class="box-div-3ruz2">
-          <p class="box-p-qz871">跨轮老化归档</p>
-          <div
-            class="box-div-93amg"
-            @click="config.tool_output.aging_enabled = !config.tool_output.aging_enabled"
-            :style="{ justifyContent: config.tool_output.aging_enabled ? 'flex-end' : 'flex-start', backgroundColor: config.tool_output.aging_enabled ? 'var(--primary)' : '#c9cdd4' }"
-          >
-            <div class="box-div-x4bug"></div>
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">检索模型（gte-small-zh）</p>
+          <div style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px;">
+            <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 12px;">
+              <button class="box-button-pv1yq" type="button" @click="checkVectorEnv" :disabled="vectorEnvLoading" style="white-space: nowrap; flex-shrink: 0;">{{ vectorEnvLoading ? '检测中…' : '重新检测' }}</button>
+              <button class="box-button-pv1yq" type="button" style="white-space: nowrap; flex-shrink: 0;" :disabled="gteBusy || gteInstalled || gteDownloading" @click="handleGteDownload">{{ gteInstalled ? '已安装' : (gteDownloading ? '下载中' : '下载') }}</button>
+              <span style="margin-left: auto; font-size: 13px; color: #86909c; line-height: 1.6; white-space: nowrap;">{{ gteInstalled ? '已就位（约 ' + gteSizeText + '）' : (gteDownloading ? '下载中（' + gteProgress + '%）' : '未下载（约 ' + gteSizeText + '）') }}</span>
+            </div>
+            <div v-if="gteDownloading" style="width: 100%; height: 6px; background: #e5e6eb; border-radius: 3px; overflow: hidden;">
+              <div :style="{ width: gteProgress + '%', height: '100%', background: 'var(--primary)', transition: 'width 0.3s' }"></div>
+            </div>
+            <p v-if="gteMsg" :style="{ margin: '0', fontSize: '14px', color: gteErr ? '#f53f3f' : '#00b42a' }">{{ gteMsg }}</p>
           </div>
-          <p class="box-p-hqhlb">最近若干代对话的工具结果完整保留，更早的超长结果在总量超阈值时归档为"一行结论+落盘指针"，支撑长任务不中断</p>
-        </div>
-        <div class="box-div-8q9i7">
-          <p class="box-p-957mn">完整保留轮数</p>
-          <input class="box-input-bc5fl" type="text" placeholder="请输入内容" v-model.number="config.tool_output.aging_keep_rounds" />
-          <p class="box-p-lxai1">最近多少代对话的工具消息始终完整保留、不老化，默认2轮</p>
-        </div>
-        <div class="box-div-9xxtb">
-          <p class="box-p-x6fww">老化触发阈值</p>
-          <input class="box-input-kth0x" type="text" placeholder="请输入内容" v-model.number="config.tool_output.aging_trigger_chars" />
-          <p class="box-p-4nldz">每轮文档归档上限</p>
-          <input class="box-input-qqtss" type="text" placeholder="请输入内容" v-model.number="config.tool_output.aging_max_per_round" />
-        </div>
-        <h2 class="box-h2-3af74">音频读取</h2>
-        <div class="box-div-9xxtb">
-          <p class="box-p-x6fww">读取音轨</p>
-          <div
-            class="box-div-93amg"
-            @click="config.tool_output.audio_enabled = !config.tool_output.audio_enabled"
-            :style="{ justifyContent: config.tool_output.audio_enabled ? 'flex-end' : 'flex-start', backgroundColor: config.tool_output.audio_enabled ? 'var(--primary)' : '#c9cdd4' }"
-          >
-            <div class="box-div-x4bug"></div>
-          </div>
-          <p class="box-p-hqhlb">关闭后不读取音轨，视频按纯画面处理</p>
-        </div>
-        <div class="box-div-9xxtb">
-          <p class="box-p-x6fww">采样率</p>
-          <input class="box-input-qqtss" type="text" placeholder="请输入内容" v-model.number="config.tool_output.audio_sample_rate" />
-          <p class="box-p-hqhlb">语音识别标准采样率，一般不用改</p>
-        </div>
-        <div class="box-div-9xxtb">
-          <p class="box-p-x6fww">声道</p>
-          <select class="box-input-qqtss" v-model.number="config.tool_output.audio_channels">
-            <option :value="1">单声道</option>
-            <option :value="2">立体声</option>
-          </select>
-          <p class="box-p-hqhlb">单声道即可，立体声无额外收益</p>
-        </div>
-        <div class="box-div-9xxtb">
-          <p class="box-p-x6fww">静音阈值(dB)</p>
-          <input class="box-input-qqtss" type="text" placeholder="请输入内容" v-model.number="config.tool_output.audio_silence_threshold" />
-          <p class="box-p-hqhlb">低于此音量判为静音，环境噪音大时调高（如 -25）</p>
-        </div>
-        <div class="box-div-9xxtb">
-          <p class="box-p-x6fww">最短静音(秒)</p>
-          <input class="box-input-qqtss" type="text" placeholder="请输入内容" v-model.number="config.tool_output.audio_silence_min_duration" />
-          <p class="box-p-hqhlb">连续静音超过此时长才算一段静音</p>
-        </div>
-        <div class="box-div-9xxtb">
-          <p class="box-p-x6fww">保留临时音频</p>
-          <div
-            class="box-div-93amg"
-            @click="config.tool_output.audio_keep_temp = !config.tool_output.audio_keep_temp"
-            :style="{ justifyContent: config.tool_output.audio_keep_temp ? 'flex-end' : 'flex-start', backgroundColor: config.tool_output.audio_keep_temp ? 'var(--primary)' : '#c9cdd4' }"
-          >
-            <div class="box-div-x4bug"></div>
-          </div>
-          <p class="box-p-hqhlb">开启后保留提取的音频文件，仅排查问题时用</p>
-        </div>
-        <div class="box-div-9xxtb">
-          <p class="box-p-x6fww">静止段抽帧间隔(秒)</p>
-          <input class="box-input-qqtss" type="text" placeholder="请输入内容" v-model.number="config.tool_output.audio_static_frame_interval" />
-          <p class="box-p-hqhlb">画面静止但有人讲解时的抽帧间隔；0=跟随帧率，1.0=每秒1帧</p>
         </div>
         <h2 class="box-h2-3af74">语音识别模型</h2>
         <!-- 状态行:与同页其他卡片同构（标签 134px + 内容），避免元素过多挤压按钮 -->
@@ -764,18 +706,216 @@ async function handleToolDownload(name: string) {
   }
 }
 
+// 向量检索环境状态（对齐旧前端 web_settings.html 的 vectorEnv，字段与 /api/memory/env_check 返回一一对应）
+const vectorEnv = ref<Record<string, any>>({
+  python_version: '',
+  python_matched: true,
+  torch_installed: false,
+  sentence_transformers_installed: false,
+  transformers_installed: false,
+  model_installed: false,
+  current_mode: 'degraded',
+})
+const vectorEnvLoading = ref(false)
+
+// 数组型参数编辑辅助:数字数组 <-> 逗号分隔字符串（前端可编辑，后端存数组）
+function numListToStr(arr: any): string {
+  return Array.isArray(arr) ? arr.join(',') : String(arr ?? '')
+}
+function strToNumList(str: any): number[] {
+  return String(str == null ? '' : str)
+    .split(',')
+    .map((x) => Number(x.trim()))
+    .filter((x) => !isNaN(x))
+}
+
+// 检测向量检索环境（对齐旧前端 web_settings.html 的 checkVectorEnv；该接口返回含 data 字段，统一封装 get() 正常解包）
+async function checkVectorEnv() {
+  vectorEnvLoading.value = true
+  try {
+    const data = await get<Record<string, any>>('/api/memory/env_check')
+    if (data) {
+      vectorEnv.value = { ...vectorEnv.value, ...data }
+    }
+  } catch (e) {
+    console.error('检测向量检索环境失败:', e)
+  } finally {
+    vectorEnvLoading.value = false
+  }
+}
+
+// ==================== 记忆检索模型按需下载（PACK-SLIM-001 阶段 D-2） ====================
+// 由配置页 3-4.vue 迁移至此:与「向量环境检索检测」合并展示，用户看完检测状态可直接下载。
+// 接口:GET /api/tools/status（后端返回全部工具，本页按 name==='gte-small-zh' 过滤，
+// 避免为 ffmpeg 白耗请求；配置页 3-4.vue 反向只查 ffmpeg） / POST /api/tools/download。
+// 字段与 asr_manager.status() 一致，统一走 @/api/request 的 get/post，不写裸 fetch。
+interface GteToolStatus {
+  name?: string
+  installed?: boolean
+  expected_size?: number
+  downloaded_bytes?: number
+  progress_percent?: number
+  downloading?: boolean
+  message?: string
+}
+
+/** 本页唯一关心的工具（另一个 ffmpeg 卡留在配置页 3-4.vue，两页各查各的） */
+const GTE_TOOL_NAME = 'gte-small-zh'
+
+const gteInstalled = ref(false)
+const gteDownloading = ref(false)
+const gteProgress = ref(0)
+const gteDownloadedBytes = ref(0)
+const gteSizeText = ref('未知大小')
+const gteMessage = ref('')
+/** 本次点击是否已发出（按钮防连点，与后端 downloading 是两个维度） */
+const gteBusy = ref(false)
+const gteMsg = ref('')
+const gteErr = ref(false)
+let gteMsgTimer: ReturnType<typeof setTimeout> | null = null
+let gtePollTimer: ReturnType<typeof setInterval> | null = null
+
+// 轮询双保护（与配置页 3-4.vue 完全一致）:
+// 后端下载失败会保留 .part 供续传 → downloading 恒为 true → 前端无限轮询、UI 永远「下载中」。
+/** 最大轮询次数（2 秒/次，300 次 ≈ 10 分钟） */
+const GTE_POLL_MAX_TIMES = 300
+/** 连续停滞阈值（已下载字节连续 5 次无增长，2 秒/次 = 10 秒） */
+const GTE_STALL_MAX_TIMES = 5
+let gtePollCount = 0
+/** 上一次已下载字节快照（-1 表示未建立基线，首轮不计入停滞） */
+let gteLastBytes = -1
+let gteStallCount = 0
+
+/** 字节转人类可读（与 3-4.vue 同口径） */
+function gteHumanSize(bytes?: number): string {
+  const n = Number(bytes || 0)
+  if (n <= 0) return '未知大小'
+  if (n >= 1024 * 1024 * 1024) return `${(n / 1024 / 1024 / 1024).toFixed(1)} GB`
+  return `${(n / 1024 / 1024).toFixed(1)} MB`
+}
+
+/** 页内提示，4 秒自动消失（沿用本页既有「页内文字」风格，不引 UI 库） */
+function showGteMsg(text: string, isErr: boolean) {
+  gteMsg.value = text
+  gteErr.value = isErr
+  if (gteMsgTimer) clearTimeout(gteMsgTimer)
+  gteMsgTimer = setTimeout(() => { gteMsg.value = '' }, 4000)
+}
+
+/** 查询一次状态（按工具名过滤，只取 gte-small-zh） */
+async function loadGteStatus() {
+  try {
+    const data = await get<{ tools?: GteToolStatus[] }>('/api/tools/status')
+    const list = (data && data.tools) || []
+    const s = list.find((x) => String(x.name || '') === GTE_TOOL_NAME)
+    if (s) {
+      gteInstalled.value = !!s.installed
+      gteDownloading.value = !!s.downloading
+      gteProgress.value = Number(s.progress_percent || 0)
+      gteDownloadedBytes.value = Number(s.downloaded_bytes || 0)
+      gteSizeText.value = gteHumanSize(s.expected_size)
+      gteMessage.value = String(s.message || '')
+    }
+    // 已就位或已不在下载态 → 停表并重置停滞基线，避免下次误判
+    if (gteInstalled.value || !gteDownloading.value) {
+      stopGtePolling()
+      gteStallCount = 0
+      gteLastBytes = -1
+    }
+  } catch (e) {
+    console.error('查询记忆检索模型状态失败:', e)
+    stopGtePolling()
+  }
+}
+
+/** 启动 2 秒/次轮询（下载耗时较长，2 秒足够，避免无谓请求） */
+function startGtePolling() {
+  if (gtePollTimer) clearInterval(gtePollTimer)
+  gtePollTimer = setInterval(async () => {
+    // 保护 1:最大轮询次数
+    gtePollCount += 1
+    if (gtePollCount > GTE_POLL_MAX_TIMES) {
+      stopGtePolling()
+      showGteMsg('下载状态查询超时（约 10 分钟），请刷新页面查看当前状态；若仍显示下载中，可点击「下载」按钮续传', true)
+      return
+    }
+    await loadGteStatus()
+    // 保护 2:进度停滞检测（仅在仍处下载态时生效）
+    if (gteInstalled.value || !gteDownloading.value) {
+      gteStallCount = 0
+      gteLastBytes = -1
+      return
+    }
+    const cur = Number(gteDownloadedBytes.value || 0)
+    if (gteLastBytes >= 0 && cur <= gteLastBytes) {
+      gteStallCount += 1
+    } else {
+      gteStallCount = 0
+    }
+    gteLastBytes = cur
+    if (gteStallCount >= GTE_STALL_MAX_TIMES) {
+      stopGtePolling()
+      showGteMsg('下载可能已中断（进度连续 10 秒无增长），可点击「下载」按钮续传，或刷新页面查看状态', true)
+    }
+  }, 2000)
+}
+
+/** 停止轮询（全部就位 / 页面卸载 / 查询异常时调用） */
+function stopGtePolling() {
+  if (gtePollTimer) {
+    clearInterval(gtePollTimer)
+    gtePollTimer = null
+  }
+}
+
+/** 触发下载:后端立即返回「已开始」态，真实进度靠轮询刷新 */
+async function handleGteDownload() {
+  if (gteInstalled.value) {
+    showGteMsg('记忆检索模型已安装，无需重复下载', true)
+    return
+  }
+  if (gteBusy.value || gteDownloading.value) return
+  gteBusy.value = true
+  try {
+    const started = await post<ToolStatus>('/api/tools/download', { name: GTE_TOOL_NAME })
+    showGteMsg('已开始下载记忆检索模型，请等待…', false)
+    // 首帧对齐:用返回值立刻把按钮切到「下载中」，避免用户以为点了没反应
+    if (started) {
+      gteDownloading.value = !!started.downloading
+      gteProgress.value = Number(started.progress_percent || 0)
+      gteMessage.value = String(started.message || gteMessage.value)
+    }
+    // 新一轮下载:清零计数与停滞基线，避免上一轮残留立即触发保护
+    gtePollCount = 0
+    gteStallCount = 0
+    gteLastBytes = -1
+    startGtePolling()
+  } catch (e) {
+    // 非 2xx（400 未知工具 / locked）由 request.ts 抛错，必须明确提示，不许静默
+    const msg = e instanceof Error ? e.message : String(e)
+    showGteMsg(`下载失败:${msg}`, true)
+  } finally {
+    gteBusy.value = false
+  }
+}
+
+
 onMounted(() => {
   loadConfig()
   // 页面加载时先查一次模型状态，把卡片初始化成真实状态（未下载 / 已下载 / 下载中）
   loadAsrStatus()
   // 阶段 D:按需下载组件同样在挂载时拉一次，避免首屏出现空卡片
   loadToolsStatus()
+  checkVectorEnv()
+  loadGteStatus()
 })
 
 onUnmounted(() => {
   // 离开页面必须清掉定时器，避免后台继续轮询造成无谓请求
   stopAsrPolling()
   stopToolsPolling()
+  stopGtePolling()
+  if (gteMsgTimer) clearTimeout(gteMsgTimer)
   if (asrMsgTimer) clearTimeout(asrMsgTimer)
   if (saveMsgTimer) clearTimeout(saveMsgTimer)
   if (toolMsgTimer) clearTimeout(toolMsgTimer)

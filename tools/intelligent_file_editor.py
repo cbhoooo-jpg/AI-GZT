@@ -337,6 +337,8 @@ class IntelligentFileEditor:
         return os.path.join(PROJECT_ROOT, file_path)
 
     def _backup_file(self, file_path: str, force: bool = False, bypass_switch: bool = False) -> bool:
+        # 旧备份系统已停用：生成统一由 backup_service 负责（历史备份仍可列表/恢复）
+        return False
         """修改前自动备份原文件
 
         force=True:跳过时间窗口去重（全量备份 / 恢复前保护 / 写入失败回滚必须强制留底）
@@ -734,21 +736,30 @@ class IntelligentFileEditor:
         except Exception as e:
             return False, f"执行操作失败：{str(e)}"
         
+        # 统一备份快照（修改前）
+        _backup_id = ""
+        try:
+            import backup_service as _bs_ed
+            _backup_id = _bs_ed.snapshot(abs_file_path, source="edit_file") or ""
+        except Exception:
+            _backup_id = ""
         # 写入新内容
         new_content = '\n'.join(original_lines)
         try:
             with open(abs_file_path, 'w', encoding='utf-8') as f:
                 f.write(new_content)
         except Exception as e:
-            # 写入失败自动回滚
-            if ENABLE_BACKUP:
-                # 写入失败回滚前必须强制留底:回滚紧接上一次成功备份，必落在窗口内
-                self._backup_file(abs_file_path, force=True)
+            # 写入失败直接回滚原内容（不依赖旧备份开关）
+            try:
                 with open(abs_file_path, 'w', encoding='utf-8') as f:
                     f.write(original_content)
-            return False, f"写入文件失败，已回滚：{str(e)}"
+                return False, f"写入文件失败，已回滚：{str(e)}"
+            except Exception as e2:
+                return False, f"写入文件失败且回滚失败：{str(e)} / {e2}"
         
-        return True, f"编辑成功，匹配相似度：{score:.2f}，已自动备份原文件"
+        if _backup_id:
+            return True, f"编辑成功，匹配相似度：{score:.2f}；修改前快照已写入统一备份（ID {_backup_id}，可在备份页恢复）"
+        return True, f"编辑成功，匹配相似度：{score:.2f}；统一备份未记录本次快照"
 
 # 全局单例，直接导入调用即可
 intelligent_file_editor = IntelligentFileEditor()
