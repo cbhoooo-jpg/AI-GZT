@@ -89,9 +89,18 @@ def summary(limit: int = 0) -> Dict[str, Any]:
             return {"total": 0}
         closed = sum(1 for r in rows if str(r.get("status") or "") == "已闭环")
         aborted = total - closed
-        vt = sum(int(r.get("verify_total") or 0) for r in rows)
-        vp = sum(int(r.get("verify_passed") or 0) for r in rows)
-        vf = sum(int(r.get("verify_failed") or 0) for r in rows)
+        vt = 0
+        vp = 0
+        vf = 0
+        vs = 0
+        for r in rows:
+            _t = int(r.get("verify_total") or 0)
+            _p = int(r.get("verify_passed") or 0)
+            _f = int(r.get("verify_failed") or 0)
+            _s = int(r.get("verify_skipped") or 0)
+            if not _s:
+                _s = max(0, _t - _p - _f)
+            vt += _t; vp += _p; vf += _f; vs += _s
         rework = sum(1 for r in rows if int(r.get("rework") or 0) > 0)
         pl = [int(r.get("payload_len") or 0) for r in rows if int(r.get("payload_len") or 0) > 0]
         wall = sum(int(r.get("wall_ms") or 0) for r in rows)
@@ -104,6 +113,7 @@ def summary(limit: int = 0) -> Dict[str, Any]:
             "verify_total": vt,
             "verify_passed": vp,
             "verify_failed": vf,
+            "verify_skipped": vs,
             "rework_tasks": rework,
             "rework_rate": round(rework * 100.0 / total, 1),
             "payload_avg": (sum(pl) // len(pl)) if pl else 0,

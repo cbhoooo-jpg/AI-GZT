@@ -61,12 +61,6 @@ export const routes = [
     meta: { title: '8' },
   },
   {
-    path: '/9',
-    name: '9',
-    component: () => import('@/views/9.vue'),
-    meta: { title: '9' },
-  },
-  {
     path: '/11',
     name: '11',
     component: () => import('@/views/11.vue'),
@@ -197,24 +191,6 @@ export const routes = [
     name: '25',
     component: () => import('@/views/2-5.vue'),
     meta: { title: '2' },
-  },
-  {
-    path: '/1-6',
-    name: '16',
-    component: () => import('@/views/1-6.vue'),
-    meta: { title: '1' },
-  },
-  {
-    path: '/2-6',
-    name: '26',
-    component: () => import('@/views/2-6.vue'),
-    meta: { title: '2' },
-  },
-  {
-    path: '/3-5',
-    name: '35',
-    component: () => import('@/views/3-5.vue'),
-    meta: { title: '3' },
   },
   {
     // 【FLOAT-002·P1】派单独立窗口专用页（由 main.py 新增 dispatch_window 加载）

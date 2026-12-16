@@ -447,23 +447,35 @@ def clipboard_read() -> str:
 
 
 def _screen_scale():
+    """返回虚拟屏幕的物理/逻辑比例和逻辑原点；兼容多显示器与 DPI 缩放。"""
     try:
         import mss, win32api
         with mss.mss() as sct:
             mon = sct.monitors[0]
             pw, ph = int(mon["width"]), int(mon["height"])
-        lw, lh = int(win32api.GetSystemMetrics(0)), int(win32api.GetSystemMetrics(1))
+        lw = int(win32api.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
+        lh = int(win32api.GetSystemMetrics(79))
+        lx = int(win32api.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+        ly = int(win32api.GetSystemMetrics(77))
         sx = lw / pw if pw else 1.0
         sy = lh / ph if ph else 1.0
-        return sx, sy, pw, ph, lw, lh
+        return sx, sy, pw, ph, lw, lh, lx, ly
     except Exception:
-        return 1.0, 1.0, 0, 0, 0, 0
+        return 1.0, 1.0, 0, 0, 0, 0, 0, 0
 
 
 def screen_info() -> str:
-    sx, sy, pw, ph, lw, lh = _screen_scale()
-    return (f"物理屏幕: {pw}x{ph}；逻辑屏幕: {lw}x{lh}；坐标缩放: x={sx:.3f}, y={sy:.3f}；"
-            f"screenshot 坐标按 physical，mouse_click 自动换算为 logical")
+    try:
+        import mss, win32api
+        with mss.mss() as sct:
+            mons = list(sct.monitors)
+        sx, sy, pw, ph, lw, lh, lx, ly = _screen_scale()
+        prim = mons[1] if len(mons) > 1 else (mons[0] if mons else {})
+        return (f"虚拟屏幕物理: {pw}x{ph}；虚拟屏幕逻辑: {lw}x{lh}（逻辑原点 {lx},{ly}）；"
+                f"缩放 x={sx:.3f}, y={sy:.3f}；显示器数={max(0, len(mons) - 1)}；"
+                f"主屏物理: {prim.get('width', '?')}x{prim.get('height', '?')}")
+    except Exception as e:
+        return f"❌ 读取屏幕信息失败: {e}"
 
 
 def mouse_click(x, y, button: str = "left", double: bool = False, raw: bool = False) -> str:
@@ -471,8 +483,8 @@ def mouse_click(x, y, button: str = "left", double: bool = False, raw: bool = Fa
         import win32api, win32con, time as _t
         px, py = int(x), int(y)
         if str(raw).lower() not in ("1", "true", "yes"):
-            sx, sy, *_ = _screen_scale()
-            px, py = int(round(px * sx)), int(round(py * sy))
+            sx, sy, _pw, _ph, _lw, _lh, lx, ly = _screen_scale()
+            px, py = int(round(lx + px * sx)), int(round(ly + py * sy))
         win32api.SetCursorPos((px, py))
         down, up = ((win32con.MOUSEEVENTF_LEFTDOWN, win32con.MOUSEEVENTF_LEFTUP)
                     if str(button).lower() != "right"

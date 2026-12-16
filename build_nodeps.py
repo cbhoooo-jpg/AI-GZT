@@ -14,6 +14,13 @@ import sys
 import re
 import dis
 
+# 尽早将控制台输出切到 UTF-8，避免 GBK 控制台 emoji 输出崩溃
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 # === Python dis.py Bug 兼容补丁 ===
 # Python 3.10.0 的 dis._get_const_info 在解析某些复杂字节码时会抛出 IndexError，
 # 导致 PyInstaller 依赖分析阶段崩溃。此补丁在发生越界时返回安全占位值，绕过该 Bug。
@@ -59,16 +66,22 @@ hidden_imports = [
     # 项目本地模块，确保所有本地代码被正确打包
     'memory_cache', 'rag_manager', 'api_server', 'llm_client',
     'tool_template_manager', 'auto_sync_monitor', 'ai_browser',
-    'screenshot_tool', 'project_manual_manager', 'scheduler_manager',
-    'file_filter_config',   # 文件扫描噪音过滤统一配置模块
-    'command_runner',       # 长命令后台任务机制P0:进程树命令执行器
-    'background_task_manager',  # 长命令后台任务机制P1:后台任务管理器
-    'ast_symbol_index',     # 符号定位器
+    'screenshot_tool', 'qt_screenshot', 'project_manual_manager', 'scheduler_manager',
+    'file_filter_config',   # 文件扫描噪音过滤统一配置模块（任务12新增，6处扫盘链路复用，显式声明确保打包收集）
+    'command_runner',       # 长命令后台任务机制P0:进程树命令执行器（api_server顶层import，显式登记不依赖自动扫描）
+    'background_task_manager',  # 长命令后台任务机制P1:后台任务管理器（api_server顶层import，显式登记不依赖自动扫描）
+    'ast_symbol_index',     # 符号定位器（api_server顶层import，AST静态解析符号名->文件+行号+签名+源码，显式登记不依赖自动扫描）
     'isolation_manager',    # 项目信息隔离核心模块（api_server顶层import并调用refresh_injection，显式登记不依赖自动扫描）
     'model_registry',       # 多模型客户端注册表（阶段3新增:api_server/llm_client函数内延迟import，显式登记不依赖自动扫描，漏登记打包版必崩）
     'orchestrator',         # 任务编排器（阶段4新增:api_server函数内延迟import，显式登记不依赖自动扫描，漏登记打包版必崩）
-    'task_card',            # 【B1】任务单协议（api_server 顶层 import）
-    'orch_metrics',         # 【B0】编排度量（orchestrator 顶层 import）
+    'media_reader',         # 媒体读取核心模块（阶段B新增:api_server/orchestrator函数内延迟import，显式登记不依赖自动扫描，漏登记则打包版读图/读视频必崩）
+    'task_card',            # 【B1】任务单协议（api_server 顶层 import，显式登记不依赖自动扫描）
+    'orch_metrics',         # 【B0】编排度量（orchestrator 顶层 import，显式登记不依赖自动扫描）
+    'tool_registry',        # 工具注册表（P0）
+    'mcp_client',           # MCP 客户端（P1）
+    'mcp_manager',          # MCP 持久会话
+    'mcp_store', 'mcp_tools', 'tool_recipes', 'desktop_tools', 'mainline_ensure', 'schedule_tools', 'task_reports', 'backup_service', 'debug_tools', 'uiautomation', 'comtypes',
+    'mcp', 'mcp.client.stdio', 'mcp.server.mcpserver',
     'cache_diag',
     'usage_stats',
     'context_builder',
@@ -83,9 +96,8 @@ hidden_imports = [
     'system_notice',
     'base_tools',
     'prompt_sync',        # 提示词同步（启动时询问）          # 【基础工具】动态 import，显式登记       # 【系统通知队列】动态 import，显式登记      # 【压缩专线】动态 import，显式登记   # 【上下文压缩】动态 import，显式登记     # 【RAG 写队列】动态 import，显式登记         # 【统计清空】动态 import，显式登记   # 【交互打点】动态 import，显式登记       # 【派发门禁】动态 import，显式登记          # 【卡片链】动态 import，显式登记          # 【上下文账本】动态 import，显式登记     # 【上下文】动态 import，显式登记          # 【用量看板】动态 import，显式登记           # 【缓存诊断】动态 import，显式登记
-    'digest_box',           # 【B2】沉淀箱（函数内延迟 import）
+    'digest_box',           # 【B2】沉淀箱（orchestrator/api_server 函数内延迟 import）
     'verifier',             # 【B3】验收器（orchestrator 顶层 import）
-    'media_reader',         # 媒体读取核心模块（阶段B新增:api_server/orchestrator函数内延迟import，显式登记不依赖自动扫描，漏登记则打包版读图/读视频必崩）
     # === FastAPI/Starlette/Web服务依赖的标准库模块（因第三方库被exclude，静态分析无法识别，强制收集） ===
     'http', 'http.cookies', 'http.client', 'http.server',
     'email', 'email.mime', 'email.mime.multipart', 'email.mime.text',

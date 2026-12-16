@@ -20,7 +20,6 @@
       <button class="box-button-wr90q" type="button" @click="goPage11()" :class="{ 'lc-nav-active': route.path === '/11' }">统计看板</button>
         <button class="box-button-0ihym" type="button" @click="goPage7()" :class="{ 'lc-nav-active': route.path === '/7' }">任务</button>
         <button class="box-button-zjopk" type="button" @click="goPage8()" :class="{ 'lc-nav-active': route.path === '/8' }">插件</button>
-        <button class="box-button-e327z" type="button" @click="goPage9()" :class="{ 'lc-nav-active': route.path === '/9' }">记忆</button>
         <button class="box-button-71sid" type="button" @click="goPage10()" :class="{ 'lc-nav-active': route.path === '/10' }">关于</button>
         <div class="box-div-2uaow">
           <p class="box-p-4xtqa">版本V2.0</p>
@@ -74,10 +73,6 @@ function goPage7() {
 
 function goPage8() {
   router.push('/8')
-}
-
-function goPage9() {
-  router.push('/9')
 }
 
 function goPage10() {

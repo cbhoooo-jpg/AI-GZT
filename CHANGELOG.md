@@ -6,6 +6,19 @@
 
 ## [Unreleased]
 
+### 工具层与上下文（2026-12-16）
+
+- **统一消息账本**:主控与次级模型统一读写 `sessions/ledger/`；旧 `latest_chat_history_*` / `latest_secondary_history_*` 不再写入，旧文件首次读取时迁移为 `.migrated`；移除「记忆」导航、记忆管理/记忆文件/记忆召回页面
+- **移除旧向量记忆**:停止 `memory_cache.add_memory` 与记忆召回链路；`memory_meta.json` / `memory_index.faiss` 不再更新；向量环境检测仅保留 RAG 用途
+- **工具层**:工具注册表按槽位启用；MCP 持久会话（Playwright 等）；工具配方 `recipe__<name>`；`web_search` / `web_fetch`；桌面工具（窗口、键鼠、剪贴板、UIA、微信搜索、DPI 换算）；定时任务 AI 工具；只读调试工具（`log_tail` / `task_state_*` / `scheduler_status` / `system_health`）
+- **统一备份**:`.ai_backup/` 内容寻址快照 + 操作记录 + 默认开启的影子 Git；备份页支持恢复、删除、清理 30 天前、立即 Git 快照；旧 `/api/backup/*` 接口与旧备份列表/恢复逻辑退役
+- **定时任务**:到点任务进入主控当前会话队列，多个任务合并执行；结果写入 `定时任务报告/`，执行报告页支持今天/本周/本月/指定日期筛选、删除与清理 30 天前；程序关闭期间不执行
+- **上下文压缩**:token 估算按内容块区分文本/图片，图片按视觉 token 估算，不再把 base64 当文本；压缩后仍超阈值会继续裁剪最旧消息；修复 MCP 工具清单过期时阻塞事件循环
+- **稳定性**:主界面截图选区由 Tkinter 改为 Qt 原生实现（修复 Tcl 崩溃）；派单窗口拖动优先使用 Qt `startSystemMove`；文件选择框改用 Win32 原生对话框；增加 `crash_fatal.log` 崩溃栈记录
+- **统计看板**:编排度量增加「待人工」计数；重构统计页为统一外框卡片，标题/按钮对齐任务页
+- **打包**:修正 `requirements.txt` 依赖组合（MCP 1.30 等）；`build.py` 提前切换 UTF-8 输出并为测试子进程设置 UTF-8，修复一键打包 GBK 编码报错
+
+
 ### 安全
 
 - **SEC-01 收回监听面 + Host 校验**:`uvicorn` 默认改绑 `127.0.0.1`（原 `0.0.0.0` 使同网段任意设备可访问全部接口）；新增 `TrustedHostMiddleware` 白名单阻断 DNS rebinding；CORS 移除无效通配 `http://*.local`，改 `allow_origin_regex` 精确放行本机端口；新增配置 `server.allow_lan`（默认 false）与 `server.allowed_hosts`

@@ -22,7 +22,7 @@
 | --- | --- |
 | `main.py` / `api_server.py` | 程序入口、本地 FastAPI 服务与工具路由 |
 | `ai_browser.py` | PySide6 工作台外壳、内置浏览器与悬浮窗 |
-| `memory_cache.py` / `rag_manager.py` | 对话记忆、本地向量库与召回 |
+| `msg_ledger.py` / `context_compactor_tokens.py` / `rag_manager.py` | 主控/次级消息账本、上下文压缩与 RAG 检索 |
 | `llm_client.py` | 多厂商大模型客户端 |
 | `plugins/` | 插件目录，每个插件一个子文件夹（`main.py` + `plugin.json`） |
 | `plugin_templates/` | 三类官方插件模板（AIGC 生成 / 信息采集 / 本地操作） |
@@ -40,7 +40,7 @@
 1. Fork 仓库并新建分支，分支名建议 `feat/xxx`、`fix/xxx`、`docs/xxx`；
 2. 提交信息建议使用简洁中文或 [Conventional Commits](https://www.conventionalcommits.org/) 前缀（如 `fix: 修复观测台快照序列化`）；
 3. 一个 PR 只解决一件事，并在描述中写明「改了什么、为什么、如何自测」；
-4. **请勿提交任何含密钥的本地配置**（`config.json`、`memory_config.json` 等已在 `.gitignore` 中忽略），涉及配置变更请同步修改 `config.example.json`；
+4. **请勿提交任何含密钥的本地配置**（`config.json`、`models_config.json`、`mcp_servers.json`、`tool_recipes.json` 等已在 `.gitignore` 中忽略），涉及配置变更请同步修改 `models_config.example.json`；
 5. 提交前请自测:`python -m py_compile` 校验改动的 Python 文件，前端页面在浏览器中实际走一遍流程。
 
 ## 六、开发新插件（最常见的扩展方式）

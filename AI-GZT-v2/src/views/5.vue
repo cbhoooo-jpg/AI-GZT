@@ -2,7 +2,8 @@
 <template>
   <LayoutPageO0x2f>
     <div class="bk-page">
-      <div class="bk-card">
+      <div class="bk-body">
+        <div class="bk-card">
         <div class="bk-head">
           <h2 class="bk-title">文件备份管理</h2>
           <div class="bk-actions">
@@ -36,6 +37,7 @@
           </div>
           <div v-if="!entries.length" class="bk-empty">暂无备份记录</div>
         </div>
+      </div>
       </div>
     </div>
   </LayoutPageO0x2f>
@@ -102,20 +104,21 @@ onMounted(loadAll)
 </script>
 
 <style scoped>
-.bk-page { padding: 16px; }
-.bk-card { background: #fff; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,.1); padding: 16px; display: flex; flex-direction: column; gap: 12px; }
-.bk-head { display: flex; justify-content: space-between; align-items: center; }
-.bk-title { margin: 0; font-size: 22px; font-weight: 600; color: #1f2329; }
+.bk-page { display: flex; flex-direction: column; min-height: 0; flex: 1 1 0%; gap: 8px; }
+.bk-body { display: flex; flex-direction: column; min-height: 0; flex-grow: 1; }
+.bk-card { background: #fff; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,.1); padding: 16px; display: flex; flex-direction: column; gap: 12px; min-height: 40px; flex-grow: 1; box-sizing: border-box; overflow: hidden; }
+.bk-head { display: flex; justify-content: space-between; align-items: center; min-height: 40px; }
+.bk-title { margin: 0; font-size: 20px; font-weight: 600; line-height: 1.4; color: #1f2329; }
 .bk-actions { display: flex; gap: 8px; }
 .bk-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .bk-label { font-size: 14px; color: #4e5969; }
 .bk-input { height: 32px; border: 1px solid #c9cdd4; border-radius: 4px; padding: 0 8px; font-size: 14px; color: #1f2329; background: #fff; box-sizing: border-box; }
-.bk-btn { height: 32px; padding: 0 14px; border-radius: 4px; border: none; background: var(--primary); color: #fff; font-size: 14px; cursor: pointer; }
+.bk-btn { height: 32px; padding: 0 16px; border-radius: 4px; border: none; background: var(--primary); color: #fff; font-size: 14px; cursor: pointer; }
 .bk-btn-plain { background: #fff; color: #4e5969; border: 1px solid #c9cdd4; }
 .bk-btn-danger { background: #fff; color: #f53f3f; border: 1px solid #f53f3f; }
 .bk-git { margin-left: auto; font-size: 12px; color: #86909c; }
 .bk-msg { font-size: 13px; color: #4e5969; }
-.bk-list { display: flex; flex-direction: column; gap: 8px; max-height: 62vh; overflow: auto; }
+.bk-list { display: flex; flex-direction: column; gap: 8px; flex: 1; min-height: 0; overflow: auto; }
 .bk-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; border: 1px solid #e5e6eb; border-radius: 6px; padding: 10px; }
 .bk-item-main { min-width: 0; flex: 1; }
 .bk-path { font-size: 14px; color: #1f2329; word-break: break-all; }

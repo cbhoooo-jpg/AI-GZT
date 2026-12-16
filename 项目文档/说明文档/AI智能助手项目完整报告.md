@@ -9,37 +9,35 @@ AI智能助手是一款面向Windows平台的本地化AI生产力工具，采用
 | 首次发布时间 | 2026-07-19 |
 | 当前版本 | **V2.0** |
 | 支持平台 | Windows 10/11 64位 |
-| 核心技术栈 | Python 3.8+、PySide6、FastAPI、Vue3 + TypeScript + Vite（前端工作台:AI-GZT-v2，Vue ^3.4.0 / TS ^5.4.0 / Vite ^5.2.0） |
+| 核心技术栈 | Python 3.11、PySide6、FastAPI、Vue3 + TypeScript + Vite（前端工作台:AI-GZT-v2，Vue ^3.4.0 / TS ^5.4.0 / Vite ^5.2.0） |
 | 授权模式 | Apache 2.0 完全免费开源，无激活、无注册码、无功能限制 |
 
 ## 二、核心功能模块
-项目核心功能按职责划分为7个独立模块，模块间低耦合高内聚，所有模块均已完成V1.0版本开发:
+项目核心功能按职责划分，模块间低耦合高内聚；截至 2026-12，工具层、消息账本、统一备份与定时任务报告已纳入当前版本:
 
 | 模块名称 | 核心文件 | 功能描述 | 完成状态 |
 | --- | --- | --- | --- |
 | 桌面端外壳 | main.py、ai_browser.py、screenshot_tool.py | 提供系统托盘、悬浮窗、内置浏览器、全局截图等桌面原生能力 | ✅ 已完成 |
 | API服务层 | api_server.py | 基于FastAPI提供本地HTTP服务，支撑所有Web工作台接口、SSE实时推送、文件操作代理 | ✅ 已完成 |
-| AI能力层 | llm_client.py、memory_cache.py、rag_manager.py | 统一大模型调用、多会话向量记忆、代码RAG检索，支持本地/云端模型无缝切换 | ✅ 已完成 |
-| Web工作台 | AI-GZT-v2/src/views/*.vue（35个页面组件）、AI-GZT-v2/src/layouts/*.vue（6个布局组件）、src/api、src/router、main.ts、App.vue | 基于Vue3 + TypeScript + Vite构建的可视化操作界面，包含对话、文件管理、插件市场、系统设置等页面 | ✅ 已完成 |
+| AI能力层 | llm_client.py、rag_manager.py、msg_ledger.py、context_compactor_tokens.py | 统一大模型调用、RAG 检索、主控/次级消息账本与 token 压力压缩；旧向量记忆/记忆召回已移除 | ✅ 已完成 |
+| 工具层 | tool_registry.py、mcp_client.py、mcp_manager.py、tool_recipes.py、web_tools.py、desktop_tools.py、schedule_tools.py、backup_service.py、debug_tools.py | 原生工具按槽位启用、MCP 持久会话、工具配方、网络/桌面/定时/备份/调试工具 | ✅ 已完成 |
+| Web工作台 | AI-GZT-v2/src/views/*.vue（33个页面组件）、AI-GZT-v2/src/layouts/*.vue（5个布局组件）、src/api、src/router、main.ts、App.vue | 基于Vue3 + TypeScript + Vite构建的可视化操作界面，包含对话、工具管理、文件、插件市场、定时任务与报告、统一备份、统计看板、系统设置等页面；旧记忆页面已移除 | ✅ 已完成 |
 | 项目管理体系 | project_manual_manager.py、auto_sync_monitor.py | 自动维护项目手册、文件变动同步更新文档（仅正向），实现项目资产的自动归档与索引 | ✅ 已完成 |
 | 插件体系 | tool_template_manager.py、plugins/目录、AI-GZT-v2/src/views（插件市场页） | 第三方插件热加载、一键安装/卸载/启停、模板生成、插件市场；插件不随安装包内置，统一从插件市场按需安装，插件集为独立仓库（详见第七章） | ✅ 已完成 |
 | 系统工具 | scheduler_manager.py、build.py | 定时任务调度、安装包打包等配套工具链 | ✅ 已完成 |
 
 ## 三、官方插件清单
-插件市场提供8款官方插件，覆盖AIGC生成、信息采集、系统操作、文件处理、远程通道、知识管理六大类场景。**插件不随安装包内置，统一从插件市场按需安装；插件集为独立仓库「AI智能助手插件集」，活跃开发与BUG修复在该仓库进行（架构方案详见第七章）**:
+
+插件统一由插件市场按需安装，不随安装包内置；插件集为独立仓库「AI智能助手插件集」。当前主仓库实装/验证的官方插件如下：
 
 | 插件目录 | 插件名称 | 版本 | 所属分类 | 核心功能 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| file_converter | 文件格式转换 | 1.1.0 | 文件处理 | PNG/JPG/WebP/BMP/ICO/GIF图片互转，MD转Word/Excel，本地处理 | ✅ 市场可安装 |
-| image_generator | AI图片生成 | 1.1.0 | AIGC生成 | 豆包Seedream 3K/4K文生图/图生图/多图融合/多角度卡片 | ✅ 市场可安装 |
-| info_collector | AI助手网页功能操作 | 2.0.0 | 信息采集 | 联网搜索采集、网页操作、结构化报告自动保存本地 | ✅ 市场可安装 |
-| process_monitor | 本地进程监控 | 1.0.0 | 系统操作 | 后台进程监控，AI识别恶意程序分级处置，白名单管理 | ✅ 市场可安装 |
-| rag_enhance | RAG增强与本地知识库 | 1.2.0 | 知识管理 | 文件名毫秒搜索、Markdown知识库、网页剪藏、文档问答，100%本地 | ✅ 市场可安装 |
-| safe_file_editor | 文件编辑补充 | 1.0.0 | 文件处理 | 含参数关键词内容的防截断安全编辑，原生edit_file的补充插件 | ✅ 市场可安装 |
-| screen_recorder | 屏幕录制 | 1.1.0 | 系统操作 | 全屏/框选/指定显示器录制H.264 MP4，暂停续录、变速压缩、独立控制台 | ✅ 市场可安装 |
-| shipin_shengcheng | 视频生成 | 1.0.0 | AIGC生成 | 豆包Seedance文生视频/图生视频，本地素材自动上传TOS | ✅ 市场可安装 |
+| file_converter | 文件格式转换 | 1.1.0 | 文件处理 | PNG/JPG/WebP/BMP/ICO/GIF图片互转，MD转Word/Excel，本地处理 | ✅ 可用 |
+| process_monitor | 本地进程监控 | 1.0.0 | 系统操作 | 后台进程监控，白名单管理，风险进程处置 | ✅ 可用 |
+| safe_file_editor | 文件编辑补充 | 1.0.0 | 文件处理 | 含参数关键词内容的防截断安全编辑，原生 edit_file 的补充插件 | ✅ 可用 |
+| video_editor | 视频剪辑 | 1.0.0 | 文件处理 | 基于 ffmpeg 的裁剪、拼接、字幕、配音、音量与时长调整 | ✅ 可用 |
 
-> 插件安装/卸载/启停/配置全套接口在 api_server.py（/api/plugin/*），市场页为 Vue3 工作台页面（AI-GZT-v2/src/views），加载器为 tool_template_manager.py（运行时扫描 plugins/ 目录），开发模板在 plugin_templates/ 目录。插件统一由插件市场按需安装，不随安装包内置。
+> 旧信息采集插件已停用移除，联网搜索改由内置 `web_search` / `web_fetch` 工具提供。插件安装/卸载/启停/配置接口在 api_server.py（/api/plugin/*），市场页为 Vue3 工作台页面，加载器为 tool_template_manager.py（运行时扫描 plugins/ 目录），开发模板在 plugin_templates/ 目录。
 
 ## 四、当前开发进度
 按照V2.0版本迭代规划，当前各项任务进度如下:
@@ -62,6 +60,7 @@ AI智能助手是一款面向Windows平台的本地化AI生产力工具，采用
 | 工程架构调整 | 2026-09-15 | 插件拆分独立仓库:8款插件在主仓库冻结留档（commit c8155f6，.gitignore新增/plugins/整体忽略，已跟踪34个文件不受影响）；独立仓库「AI智能助手插件集」本地初始化（root-commit 7cf84ff，36文件，已通过密钥审计:凭证全部运行时注入、代码零硬编码）；项目手册多格式元数据提取架构升级（3eb94ff）。详见第七章 |
 | V1.1 增量 | 2026-09-21 | 插件改为插件市场按需安装（不再打包内置，build.py移除plugins项）；AST符号定位器上线（locate_symbol工具:符号名→文件+起止行号+签名+源码）；RAG长句检索修复；右键「运行」「RAG项目入库」上线 |
 | V2.0 | 2026-10-14 | 前端工作台升级 Vue3 + TypeScript + Vite；打包链路加固（全外置依赖版）；启动链路修复与依赖安装脚本；9 槽位免配置；次级@主控唤醒通道上线（唤醒去重 + 状态机瘦身）；工具块识别加固；内置工具补充 read_media / rag_search |
+| V2.0 工具层收尾 | 2026-12-16 | 统一主控/次级消息账本；旧向量记忆、记忆召回与记忆页面移除；工具层完善（工具注册、MCP/Playwright、配方、网络、桌面、定时任务 AI 工具、调试工具）；统一备份 `.ai_backup` + 影子 Git；定时任务报告；统计看板/编排度量；Qt 截图替换 Tkinter 选区 |
 
 ## 六、风险应对预案
 针对开发与运行过程中可能出现的风险，已提前制定对应应对方案:
@@ -70,7 +69,7 @@ AI智能助手是一款面向Windows平台的本地化AI生产力工具，采用
 | --- | --- | --- | --- |
 | 插件集仓库公开后泄露凭证（TOS AK/SK、企业微信CorpID/Secret、方舟api_key） | 高 | 公开前强制密钥审计（2026-09-15已审:三类高风险插件凭证全部走plugin_config运行时注入，TOS的AK/SK在主程序不在插件仓库，9个plugin.json的default无真实密钥）| ✅ 审计通过，仓库已经公开 |
 | 主仓库plugins清空后误执行git restore或误提交删除，破坏冻结快照 | 中 | /plugins/整体忽略规则只对未跟踪文件生效，已跟踪34个文件仍在git中；任何设备看到plugins目录为空属预期，严禁git restore、严禁git add -A提交删除；2026-09-21起插件不随包内置、统一走插件市场按需安装，不再需要打包前手动放回插件 | ✅ 已按市场安装口径解决 |
-| 提示词源码更新被本机旧配置覆盖（memory_config.json已保存fixed_recall时运行时以配置为准） | 中 | 2026-09-15已核实本机memory_config.json的slot2已含新第5条，无覆盖问题；其他设备同步后需在设置页核对/重置提示词 | ✅ 本机已核实 |
+| 旧提示词/记忆配置与当前口径不一致（models_config.json 为准，旧 memory_config 已停用） | 中 | 当前提示词以 models_config.json 为准；旧 memory_config 仅兼容保留，不再提供记忆召回配置；升级后可在模型配置页核对提示词 | ✅ 已按当前口径处理 |
 
 ## 七、插件独立仓库拆分架构（跨设备同步必读）
 

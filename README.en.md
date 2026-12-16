@@ -16,7 +16,7 @@
 
 AI Workbench is a **desktop-grade AI multi-model collaboration workbench** for Windows. It organizes multiple large language models into a "**1 main controller + 9 slots**" team: you describe a task in natural language, the main controller identifies which role should take it on, dispatches it to the matching slot, and decides whether to continue or submit until the task is closed.
 
-It also ships with a private RAG knowledge base, vector memory, a plugin system, a file repository, scheduled tasks, backup management and audit logs. All chat history, knowledge base data and configuration are stored on your machine by default; requests go directly from your machine to the model providers, with no relay and no data collection.
+It also ships with a private RAG knowledge base, a message ledger, a plugin system, a file repository, scheduled tasks, unified backups and audit logs. Chat context, knowledge base data and configuration are stored on your machine by default; requests go directly from your machine to the model providers, with no relay and no data collection.
 
 > 🥅 **Background**: built by a 1970s-born "goalkeeper" with zero coding background, driving AI with natural language. 100% of the code was written by AI; the human supplied requirements and did acceptance. Beginners can start right away — drop the source into the workbench repository and keep iterating with AI.
 
@@ -28,14 +28,16 @@ It also ships with a private RAG knowledge base, vector memory, a plugin system,
 - **Natural-language routing**: the main controller recognizes the target from the `@role` mention in a reply and routes the task to the matching slot automatically.
 - **Task flow decided by the main controller**: the main controller dispatches tasks, judges execution state and decides whether to continue or submit; the code never judges business completion on the model's behalf, and task state is pushed to the frontend in real time.
 - **Exception fallback**: the code only marks a task "aborted" on exceptions (interruption / truncation / timeout), preventing tasks from hanging forever.
-- **Session isolation & context compression**: the main session and per-task secondary sessions are physically isolated; persisted files are never truncated, with round markers and a fixed round window to control context length.
+- **Session isolation & ledger-based context**: the main controller and secondary models share a message ledger (`sessions/ledger/`) isolated by project and session; context is compacted under token pressure and persisted chat records are not truncated.
 
 ### Other Features
 
-- **Local & private first**: chat history, the RAG knowledge base, config files and keys are stored locally by default; the source code is open and auditable.
-- **Private RAG knowledge base + vector memory**: built-in Chinese vector retrieval for codebase indexing and chat-memory recall; degrades gracefully when dependencies are missing.
+- **Local & private first**: chat message ledger, the RAG knowledge base, config files and keys are stored locally by default; the source code is open and auditable.
+- **Private RAG knowledge base**: built-in Chinese vector retrieval for codebase indexing and document search; degrades gracefully when dependencies are missing.
+- **Unified tool layer**: native file/exec/verification/web/desktop/schedule/backup/debug tools can be enabled per slot; MCP services (Playwright, etc.) use persistent sessions; tool recipes turn repeated operations into reusable tools.
+- **Message ledger**: main and secondary contexts use the message ledger; the legacy vector memory store, memory recall and memory pages have been retired; RAG remains available.
 - **Plugin architecture**: a standardized tool-calling protocol with plugin support; plugins are downloaded on demand from the plugin marketplace (not bundled with the installer), and the community can extend freely.
-- **Desktop workbench**: PySide6 desktop app plus a web management UI with a built-in browser, file repository, scheduled tasks, backup management and audit logs.
+- **Desktop workbench**: PySide6 desktop app plus a web management UI with a built-in browser, file repository, scheduled tasks, unified backups, execution reports, usage dashboard and audit logs.
 - **Speech recognition (ASR)**: built-in speech recognition with on-demand model download and local inference.
 - **Download manager**: a general-purpose chunked download component with resume and hash verification.
 - **Packaging**: one-click PyInstaller + Inno Setup packaging; bundled-dependencies and fully-external-dependencies editions are provided.
@@ -57,7 +59,7 @@ It also ships with a private RAG knowledge base, vector memory, a plugin system,
 
 ![Operation logs](screenshots/08-operation-logs.png)
 
-**Scheduled tasks** — create scheduled tasks with Cron expressions so the AI can run scripts, collect information or back up files on time.
+**Scheduled tasks** — create one-time or daily/weekly/monthly/yearly tasks visually, or via the AI `schedule_task_*` tools; due tasks run in the main controller's session queue and write results to `定时任务报告/` (tasks do not run while the app is closed).
 
 ![Scheduled task](screenshots/09-scheduled-task.png)
 ## 4. Quick Start
@@ -100,7 +102,14 @@ AI智能助手/
 ├── model_registry.py        # 9-slot model client registry
 ├── llm_client.py            # Unified model calling client
 ├── rag_manager.py           # Private RAG knowledge base
-├── memory_cache.py          # Vector memory store
+├── msg_ledger.py            # Message ledger for the main controller and secondary models
+├── context_compactor_tokens.py # Token-pressure context compaction
+├── tool_registry.py         # Tool registry (per-slot enablement)
+├── mcp_client.py / mcp_manager.py # MCP persistent sessions and discovery
+├── tool_recipes.py          # Tool recipes (recipe__<name>)
+├── backup_service.py        # Unified .ai_backup + shadow Git
+├── schedule_tools.py        # AI scheduling tools
+├── desktop_tools.py         # Desktop / screenshot / WeChat tools
 ├── media_reader.py          # Media reading foundation
 ├── asr_engine.py            # Speech recognition inference
 ├── asr_manager.py           # ASR model file management
@@ -118,7 +127,6 @@ Configuration files live in the project root and can all be edited visually on t
 |---|---|
 | `config.json` | Server port, repository path, chat rounds, theme, RAG parameters, forbidden directories, etc. |
 | `models_config.json` | Definitions and runtime parameters for the 9 model slots (generated by copying `models_config.example.json`) |
-| `memory_config.json` | Memory recall parameters (top_k / threshold / MMR, etc.) |
 | `system_prompt_config.json` | System prompt switches and content |
 
 > `*.example.json` are sample templates shipped with the package; user configs are copied from them.
@@ -126,7 +134,7 @@ Configuration files live in the project root and can all be edited visually on t
 ## 7. FAQ
 
 - **SmartScreen blue prompt on first run**: normal for unsigned software — click **"More info" → "Run anyway"**.
-- **RAG / vector memory not working**: usually a missing vector dependency or vector model file; the installer bundles them, and source editions degrade gracefully without affecting other features.
+- **RAG not working**: usually a missing vector dependency or vector model file; the installer bundles them, and source editions degrade gracefully without affecting other features. Legacy memory pages and the vector memory store have been removed; chat context is managed by the message ledger.
 - **Video editing / format conversion unavailable**: they depend on `bin/ffmpeg.exe` / `ffprobe.exe`; the installer bundles them, and source editions require you to download and place them.
 
 ## 8. Changelog Summary

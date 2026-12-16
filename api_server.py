@@ -602,37 +602,22 @@ def save_global_history(query: str, response: str, rounds: int):
 # 次级模型 @主控 → 投递主控上下文（真送达主模型，而非只到前端）
 # 由 orchestrator 通过 set_main_injector 注入后回调调用（不反向 import，杜绝循环依赖）
 def append_main_context(text: str, sender: str = "") -> None:
-    """把次级消息追加到「当前项目」历史文件，主控下轮 load_global_history 即可读到"""
+    """次级/系统消息写入主控账本（不再写 latest_chat_history 旧记忆文件）。"""
     body = str(text or "").strip()
     if not body:
         return
-    history_file = get_project_history_file()
     try:
-        history = []
-        if os.path.exists(history_file):
-            with open(history_file, "r", encoding="utf-8") as f:
-                history = json.load(f)
-        if not isinstance(history, list):
-            history = []
-    except (json.JSONDecodeError, OSError, IOError):
-        history = []
-    sender_tag = f"来自{sender}|" if sender else ""
-    history.append({
-        "content": f"【{sender_tag}次级消息】{body}",
-        "timestamp": int(time.time() * 1000),
-    })
-    try:
-        rounds = memory_cache.config["history_context_rounds"]
-    except Exception:
-        rounds = 20
-    _lim2 = rounds
-    if len(history) > _lim2:
-        history = history[-_lim2:]
-    try:
-        with open(history_file, "w", encoding="utf-8") as f:
-            json.dump(history, f, ensure_ascii=False, indent=2)
-    except OSError as e:
-        print(f"[AI] 追加主控上下文失败: {e}")
+        import msg_ledger as _ml
+        proj = str((CURRENT_PROJECT or {}).get("project_name") or "default")
+        msgs = _ml.load(proj, "default")
+        tag = f"来自{sender}|" if sender else ""
+        msgs.append({"role": "system",
+                     "content": f"【{tag}次级消息】{body}",
+                     "timestamp": int(time.time() * 1000)})
+        _ml.save(proj, "default", msgs, max_chars=10 ** 9)
+    except Exception as _e:
+        print(f"[AI] 追加主控账本上下文失败: {_e}")
+
 
 # ========== 次级 @主控 唤醒主控模型（2026-10-13 新增；S1 走 /api/chat 主链路自调用）==========
 # 模块级端口变量:由 start_api_server 在运行时确定 use_port 后写入，供 wake_main 读取（不硬编码端口）
@@ -719,6 +704,18 @@ def _wake_merge_seconds() -> int:
         return max(1, min(60, int(v)))
     except Exception:
         return 5
+
+
+def _external_checkpoint(label: str) -> None:
+    """未知写入目标（MCP/插件）调用前的项目级影子 Git 检查点。"""
+    try:
+        import os as _os
+        import backup_service as _bs_cp
+        root = (CURRENT_PROJECT or {}).get("project_root") or REPOSITORY_PATH
+        if root and _os.path.isdir(root):
+            _bs_cp.git_commit(root, "[AI-GZT] " + str(label)[:120])
+    except Exception:
+        pass
 
 
 def _enqueue_scheduled_task(task: dict) -> None:
@@ -1297,7 +1294,7 @@ from llm_client import llm
 from main import memory_cache, TRAIN_SAMPLE_FILE, rag_manager
 from project_manual_manager import project_manual_manager
 # 导入全局截图工具
-from screenshot_tool import screenshot_tool
+from qt_screenshot import capture_selection as qt_capture_selection
 from pydantic import BaseModel
 # 导入智能文件编辑工具
 from tools.intelligent_file_editor import intelligent_file_editor
@@ -1581,9 +1578,20 @@ def _diag_stack_sampler():
     while True:
         try:
             _t.sleep(0.5)
-            frame = _sys._current_frames().get(_EVENT_LOOP_THREAD_ID)
-            if frame is not None:
-                _DIAG_STACK = "".join(traceback.format_stack(frame))[-2000:]
+            frames = _sys._current_frames()
+            tmap = {t.ident: t.name for t in threading.enumerate()}
+            parts = []
+            # 事件循环线程优先
+            order = [(_EVENT_LOOP_THREAD_ID, "event-loop")]
+            order += [(tid, tmap.get(tid, str(tid))) for tid in frames if tid != _EVENT_LOOP_THREAD_ID]
+            for tid, name in order[:12]:
+                fr = frames.get(tid)
+                if fr is None:
+                    continue
+                st = "".join(traceback.format_stack(fr))[-500:]
+                parts.append(f"[{name}] {st}")
+            if parts:
+                _DIAG_STACK = "\n".join(parts)[-3000:]
         except Exception:
             pass
 
@@ -1595,16 +1603,16 @@ async def _diag_lag_watch():
         await asyncio.sleep(0.25)
         _lag = _t.time() - _t0 - 0.25
         if _lag > 0.5:
-            _trace_sched(f"EVENT_LOOP_LAG {_lag:.2f}s stack={_DIAG_STACK.replace(chr(10), ' | ')[-800:]}")
+            _trace_sched(f"EVENT_LOOP_LAG {_lag:.2f}s stack={_DIAG_STACK.replace(chr(10), ' | ')[:1800]}")
 
 
 def _ensure_diag_watch():
     global _DIAG_LOOP, _DIAG_TASK, _DIAG_STACK, _EVENT_LOOP_THREAD_ID
     try:
         loop = asyncio.get_running_loop()
-        if _EVENT_LOOP_THREAD_ID == 0:
-            _EVENT_LOOP_THREAD_ID = threading.get_ident()
+        if not any(t.name == "diag-stack" and t.is_alive() for t in threading.enumerate()):
             threading.Thread(target=_diag_stack_sampler, daemon=True, name="diag-stack").start()
+        _EVENT_LOOP_THREAD_ID = threading.get_ident()
         if _DIAG_LOOP is not loop or _DIAG_TASK is None or _DIAG_TASK.done():
             _DIAG_LOOP = loop
             _DIAG_TASK = loop.create_task(_diag_lag_watch())
@@ -2602,8 +2610,16 @@ async def _chat_impl(req: ChatRequest):
     from model_registry import get_slot_config as _get_slot_cfg_hist
     _hist_slot_cfg = _get_slot_cfg_hist(int(getattr(req, "model_slot", 1) or 1)) or {}
     history_rounds = 10 ** 9  # 由压缩阈值控制，不再按轮数截断
-    session_history = memory_cache.get_session_history(req.session_id, rounds=history_rounds)
-    global_history = load_global_history(history_rounds)
+    try:
+        _ledger_cfg = (load_config().get("context") or {})
+    except Exception:
+        _ledger_cfg = {}
+    if bool(_ledger_cfg.get("ledger", True)):
+        session_history = []
+        global_history = []
+    else:
+        session_history = memory_cache.get_session_history(req.session_id, rounds=history_rounds)
+        global_history = load_global_history(history_rounds)
     # 合并去重：相同内容的历史只保留1份，按时间戳排序取最新的N轮
     all_history = session_history + global_history
     seen_content = set()
@@ -3929,7 +3945,16 @@ async def _chat_impl(req: ChatRequest):
                             try:
                                 import mcp_client as _mc2
                                 _mcp_args = func_call.get("parameters") or {}
+                                _low = _mcp_name.lower()
+                                _need_cp = any(k in _low for k in (
+                                    "write", "edit", "delete", "move", "copy", "upload",
+                                    "download", "save", "create", "remove", "rename",
+                                    "run_code", "evaluate", "install", "execute", "shell"))
+                                if _need_cp:
+                                    await asyncio.to_thread(_external_checkpoint, f"before {_mcp_name}")
                                 _mcp_res = await asyncio.to_thread(_mc2.call_tool, _mcp_name, _mcp_args)
+                                if _need_cp:
+                                    await asyncio.to_thread(_external_checkpoint, f"after {_mcp_name}")
                                 all_exec_results.append(f"🔧 MCP 结果（{_mcp_name}）:\n{_mcp_res}")
                             except Exception as _mcp_err:
                                 all_exec_results.append(f"❌ MCP 调用失败: {_mcp_err}")
@@ -4301,9 +4326,9 @@ async def _chat_impl(req: ChatRequest):
                                 add_file_operation_log("write", file_name, "fail", reason)
                                 continue
                             try:
-                                os.makedirs(os.path.dirname(write_path), exist_ok=True)
-                                with open(write_path, "w", encoding="utf-8") as f:
-                                    f.write(content)
+                                import base_tools as _bt_wf
+                                _bt_wf.write_text_file(write_path, content,
+                                                       func_call.get("parameters", {}).get("append", False))
                                 # 自动补全绝对路径返回
                                 write_abs_path = get_real_physical_path(write_path)
                                 exec_result = f"✅ 写入文件成功:{file_name}（绝对路径:{write_abs_path}）"
@@ -4597,7 +4622,13 @@ async def _chat_impl(req: ChatRequest):
                                     # 注入合并后的用户配置（默认配置+用户修改配置）到插件模块
                                     plugin_module.plugin_config = plugin_config["merged_config"]
                                     # 调用插件主函数，传入参数（封装为字典符合插件接口定义）
-                                    exec_result = plugin_module.run(func_call["parameters"])
+                                    _write_perm = any("write" in str(x).lower()
+                                                      for x in (plugin_config.get("permissions") or []))
+                                    if _write_perm:
+                                        await asyncio.to_thread(_external_checkpoint, f"before plugin {current_tool_name}")
+                                    exec_result = await asyncio.to_thread(plugin_module.run, func_call["parameters"])
+                                    if _write_perm:
+                                        await asyncio.to_thread(_external_checkpoint, f"after plugin {current_tool_name}")
                                     # 记录成功日志
                                     result_str = str(exec_result)
                                     success_log_content = f"✅ 执行插件【{plugin_config['name']}】成功，返回结果:{result_str[:200]}{'...' if len(result_str)>200 else ''}"
@@ -4985,7 +5016,7 @@ async def _chat_impl(req: ChatRequest):
         # （如 build_full_vector_index / 长文本写入）正持同一把锁，事件循环将同步死等 →
         # SSE 推不出去 → 页面切不动。改用 asyncio.to_thread 丢默认线程池，
         # 与 L1802 recall_memory 的既有写法保持一致（返回值未被使用，无需接住）。
-        await asyncio.to_thread(memory_cache.add_memory, content, tags=tags)
+        # 旧对话向量记忆已停用：上下文只使用 msg_ledger
     # 同步更新全局持久化历史，自动按配置轮数轮动（使用全局 history_context_rounds）
     from model_registry import get_slot_config as _get_slot_cfg_save
     _save_slot_cfg = _get_slot_cfg_save(int(getattr(req, "model_slot", 1) or 1)) or {}
@@ -4993,7 +5024,7 @@ async def _chat_impl(req: ChatRequest):
     # 【PERF-004 卡顿修复·方案A】原为裸同步调用:函数内部 load_global_history 读盘 +
     # json.dump 全量写盘，在事件循环线程执行会阻塞 SSE 推送与页面切换。
     # 改用 asyncio.to_thread 丢默认线程池（函数无返回值，无需接住）。
-    await asyncio.to_thread(save_global_history, req.query, final_structured, _save_hist_rounds)
+    # 旧全局历史已停用：上下文只使用 msg_ledger
 
     # 记忆落盘后推送"整轮真正结束"信号:前端收到memory_saved事件才熄灭能量条
     # add_memory在全部工具链完成后同步执行，是比ai_output/done更晚的业务终态；
@@ -6372,8 +6403,7 @@ async def manual_compact_sub(project: str = "", slot: int = 2):
         chunk_text = "\n".join(str(m.get("content") or "") for m in msgs[:comp])
         dig = _cc.summarize(int(slot), old, chunk_text, 5000)
         rest = msgs[comp:]
-        _om._atomic_write_json(_om.secondary_history_path(int(slot), proj),
-                               {"digest": dig, "messages": rest})
+        _om._save_secondary_state(int(slot), proj, rest, dig)
         print(f"[Compactor] 手动次级压缩：槽位{slot} {n} 条 → 压 {comp} 留 {keep}，摘要 {len(dig)} 字")
         return {"code": 200, "msg": "已压缩",
                 "data": {"slot": int(slot), "items": n, "compressed": comp,
@@ -9632,8 +9662,17 @@ async def get_manual_backup_list(manual_path: str):
 async def trigger_screenshot():
     """触发全局系统级截图，返回上传后的附件信息"""
     try:
-        # 把阻塞的截图逻辑放到独立线程池运行，不阻塞主线程
-        img = await asyncio.to_thread(screenshot_tool.capture_selection)
+        # 截图选区使用 Tk：必须调度回 GUI 主线程执行，禁止在 API 工作线程直接创建 Tk
+        _ui = None
+        try:
+            import sys as _sys_s
+            _main_mod = _sys_s.modules.get("main") or _sys_s.modules.get("__main__")
+            _ui = getattr(_main_mod, "ui_invoker", None)
+        except Exception:
+            _ui = None
+        if _ui is None:
+            return {"code": 500, "msg": "❌ 截图界面尚未就绪，请等待主窗口加载完成后重试"}
+        img = await asyncio.to_thread(_ui.call, qt_capture_selection)
         if not img:
             return {"code": 400, "msg": "❌ 用户取消了截图"}
         
@@ -9876,24 +9915,75 @@ async def chinese_to_pinyin(req: ChineseToPinyinRequest):
     result = re.sub(r'_+', '_', result).strip('_')
     return {"code": 200, "data": result}
 def select_path_dialog(select_dir: bool = False) -> str:
-    """弹出系统原生文件/文件夹选择对话框，返回选中的绝对路径，取消则返回空字符串"""
+    """系统原生文件/文件夹选择框（Win32 公共对话框，不依赖 Tcl/Tk，可在 API 线程调用）。"""
     try:
-        import tkinter as tk
-        from tkinter import filedialog
-        # 隐藏主窗口
-        root = tk.Tk()
-        root.withdraw()
-        # 置顶显示，避免被其他窗口遮挡
-        root.attributes('-topmost', True)
+        import ctypes
+        import ctypes.wintypes as wt
+        from ctypes import wintypes
+
+        ole32 = ctypes.windll.ole32
+        try:
+            ole32.OleInitialize(None)
+        except Exception:
+            pass
+
+        class BROWSEINFOW(ctypes.Structure):
+            _fields_ = [
+                ("hwndOwner", wintypes.HWND), ("pidlRoot", ctypes.c_void_p),
+                ("pszDisplayName", wintypes.LPWSTR), ("lpszTitle", wintypes.LPCWSTR),
+                ("ulFlags", wintypes.UINT), ("lpfn", ctypes.c_void_p),
+                ("lParam", wintypes.LPARAM), ("iImage", ctypes.c_int),
+            ]
+
+        class OPENFILENAMEW(ctypes.Structure):
+            _fields_ = [
+                ("lStructSize", wintypes.DWORD), ("hwndOwner", wintypes.HWND),
+                ("hInstance", ctypes.c_void_p), ("lpstrFilter", wintypes.LPCWSTR),
+                ("lpstrCustomFilter", wintypes.LPWSTR), ("nMaxCustFilter", wintypes.DWORD),
+                ("nFilterIndex", wintypes.DWORD), ("lpstrFile", wintypes.LPWSTR),
+                ("nMaxFile", wintypes.DWORD), ("lpstrFileTitle", wintypes.LPWSTR),
+                ("nMaxFileTitle", wintypes.DWORD), ("lpstrInitialDir", wintypes.LPCWSTR),
+                ("lpstrTitle", wintypes.LPCWSTR), ("Flags", wintypes.DWORD),
+                ("nFileOffset", wintypes.WORD), ("nFileExtension", wintypes.WORD),
+                ("lpstrDefExt", wintypes.LPCWSTR), ("lCustData", wintypes.LPARAM),
+                ("lpfnHook", ctypes.c_void_p), ("lpTemplateName", wintypes.LPCWSTR),
+                ("pvReserved", ctypes.c_void_p), ("dwReserved", wintypes.DWORD),
+                ("FlagsEx", wintypes.DWORD),
+            ]
+
         if select_dir:
-            path = filedialog.askdirectory(title="选择要禁止操作的文件夹")
+            name_buf = ctypes.create_unicode_buffer(260)
+            bi = BROWSEINFOW()
+            bi.hwndOwner = 0
+            bi.pszDisplayName = name_buf
+            bi.lpszTitle = "选择要禁止操作的文件夹"
+            bi.ulFlags = 0x00000001 | 0x00000040
+            pidl = ctypes.windll.shell32.SHBrowseForFolderW(ctypes.byref(bi))
+            if not pidl:
+                return ""
+            out_buf = ctypes.create_unicode_buffer(260)
+            ctypes.windll.shell32.SHGetPathFromIDListW(ctypes.c_void_p(pidl), out_buf)
+            try:
+                ctypes.windll.ole32.CoTaskMemFree(ctypes.c_void_p(pidl))
+            except Exception:
+                pass
+            path = out_buf.value
         else:
-            path = filedialog.askopenfilename(title="选择要禁止操作的文件")
-        root.destroy()
+            buf = ctypes.create_unicode_buffer(1024)
+            ofn = OPENFILENAMEW()
+            ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
+            ofn.hwndOwner = 0
+            ofn.lpstrFile = buf
+            ofn.nMaxFile = 1024
+            ofn.lpstrTitle = "选择要禁止操作的文件"
+            ofn.Flags = 0x00080000 | 0x00001000 | 0x00000008  # FILEMUSTEXIST|PATHMUSTEXIST|NOCHANGEDIR
+            ok = ctypes.windll.comdlg32.GetOpenFileNameW(ctypes.byref(ofn))
+            path = buf.value if ok else ""
         return os.path.normpath(path) if path else ""
     except Exception as e:
         print(f"文件选择对话框调用失败（可能无图形界面）:{str(e)}")
         return ""
+
 
 class SelectPathRequest(BaseModel):
     select_dir: bool = False # 是否选择文件夹，false为选择文件

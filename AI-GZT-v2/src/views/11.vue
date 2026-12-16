@@ -3,16 +3,18 @@
     <div class="stats-wrap">
       <div class="stats-hd">
         <h2 class="stats-title">统计看板</h2>
-        <button class="stats-btn" type="button" @click="loadAll">刷新</button>
-        <button class="stats-btn stats-btn-danger" type="button" :disabled="resetting" @click="resetStats">
-          {{ resetting ? '清空中…' : '清空统计' }}
-        </button>
+        <div class="stats-actions">
+          <button class="stats-btn" type="button" @click="loadAll">刷新</button>
+          <button class="stats-btn stats-btn-danger" type="button" :disabled="resetting" @click="resetStats">
+            {{ resetting ? '清空中…' : '清空统计' }}
+          </button>
+        </div>
       </div>
 
       <div class="stats-card">
         <div class="stats-card-hd">
           <span>编排度量</span>
-          <span class="stats-note">任务数 / 中止率 / 平均耗时 / 验收 / 重试 / 载荷</span>
+          <span class="stats-note">任务数 / 中止率 / 平均耗时 / 验收（通过/总数）/ 失败 / 待人工 / 重试 / 载荷</span>
         </div>
         <div class="stats-chips">
           <template v-if="metrics && metrics.total">
@@ -21,6 +23,7 @@
             <span class="chip">平均 {{ metrics.avg_wall_min }}min</span>
             <span class="chip">验收 {{ metrics.verify_passed }}/{{ metrics.verify_total }}</span>
             <span class="chip" :class="{ warn: metrics.verify_failed > 0 }">失败 {{ metrics.verify_failed }}</span>
+            <span class="chip" :class="{ warn: metrics.verify_skipped > 0 }">待人工 {{ metrics.verify_skipped }}</span>
             <span class="chip">重试 {{ metrics.rework_rate }}%</span>
             <span class="chip">载荷 {{ metrics.payload_avg }}字</span>
           </template>
@@ -64,6 +67,7 @@ interface MetricsSummary {
   verify_total: number
   verify_passed: number
   verify_failed: number
+  verify_skipped: number
   rework_rate: number
   payload_avg: number
 }
@@ -115,11 +119,12 @@ onMounted(loadAll)
 </script>
 
 <style scoped>
-.stats-wrap { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
-.stats-hd { display: flex; align-items: center; justify-content: space-between; }
-.stats-title { font-size: 16px; color: #1f2a3d; }
-.stats-btn { font-size: 12px; padding: 4px 12px; border: 1px solid #cfd8e6; background: #fff; border-radius: 6px; cursor: pointer; }
-.stats-btn-danger { color: #b23b3b; border-color: #f0c9c9; margin-left: 8px; }
+.stats-wrap { padding: 16px; display: flex; flex-direction: column; gap: 12px; min-height: 40px; flex-grow: 1; background: #fff; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,.1); box-sizing: border-box; }
+.stats-hd { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 40px; }
+.stats-actions { display: flex; align-items: center; justify-content: flex-end; gap: 12px; }
+.stats-title { margin: 0; font-size: 20px; font-weight: 600; line-height: 1.4; color: #1f2329; }
+.stats-btn { height: 32px; font-size: 14px; padding: 0 16px; border: none; background: var(--primary); color: #fff; border-radius: 4px; cursor: pointer; }
+.stats-btn-danger { color: #f53f3f; background: #fff; border: 1px solid #f53f3f; }
 .stats-btn-danger[disabled] { opacity: 0.6; cursor: not-allowed; }
 .stats-card { border: 1px solid #e5eaf2; border-radius: 8px; overflow: hidden; background: #fff; }
 .stats-card-hd { display: flex; align-items: center; gap: 10px; padding: 10px 12px; background: #f7f9fc; }

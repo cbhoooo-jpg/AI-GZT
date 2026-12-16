@@ -465,6 +465,15 @@ if getattr(_sys, 'frozen', False):
     _BASE_DIR = _internal_dir if os.path.exists(_internal_dir) else _exe_dir
 else:
     _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+try:
+    import faulthandler as _fh
+    _crash_log_dir = os.path.join(_BASE_DIR, "logs")
+    os.makedirs(_crash_log_dir, exist_ok=True)
+    _crash_fp = open(os.path.join(_crash_log_dir, "crash_fatal.log"), "a", encoding="utf-8")
+    _fh.enable(file=_crash_fp, all_threads=True)
+except Exception:
+    pass
 LORA_PATH = os.path.join(_BASE_DIR, "current_lora.bin")
 # 训练样本配置
 TRAIN_SAMPLE_FILE = os.path.join(_BASE_DIR, "train_data.txt")
@@ -1006,6 +1015,37 @@ if __name__ == "__main__":
     if qt_loaded:
         try:
             qt_app = QApplication(sys.argv)
+            # 主线程 UI 调用桥：供 API 工作线程把 Tk 截图等 UI 操作调度回 Qt 主线程，避免 Tcl 跨线程崩溃
+            try:
+                from PySide6.QtCore import QObject as _QObject, Signal as _QSignal, Slot as _QSlot, Qt as _QtConn
+                class _UiInvoker(_QObject):
+                    _req = _QSignal(object)
+                    def __init__(self):
+                        super().__init__()
+                        self._req.connect(self._handle, _QtConn.QueuedConnection)
+                    @_QSlot(object)
+                    def _handle(self, item):
+                        fn, args, kwargs, box = item
+                        try:
+                            box["value"] = fn(*args, **kwargs)
+                        except BaseException as _e:
+                            box["error"] = _e
+                        finally:
+                            box["event"].set()
+                    def call(self, fn, *args, **kwargs):
+                        import threading as _th
+                        ev = _th.Event()
+                        box = {"event": ev}
+                        self._req.emit((fn, args, kwargs, box))
+                        if not ev.wait(180):
+                            raise TimeoutError("主线程 UI 操作超时")
+                        if "error" in box:
+                            raise box["error"]
+                        return box.get("value")
+                ui_invoker = _UiInvoker()
+                sys.modules['main'].ui_invoker = ui_invoker
+            except Exception as _ui_err:
+                print(f"⚠️ UI 调用桥初始化失败: {_ui_err}", flush=True)
             
             
             # 1. 后台仅预加载浏览器框架，不打开任何页面、不显示，完全静默
@@ -1282,6 +1322,18 @@ if __name__ == "__main__":
                 _dw_drag_origin = None
                 _dw_drag_active = False
                 _DW_DRAG_THRESHOLD = 6   # 起拖像素阈值（防点击误触）
+                _dw_system_move = False
+
+                def _dw_try_system_move(self):
+                    """优先使用 Qt 原生系统拖动，避免在 WebEngine 事件里频繁 move 造成重入。"""
+                    try:
+                        _wh = dispatch_window.windowHandle()
+                        if _wh is not None and _wh.startSystemMove():
+                            self._dw_system_move = True
+                            return True
+                    except Exception:
+                        pass
+                    return False
 
                 def mousePressEvent(self, event):
                     """【FLOAT-012】左键按下:记录起点，不拦截（仍转 renderer 保证网页可正常点击）。"""
@@ -1291,6 +1343,7 @@ if __name__ == "__main__":
                             self._dw_drag_start = event.globalPosition().toPoint()
                             self._dw_drag_origin = dispatch_window.pos()
                             self._dw_drag_active = False
+                            self._dw_system_move = False
                     except Exception:
                         pass
                     super().mousePressEvent(event)
@@ -1306,7 +1359,16 @@ if __name__ == "__main__":
                             if not self._dw_drag_active and (abs(_dx) > self._DW_DRAG_THRESHOLD or abs(_dy) > self._DW_DRAG_THRESHOLD):
                                 self._dw_drag_active = True
                             if self._dw_drag_active:
-                                dispatch_window.move(self._dw_drag_origin.x() + _dx, self._dw_drag_origin.y() + _dy)
+                                if not self._dw_system_move:
+                                    try:
+                                        if not self._dw_try_system_move():
+                                            dispatch_window.move(self._dw_drag_origin.x() + _dx,
+                                                                 self._dw_drag_origin.y() + _dy)
+                                    except Exception:
+                                        pass
+                                if self._dw_system_move:
+                                    event.accept()
+                                    return True
                                 event.accept()
                                 return   # 拖动中不转 renderer
                     except Exception:
@@ -1322,6 +1384,7 @@ if __name__ == "__main__":
                             self._dw_drag_start = None
                             self._dw_drag_origin = None
                             self._dw_drag_active = False
+                            self._dw_system_move = False
                             if _was_drag:
                                 event.accept()
                                 return
@@ -1357,6 +1420,7 @@ if __name__ == "__main__":
                                 self._dw_drag_start = event.globalPosition().toPoint()
                                 self._dw_drag_origin = dispatch_window.pos()
                                 self._dw_drag_active = False
+                                self._dw_system_move = False
                         elif _et == _QEv.MouseMove:
                             if (event.buttons() & _Qt.LeftButton) and self._dw_drag_start is not None and self._dw_drag_origin is not None:
                                 _cur = event.globalPosition().toPoint()
@@ -1365,7 +1429,15 @@ if __name__ == "__main__":
                                 if not self._dw_drag_active and (abs(_dx) > self._DW_DRAG_THRESHOLD or abs(_dy) > self._DW_DRAG_THRESHOLD):
                                     self._dw_drag_active = True
                                 if self._dw_drag_active:
-                                    dispatch_window.move(self._dw_drag_origin.x() + _dx, self._dw_drag_origin.y() + _dy)
+                                    if not self._dw_system_move:
+                                        try:
+                                            if not self._dw_try_system_move():
+                                                dispatch_window.move(self._dw_drag_origin.x() + _dx,
+                                                                     self._dw_drag_origin.y() + _dy)
+                                        except Exception:
+                                            pass
+                                    if self._dw_system_move:
+                                        return True
                                     return True   # 拖动中吞掉事件，render widget 不再处理（避免选中网页文本）
                         elif _et == _QEv.MouseButtonRelease:
                             if event.button() == _Qt.LeftButton:
@@ -1373,6 +1445,7 @@ if __name__ == "__main__":
                                 self._dw_drag_start = None
                                 self._dw_drag_origin = None
                                 self._dw_drag_active = False
+                                self._dw_system_move = False
                                 if _was_drag:
                                     return True
                     except Exception:

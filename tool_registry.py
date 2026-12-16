@@ -29,7 +29,7 @@ TOOLS: Dict[str, Dict[str, str]] = {
     "create_file": {"group": "写与改", "sig": "path, is_dir?, gzt_newtext?",
                     "desc": "新建文件或目录"},
     "write_file": {"group": "写与改", "sig": "file_name, content, append?",
-                   "desc": "整文件写入，可追加"},
+                   "desc": "整文件写入，append=true 追加"},
     "delete_file": {"group": "写与改", "sig": "file_name",
                     "desc": "删除文件"},
     "rename_file": {"group": "写与改", "sig": "old_path, new_name",

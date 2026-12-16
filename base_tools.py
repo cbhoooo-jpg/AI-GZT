@@ -140,6 +140,26 @@ def _snap_path(path: str) -> str:
     return os.path.join(_SNAPS, f"{h}.snap")
 
 
+def write_text_file(path: str, content: str, append: bool = False) -> None:
+    """统一写入：append=true 追加，否则覆盖；供主控/次级 write_file 共用。"""
+    ap = str(path or "")
+    os.makedirs(os.path.dirname(ap), exist_ok=True)
+    flag = str(append).strip().lower() in ("1", "true", "yes", "on", "是")
+    body = str(content if content is not None else "")
+    if flag and body and os.path.isfile(ap) and os.path.getsize(ap) > 0:
+        # 追加时若旧文件末尾没有换行且新内容不以换行开头，补一个换行，避免行粘连
+        try:
+            with open(ap, "rb") as _fb:
+                _fb.seek(-1, os.SEEK_END)
+                _tail = _fb.read(1)
+            if _tail not in (b"\n", b"\r") and not body.startswith(("\n", "\r")):
+                body = "\n" + body
+        except Exception:
+            pass
+    with open(ap, "a" if flag else "w", encoding="utf-8") as f:
+        f.write(body)
+
+
 def snapshot_before(path: str) -> None:
     """修改前保存基线（统一备份 .ai_backup）。"""
     try:

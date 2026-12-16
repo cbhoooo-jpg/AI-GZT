@@ -20,14 +20,37 @@ OUTPUT_RESERVE_TOKENS = 8192
 SAFETY_TOKENS = 65536
 
 
+IMAGE_TOKEN_ESTIMATE = 1200
+
+
 def estimate_tokens(messages: List[Dict[str, Any]]) -> int:
-    total = 0
+    """按内容块估算：文本按字符，图片按固定视觉 token，不把 base64 当文本。"""
+    text_chars = 0
+    image_tokens = 0
     for m in messages or []:
         try:
-            total += len(str(m.get("content") or ""))
+            c = m.get("content")
+            if isinstance(c, list):
+                for b in c:
+                    if not isinstance(b, dict):
+                        text_chars += len(str(b))
+                        continue
+                    if str(b.get("type") or "") in ("image_url", "image", "input_image"):
+                        image_tokens += IMAGE_TOKEN_ESTIMATE
+                    elif str(b.get("type") or "") == "text":
+                        text_chars += len(str(b.get("text") or ""))
+                    else:
+                        text_chars += len(str(b))
+            elif isinstance(c, dict):
+                if str(c.get("type") or "") in ("image_url", "image", "input_image"):
+                    image_tokens += IMAGE_TOKEN_ESTIMATE
+                else:
+                    text_chars += len(str(c))
+            else:
+                text_chars += len(str(c or ""))
         except Exception:
             pass
-    return int(total / CHARS_PER_TOKEN) + 8 * len(messages or [])
+    return int(text_chars / CHARS_PER_TOKEN) + image_tokens + 8 * len(messages or [])
 
 
 def summary_budget(chars: int) -> int:
@@ -110,6 +133,8 @@ def compact_sync(project: str, session: str, slot: int, window: int,
     budget = max(1200, min(int(max_summary_chars or MAX_SUMMARY_CHARS), budget))
     dig = summarize_chunked(int(slot), old, text, budget)
     save_digest(project, session, dig, len(chunk))
+    while rest and len(rest) > 1 and estimate_tokens(rest) > threshold:
+        rest = rest[1:]
     _ml.save(project, session, rest, max_chars=10 ** 9)
     try:
         d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")

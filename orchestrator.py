@@ -583,6 +583,48 @@ def secondary_history_path(slot: int, project_name: str = "") -> str:
     return os.path.join(_BASE_DIR, f"latest_secondary_history_{proj}_{_clean_name(role)}.json")
 
 
+# ---------------- 次级账本（与主控 msg_ledger 同一底层） ----------------
+_SEC_DIGEST_PREFIX = "【次级历史摘要】"
+
+
+def _secondary_ledger_session(slot: int) -> str:
+    return f"sec_slot{int(slot)}"
+
+
+def _save_secondary_state(slot: int, project_name: str, messages: List[dict],
+                          digest: str = "") -> None:
+    """把次级消息与摘要写入账本（digest 作为特殊 system 条目存储）。"""
+    try:
+        import msg_ledger as _ml
+        proj = str(project_name or "default")
+        out: List[dict] = []
+        if digest:
+            out.append({"role": "system", "content": _SEC_DIGEST_PREFIX + "\n" + str(digest)})
+        for m in (messages or []):
+            if not isinstance(m, dict):
+                continue
+            mm = dict(m)
+            if mm.get("role") not in ("user", "assistant", "system"):
+                mm["role"] = "assistant"
+            out.append(mm)
+        _ml.save(proj, _secondary_ledger_session(slot), out, max_chars=10 ** 9)
+    except Exception as e:
+        try:
+            print(f"[Orchestrator] 次级账本保存失败: {e}")
+        except Exception:
+            pass
+
+
+def _legacy_secondary_state(slot: int, project_name: str = ""):
+    path = secondary_history_path(slot, project_name)
+    data = SessionWriter.read(path, default=None)
+    if isinstance(data, list):
+        return [m for m in data if isinstance(m, dict)], ""
+    if isinstance(data, dict) and isinstance(data.get("messages"), list):
+        return [m for m in data["messages"] if isinstance(m, dict)], str(data.get("digest") or "")
+    return [], ""
+
+
 # T-1572 加固:已知标记前缀白名单（工具执行结果 / 🔹 指令N执行结果），全/半角冒号由后续判据处理
 _TAG_PFX_RE = re.compile(r'^\s*(?:🔹\s*)?(?:工具执行结果|指令\d+执行结果)')
 
@@ -661,13 +703,30 @@ def _strip_naked_tool_json(text: str) -> str:
         out = out.replace("\n\n\n", "\n\n")
     return out.strip()
 def _load_secondary_history(slot: int, project_name: str = "") -> List[dict]:
-    """读次级记忆(越界/损坏静默返回 [],兼容 list 与 {"messages":[...]} 两种结构)"""
-    path = secondary_history_path(slot, project_name)
-    data = SessionWriter.read(path, default=None)
-    if isinstance(data, list):
-        return [m for m in data if isinstance(m, dict)]
-    if isinstance(data, dict) and isinstance(data.get("messages"), list):
-        return [m for m in data["messages"] if isinstance(m, dict)]
+    """读次级历史：优先账本；旧 latest_secondary_history 文件仅作一次性迁移来源。"""
+    proj = str(project_name or "default")
+    try:
+        import msg_ledger as _ml
+        raw = _ml.load(proj, _secondary_ledger_session(slot))
+        msgs = [m for m in raw
+                if not str(m.get("content") or "").startswith(_SEC_DIGEST_PREFIX)]
+        if msgs:
+            return msgs
+        if raw:
+            return []
+    except Exception:
+        pass
+    # 旧文件迁移：读一次 → 写入账本 → 原文件改名，避免重复迁移
+    legacy, digest = _legacy_secondary_state(slot, proj)
+    if legacy:
+        _save_secondary_state(slot, proj, legacy, digest)
+        try:
+            _old_path = secondary_history_path(slot, proj)
+            if os.path.exists(_old_path):
+                os.replace(_old_path, _old_path + ".migrated")
+        except Exception:
+            pass
+        return legacy
     return []
 
 
@@ -686,15 +745,24 @@ def _ctx_config() -> dict:
 
 
 def _load_secondary_digest(slot: int, project_name: str = "") -> str:
-    """读次级历史摘要（文件为 {"digest","messages"} 结构时有效）。"""
+    """读次级摘要（账本特殊 system 条目；兼容旧文件）。"""
+    proj = str(project_name or "default")
     try:
-        path = secondary_history_path(slot, project_name)
-        data = SessionWriter.read(path, default=None)
-        if isinstance(data, dict):
-            return str(data.get("digest") or "")
+        import msg_ledger as _ml
+        raw = _ml.load(proj, _secondary_ledger_session(slot))
+        for m in raw:
+            c = str(m.get("content") or "")
+            if c.startswith(_SEC_DIGEST_PREFIX):
+                return c[len(_SEC_DIGEST_PREFIX):].lstrip("\n")
+        if raw:
+            return ""
     except Exception:
         pass
-    return ""
+    try:
+        legacy, digest = _legacy_secondary_state(slot, proj)
+        return digest or ""
+    except Exception:
+        return ""
 
 
 def _purify_secondary_text(text: str) -> str:
@@ -885,7 +953,7 @@ def _append_secondary_msg(slot: int, project_name: str, content: str) -> None:
         digest = _load_secondary_digest(slot, project_name)
         item = {"content": str(content or ""), "timestamp": int(time.time() * 1000)}
         msgs.append(item)
-        _atomic_write_json(path, {"digest": digest, "messages": msgs})
+        _save_secondary_state(slot, project_name, msgs, digest)
     try:
         _run_sub_compaction(int(slot), project_name, _win, _ratio, _retain, _sum_cap)
     except Exception as _ce:
@@ -943,7 +1011,7 @@ def _run_sub_compaction(slot: int, project_name: str, window: int,
             _sub_log("sub_summarizing", slot=slot, text_chars=len(text))
             new_digest = _cct.summarize_chunked(int(slot), digest, text, budget)
             _sub_log("sub_summary_done", slot=slot, summary_chars=len(new_digest or ""))
-            _atomic_write_json(path, {"digest": new_digest, "messages": rest})
+            _save_secondary_state(slot, project_name, rest, new_digest)
             _sub_log("sub_saved", slot=slot, digest_chars=len(new_digest or ""),
                      rest=len(rest))
         print(f"[Compactor] 次级槽位{slot} 同步压缩：{est} → {_cct.estimate_tokens(rest)} token，"
@@ -3341,9 +3409,8 @@ def _execute_tool_sync(tool_name: str, params: Dict[str, Any], session_id: str) 
                 _api.add_file_operation_log("write", file_name, "fail", reason)
                 return f"⚠️ {reason}，禁止写入"
             try:
-                os.makedirs(os.path.dirname(write_path), exist_ok=True)
-                with open(write_path, "w", encoding="utf-8") as f:
-                    f.write(content)
+                import base_tools as _bt_wf2
+                _bt_wf2.write_text_file(write_path, content, params.get("append", False))
                 write_abs_path = _api.get_real_physical_path(write_path)
                 _api.add_operation_log("文件操作", f"✅ 写入文件成功:{file_name}，绝对路径:{write_abs_path}")
                 cp = _api.CURRENT_PROJECT
@@ -3376,7 +3443,15 @@ def _execute_tool_sync(tool_name: str, params: Dict[str, Any], session_id: str) 
                     _api.broadcast_file_change()
                 except Exception:
                     pass
-                return f"✅ 写入文件成功:{file_name}（绝对路径:{write_abs_path}）"
+                _res_w = f"✅ 写入文件成功:{file_name}（绝对路径:{write_abs_path}）"
+                try:
+                    import backup_service as _bs_w2
+                    _bid_w = _bs_w2.latest_id(write_abs_path)
+                    if _bid_w:
+                        _res_w += f"\n🧷 修改前快照:{_bid_w}（统一备份 .ai_backup）"
+                except Exception:
+                    pass
+                return _res_w
             except Exception as e:
                 _api.add_operation_log("文件操作", f"❌ 写入文件失败:{str(e)}，路径:{write_path}", "error")
                 return f"❌ 写入文件失败:{str(e)}，路径:{write_path}"
@@ -4139,6 +4214,7 @@ def _run_task(task_id: str, forced_slot: Optional[int] = None) -> None:
                     verify_total=int(_m.get("verify_total", 0) or 0),
                     verify_passed=int(_m.get("verify_passed", 0) or 0),
                     verify_failed=int(_m.get("verify_failed", 0) or 0),
+                    verify_skipped=int(_m.get("verify_skipped", 0) or 0),
                     interrupt_overridden=bool(_m.get("interrupt_overridden", False)),
                     payload_len=int(_m.get("payload_len", 0) or 0),
                     wall_ms=int((time.time() - _t0) * 1000),

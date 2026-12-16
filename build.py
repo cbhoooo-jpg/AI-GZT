@@ -11,6 +11,14 @@ import sys
 import re
 import dis
 
+# 尽早将控制台输出切到 UTF-8：必须在任何 print 之前，否则“一键打包.bat”的 GBK 控制台
+# 会在打包前测试/emoji 输出处直接 UnicodeEncodeError。
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 # === Python dis.py Bug 兼容补丁 ===
 # Python 3.10.0 的 dis._get_const_info 在解析某些复杂字节码时会抛出 IndexError，
 # 导致 PyInstaller 依赖分析阶段崩溃。此补丁在发生越界时返回安全占位值，绕过该 Bug。
@@ -68,6 +76,8 @@ _TEST_FILES = [
     "tests/test_task_reports.py",
     "tests/test_backup_service.py",
     "tests/test_verify_backup.py",
+    "tests/test_write_append.py",
+    "tests/test_secondary_ledger.py",
     "tests/test_task_tools.py",
     "tests/test_no_echo_pollution.py",
     "tests/test_no_sync_rag.py",
@@ -92,7 +102,8 @@ def _prebuild_checks() -> None:
             print(f"  ❌ {rel}: 文件不存在")
             continue
         r = subprocess.run([sys.executable, p], cwd=base, capture_output=True,
-                           text=True, encoding="utf-8", errors="ignore")
+                           text=True, encoding="utf-8", errors="ignore",
+                           env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"))
         lines = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
         summary = lines[-1] if lines else ""
         if r.returncode != 0:
@@ -112,7 +123,8 @@ def _prebuild_checks() -> None:
         _lint = os.path.join(base, "prompt_lint.py")
         if os.path.exists(_lint):
             _r = subprocess.run([sys.executable, _lint], cwd=base, capture_output=True,
-                                text=True, encoding="utf-8", errors="ignore")
+                                text=True, encoding="utf-8", errors="ignore",
+                                env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"))
             for _ln in ((_r.stdout or "").strip().splitlines() or [])[:12]:
                 print("  " + _ln)
     except Exception as _le:
@@ -226,7 +238,7 @@ hidden_imports = [
     # 项目本地模块，确保所有本地代码被正确打包
     'memory_cache', 'rag_manager', 'api_server', 'llm_client',
     'tool_template_manager', 'auto_sync_monitor', 'ai_browser',
-    'screenshot_tool', 'project_manual_manager', 'scheduler_manager',
+    'screenshot_tool', 'qt_screenshot', 'project_manual_manager', 'scheduler_manager',
     'file_filter_config',   # 文件扫描噪音过滤统一配置模块（任务12新增，6处扫盘链路复用，显式声明确保打包收集）
     'command_runner',       # 长命令后台任务机制P0:进程树命令执行器（api_server顶层import，显式登记不依赖自动扫描）
     'background_task_manager',  # 长命令后台任务机制P1:后台任务管理器（api_server顶层import，显式登记不依赖自动扫描）
