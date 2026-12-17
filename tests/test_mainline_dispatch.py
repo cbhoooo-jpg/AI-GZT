@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """mainline_edit 通过 dispatch 调用时 section 必须生效（回归）。"""
 import os, sys, tempfile, shutil
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

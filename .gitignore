@@ -172,3 +172,18 @@ tests/mcp_echo_server.py
 mcp_servers.json
 tool_recipes.json
 项目文档/提示词设计/工具适配层方案.md
+
+# 插件启用状态（本机运行时数据，不进仓库）
+plugin_state.json
+项目文档/提示词设计/插件体系改造方案.md
+
+# 插件审查结果（本机运行时数据，不进仓库）
+plugin_audit.json
+plugin_envs/
+plugin_cache/
+
+# 外部插件管理器本机配置/运行数据
+plugin_manager.json
+
+# ===== 统一备份与升级存档（本机快照，含文件旧版本与 pip freeze，不进仓库）=====
+.ai_backup/

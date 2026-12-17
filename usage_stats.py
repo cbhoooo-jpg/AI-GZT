@@ -25,6 +25,38 @@ _LOG_FILE = os.path.join(_LOG_DIR, "usage_stats.jsonl")
 _LOCK = threading.Lock()
 
 
+def extract_usage(usage) -> dict:
+    """从 OpenAI/DeepSeek usage 对象或字典中提取单次调用的最终用量。
+
+    流式接口有的实现只在最后一个 chunk 给 usage，也有的会在多个 chunk
+    重复给出累计 usage；调用方只能取当前流最后一次快照，不能累加。
+    """
+    def _get(key):
+        v = getattr(usage, key, None)
+        if v is None and isinstance(usage, dict):
+            v = usage.get(key)
+        return int(v or 0)
+
+    prompt = _get("prompt_tokens")
+    completion = _get("completion_tokens")
+    hit = _get("prompt_cache_hit_tokens")
+    miss = _get("prompt_cache_miss_tokens")
+    if not hit:
+        try:
+            det = getattr(usage, "prompt_tokens_details", None)
+            if det is None and isinstance(usage, dict):
+                det = usage.get("prompt_tokens_details")
+            if det is not None:
+                hit = int((getattr(det, "cached_tokens", 0)
+                           if not isinstance(det, dict)
+                           else det.get("cached_tokens", 0)) or 0)
+        except Exception:
+            pass
+    if not miss:
+        miss = max(0, prompt - hit)
+    return {"prompt": prompt, "completion": completion, "hit": hit, "miss": miss}
+
+
 def record(slot, model: str = "", prompt_tokens: int = 0, completion_tokens: int = 0,
            cache_hit: int = 0, cache_miss: int = 0, source: str = "api",
            session_id: str = "", calls: int = 0) -> None:
@@ -66,6 +98,9 @@ def summary() -> dict:
                     continue
         by = {}
         for r in rows:
+            # 旧版每轮汇总记录；它和 api_call 明细重复，展示时忽略。
+            if r.get("source") == "api_turn":
+                continue
             s = int(r.get("slot") or 0)
             d = by.setdefault(s, {"slot": s, "model": r.get("model") or "", "calls": 0,
                                   "prompt_tokens": 0, "completion_tokens": 0,
@@ -75,7 +110,7 @@ def summary() -> dict:
             d["completion_tokens"] += int(r.get("completion_tokens") or 0)
             d["cache_hit_tokens"] += int(r.get("cache_hit_tokens") or 0)
             d["cache_miss_tokens"] += int(r.get("cache_miss_tokens") or 0)
-            if r.get("source") == "api":
+            if r.get("source") == "api_call":
                 d["api_calls"] += 1
         slots = []
         for d in by.values():
@@ -99,3 +134,64 @@ def summary() -> dict:
         except Exception:
             pass
         return {"slots": [], "totals": {}}
+
+
+def repair_legacy(path: str = "") -> dict:
+    """修复旧版流式 usage 记录：每个 API 调用只保留最后一个累计快照。
+
+    旧日志把每个流式 chunk 的累计 usage 当成一次调用，并额外写了一条
+    api_turn 汇总，导致看板把一次调用放大成几十/几百次。此函数只处理
+    历史日志；新日志每次调用本来就只有一条 api_call 记录。
+    """
+    p = path or _LOG_FILE
+    rows = []
+    with open(p, encoding="utf-8") as f:
+        for ln in f:
+            try:
+                rows.append(json.loads(ln))
+            except Exception:
+                continue
+    out = []
+    cur = None
+    cur_sig = None
+    cur_comp = -1
+
+    def flush():
+        nonlocal cur
+        if cur is not None:
+            out.append(cur)
+            cur = None
+
+    for r in rows:
+        src = r.get("source")
+        if src == "api_turn":
+            flush()
+            cur_sig = None
+            cur_comp = -1
+            continue
+        if src != "api_call":
+            flush()
+            cur_sig = None
+            cur_comp = -1
+            out.append(r)
+            continue
+        comp = int(r.get("completion_tokens") or 0)
+        sig = (r.get("slot"), r.get("model"), r.get("session_id"),
+               r.get("prompt_tokens"))
+        if cur is not None and sig == cur_sig and comp >= cur_comp:
+            # 同一流的后续累计快照，保留更完整的最后一条。
+            cur = r
+            cur_comp = comp
+        else:
+            flush()
+            cur = r
+            cur_sig = sig
+            cur_comp = comp
+    flush()
+
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for r in out:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    os.replace(tmp, p)
+    return {"before": len(rows), "after": len(out)}

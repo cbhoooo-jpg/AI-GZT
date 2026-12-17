@@ -521,6 +521,7 @@ def wechat_search_contact(name: str = "") -> str:
         return f"❌ 微信搜索失败: {e}"
 
 
+
 def key_type(text: str) -> str:
     """用剪贴板 + Ctrl+V 输入，避免中文/特殊字符逐个模拟失败。"""
     try:
@@ -557,75 +558,44 @@ def hotkey(keys: str) -> str:
 
 
 def ui_tree(title: str, max_items: int = 80) -> str:
+    """【FIX-UITREE-UIA-001】默认走 UIAutomation。
+    Win32 EnumChildWindows 对 Qt WebEngine 等现代窗口枚举不到子控件（恒 0 项）；
+    先 UIA，UIA 取不到时再回落 Win32 并在输出里标注来源。"""
+    t = str(title or "")
+    mi = max(1, int(max_items or 80))
+    note = ""
     try:
-        import win32gui, win32con
-        w = _find_window(str(title or ""))
+        auto = _uia_init()
+        win = _uia_window(auto, t)
+        if win is not None:
+            out = []
+            _uia_walk(win, out, mi)
+            if out:
+                lines = [f"窗口: {win.Name}（{len(out)} 项，来源: UIAutomation）"]
+                for x in out:
+                    lines.append(f"{x['type']} | {x['name']} | id={x['id']} | rect={x['rect']}")
+                return "\n".join(lines)
+            note = "（UIA 未取到控件，回落 Win32 枚举）"
+    except Exception as e:
+        note = f"（UIA 不可用: {str(e)[:60]}，回落 Win32 枚举）"
+    try:
+        import win32gui
+        w = _find_window(t)
         if not w:
             return f"❌ 未找到窗口: {title}"
-        out = []
+        res = []
 
         def _cb(hwnd, _):
-            if len(out) >= max_items:
+            if len(res) >= mi:
                 return
             text = win32gui.GetWindowText(hwnd)
             cls = win32gui.GetClassName(hwnd)
             if text or cls:
-                out.append(f"{hwnd} | {cls} | {text}")
+                res.append(f"{hwnd} | {cls} | {text}")
         win32gui.EnumChildWindows(w[0], _cb, None)
-        return f"窗口: {w[1]}（{len(out)} 项）\n" + "\n".join(out)
-    except Exception as e:
-        return f"❌ 读取控件失败: {e}"
-def key_type(text: str) -> str:
-    """用剪贴板 + Ctrl+V 输入，避免中文/特殊字符逐个模拟失败。"""
-    try:
-        import win32api, win32con, time as _t
-        w = clipboard_write(str(text or ""))
-        if w.startswith("❌"):
-            return w
-        vk_ctrl, vk_v = 0x11, 0x56
-        win32api.keybd_event(vk_ctrl, 0, 0, 0)
-        win32api.keybd_event(vk_v, 0, 0, 0)
-        win32api.keybd_event(vk_v, 0, win32con.KEYEVENTF_KEYUP, 0)
-        win32api.keybd_event(vk_ctrl, 0, win32con.KEYEVENTF_KEYUP, 0)
-        _t.sleep(0.1)
-        return f"✅ 已输入 {len(str(text or ''))} 字符（剪贴板粘贴）"
-    except Exception as e:
-        return f"❌ 输入失败: {e}"
-
-
-def hotkey(keys: str) -> str:
-    try:
-        import win32api, win32con, time as _t
-        parts = [x for x in str(keys or "").replace(" ", "").split("+") if x]
-        if not parts:
-            return "❌ hotkey 需要组合键，如 ctrl+s"
-        vks = [ _vk(x) for x in parts ]
-        for v in vks:
-            win32api.keybd_event(v, 0, 0, 0)
-        for v in reversed(vks):
-            win32api.keybd_event(v, 0, win32con.KEYEVENTF_KEYUP, 0)
-        _t.sleep(0.05)
-        return f"✅ 已发送组合键 {keys}"
-    except Exception as e:
-        return f"❌ 组合键失败: {e}"
-
-
-def ui_tree(title: str, max_items: int = 80) -> str:
-    try:
-        import win32gui, win32con
-        w = _find_window(str(title or ""))
-        if not w:
-            return f"❌ 未找到窗口: {title}"
-        out = []
-
-        def _cb(hwnd, _):
-            if len(out) >= max_items:
-                return
-            text = win32gui.GetWindowText(hwnd)
-            cls = win32gui.GetClassName(hwnd)
-            if text or cls:
-                out.append(f"{hwnd} | {cls} | {text}")
-        win32gui.EnumChildWindows(w[0], _cb, None)
-        return f"窗口: {w[1]}（{len(out)} 项）\n" + "\n".join(out)
+        head = f"窗口: {w[1]}（{len(res)} 项，来源: Win32{note}）"
+        if not res:
+            head += "\n（Win32 未枚举到子控件；Qt WebEngine 等现代窗口请改用 uia_tree）"
+        return head + "\n" + "\n".join(res)
     except Exception as e:
         return f"❌ 读取控件失败: {e}"

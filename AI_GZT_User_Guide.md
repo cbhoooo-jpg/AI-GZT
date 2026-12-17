@@ -111,6 +111,7 @@
   - 进程监控：本地进程扫描与风险处置
   - 安全文件编辑：解决内容含参数关键词时的编辑截断问题
 - 支持通过插件模板开发第三方插件，并上传安装；旧的信息采集插件已停用移除，联网搜索改由内置 `web_search` / `web_fetch` 工具提供。
+- 插件清单支持 runtime/capabilities/source，启用状态会持久化；模型可通过 `plugin_search` 查找已安装插件、插件市场和 MCP 能力，再通过 `plugin_install` 安装；自定义 MCP 服务可用 `mcp_add_server` 登记；Git 仓库插件可用 `plugin_install_git` 安装，插件页也提供从 Git 安装的输入栏；安装后可通过 `plugin_inspect` 查看来源/权限，并用 `plugin_audit` 执行静态审查，审查状态会显示在插件卡片上。
 
 ### 4.4 定时任务
 

@@ -22,6 +22,17 @@ def _fmt(t: dict) -> str:
             f"状态={t.get('status')} | 下次={t.get('next_run_time')} | prompt={str(t.get('prompt') or '')[:80]}")
 
 
+def _task_clean_tip(t: dict) -> str:
+    """【FIX-SCHED-TIP-001】返回可直接复制的清理示例（P-5）。
+    原因：此前回执只给 id，调用方常传占位 id 去取消，取消失败后
+    定时任务在后台静默留下并会真实触发。"""
+    tid = str((t or {}).get("id") or "").strip()
+    if not tid:
+        return "（未拿到 task_id，请用 schedule_task_list 查看后再取消）"
+    return (f"\n  schedule_task_cancel(task_id={tid})\n"
+            f"  schedule_task_delete(task_id={tid})")
+
+
 def create_task(name: str = "", prompt: str = "", delay_minutes: str = "",
                 run_date: str = "", hour: str = "", minute: str = "",
                 day_of_week: str = "") -> str:
@@ -52,7 +63,10 @@ def create_task(name: str = "", prompt: str = "", delay_minutes: str = "",
             if str(day_of_week or "").strip() != "":
                 data["schedule"]["day_of_week"] = str(day_of_week).strip()
             t = mgr.create_task(data)
-            return f"✅ 已创建循环定时任务\n{_fmt(t)}"
+            # 【FIX-SCHED-TIP-001】回执附取消/删除示例（用真实 task_id），避免用占位 id
+            # 清理失败而在后台静默留下会真实触发的定时任务（P-5）。
+            return (f"✅ 已创建循环定时任务\n{_fmt(t)}\n"
+                    f"如需清理，请用上面的 id:{_task_clean_tip(t)}")
         if str(delay_minutes or "").strip() != "":
             mins = float(delay_minutes)
             if mins <= 0:
@@ -74,7 +88,8 @@ def create_task(name: str = "", prompt: str = "", delay_minutes: str = "",
             "name": name, "type": "one_time", "prompt": prompt,
             "schedule": {"run_date": dt.strftime("%Y-%m-%dT%H:%M")},
         })
-        return f"✅ 已创建一次性定时任务（{dt:%Y-%m-%d %H:%M}）\n{_fmt(t)}"
+        return (f"✅ 已创建一次性定时任务（{dt:%Y-%m-%d %H:%M}）\n{_fmt(t)}"
+                f"\n如需清理，请用上面的 id:{_task_clean_tip(t)}")
     except Exception as e:
         return f"❌ 创建定时任务失败: {e}"
 

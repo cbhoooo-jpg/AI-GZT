@@ -10,7 +10,8 @@ import mcp_store
 import mcp_client
 
 NAMES = {"mcp_runtime_check", "mcp_install_preset", "mcp_test_server",
-         "mcp_enable", "mcp_config_get", "mcp_config_save"}
+         "mcp_enable", "mcp_config_get", "mcp_config_save",
+         "mcp_add_server", "mcp_remove_server"}
 
 
 def runtime_check() -> str:
@@ -84,6 +85,60 @@ def set_enabled(name: str, enabled: bool) -> str:
     return f"✅ {name} 已{'启用' if enabled else '停用'}"
 
 
+def add_server(name: str, command: str, args: Any = None, env: Any = None,
+               enabled: bool = True, timeout: Any = None) -> str:
+    """登记自定义 MCP 服务（适合图像生成、Git、数据库等尚未内置预设的服务）。"""
+    n = str(name or "").strip()
+    c = str(command or "").strip()
+    if not n or not c:
+        return "❌ 需要 name 和 command"
+    if isinstance(args, str):
+        try:
+            _a = json.loads(args)
+            args = _a if isinstance(_a, list) else [args]
+        except Exception:
+            args = [args]
+    if args is None:
+        args = []
+    if not isinstance(args, list):
+        args = [args]
+    if isinstance(env, str):
+        try:
+            env = json.loads(env)
+        except Exception:
+            env = {}
+    if not isinstance(env, dict):
+        env = {}
+    entry = {"name": n, "command": c, "args": [str(x) for x in args],
+             "env": env, "enabled": bool(enabled)}
+    if timeout:
+        try:
+            entry["timeout"] = int(timeout)
+        except Exception:
+            pass
+    servers = [x for x in mcp_store.load() if str(x.get("name")) != n] + [entry]
+    mcp_store.save(servers)
+    try:
+        mcp_client.refresh()
+    except Exception:
+        pass
+    return f"✅ MCP 服务 {n} 已登记（enabled={bool(enabled)}）；请用 mcp_test_server 验证连接"
+
+
+def remove_server(name: str) -> str:
+    n = str(name or "").strip()
+    servers = mcp_store.load()
+    kept = [x for x in servers if str(x.get("name")) != n]
+    if len(kept) == len(servers):
+        return f"❌ 未找到 MCP 服务: {n}"
+    mcp_store.save(kept)
+    try:
+        mcp_client.refresh()
+    except Exception:
+        pass
+    return f"✅ MCP 服务 {n} 已移除"
+
+
 def config_get() -> str:
     return json.dumps({"version": 1, "servers": mcp_store.load()}, ensure_ascii=False, indent=2)
 
@@ -117,6 +172,11 @@ def dispatch(name: str, params: Dict[str, Any]) -> str:
         return set_enabled(str(p.get("name") or ""), v)
     if name == "mcp_config_get":
         return config_get()
+    if name == "mcp_add_server":
+        return add_server(str(p.get("name") or ""), str(p.get("command") or ""),
+                          p.get("args"), p.get("env"), p.get("enabled", True), p.get("timeout"))
+    if name == "mcp_remove_server":
+        return remove_server(str(p.get("name") or ""))
     if name == "mcp_config_save":
         cfg = p.get("config", p.get("text"))
         if isinstance(cfg, (dict, list)):

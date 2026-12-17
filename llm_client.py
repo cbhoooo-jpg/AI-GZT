@@ -534,9 +534,15 @@ def chat_with(
     temperature: float = 0.5,
     max_tokens: Optional[int] = None,
     stream: bool = False,
+    usage_out: Optional[dict] = None,
     **kwargs,
 ):
-    """按 slot 调用独立模型客户端（替代全局单例）；不依赖全局态，供 orchestrator 与 verify 复用"""
+    """按 slot 调用独立模型客户端（替代全局单例）；不依赖全局态，供 orchestrator 与 verify 复用。
+
+    usage_out: 可选的字典；若提供，会把最后一次真实 usage 写入
+    usage_out["usage"]（流式和非流式都支持）。调用方再决定是否使用真实
+    usage，或在不支持 usage 的渠道上回退到估算。
+    """
     from model_registry import get_client, get_slot_config, get_runtime, get_semaphore
 
     cfg = get_slot_config(slot)
@@ -562,6 +568,8 @@ def chat_with(
         max_retries = 0
     sem = get_semaphore()
     current_retry = 0
+    _usage_options_retry = True
+    _finished_stream = False
     while current_retry <= max_retries:
         try:
             request_kwargs = {
@@ -573,16 +581,27 @@ def chat_with(
             }
             if max_tokens:
                 request_kwargs["max_tokens"] = max_tokens
+            # 只有调用方需要 usage 时才请求流式 usage，避免不支持的渠道
+            # 因为多传参数而失败；失败时下面会去掉参数重试一次。
+            if stream and usage_out is not None and "stream_options" not in kwargs:
+                request_kwargs["stream_options"] = {"include_usage": True}
             request_kwargs.update(kwargs)
             with sem:
                 response = client.chat.completions.create(**request_kwargs)
                 if stream:
                     def _stream_gen():
+                        nonlocal _finished_stream
                         try:
+                            _finished_stream = False
                             for chunk in response:
-                                if not chunk.choices:
+                                _u = getattr(chunk, "usage", None)
+                                if usage_out is not None and _u is not None:
+                                    usage_out["usage"] = _u
+                                if not getattr(chunk, "choices", None):
                                     continue
                                 choice = chunk.choices[0]
+                                if _finished_stream:
+                                    continue
                                 delta = choice.delta
                                 delta_data = {}
                                 if delta.content:
@@ -605,19 +624,34 @@ def chat_with(
                                     except Exception:
                                         pass
                                     yield {"choices": [{"delta": {}, "finish_reason": choice.finish_reason}]}
-                                    break
+                                    _finished_stream = True
+                                    # 有 usage_out 时继续读到流自然结束，兼容
+                                    # OpenAI 风格最后一个 usage-only chunk。
+                                    if usage_out is None:
+                                        break
                         except Exception as stream_err:
                             yield {"choices": [{"delta": {"content": f"\n\n⚠️ 响应接收异常:{str(stream_err)[:100]}"}, "finish_reason": "stop"}]}
                     return _stream_gen()
                 msg = response.choices[0].message
+                if usage_out is not None:
+                    _u = getattr(response, "usage", None)
+                    if _u is not None:
+                        usage_out["usage"] = _u
                 return {"choices": [{"message": {
                     "role": "assistant",
                     "content": msg.content,
                     "reasoning_content": getattr(msg, "reasoning_content", "")
-                }}]}
+                }}], "usage": getattr(response, "usage", None)}
         except Exception as e:
             error_msg = str(e)
             _msg_low = error_msg.lower()
+            if (stream and _usage_options_retry and "stream_options" in request_kwargs
+                    and ("stream_options" in _msg_low or "include_usage" in _msg_low
+                         or "unknown" in _msg_low or "unsupported" in _msg_low)):
+                # 部分兼容接口不接受 stream_options；去掉它再试一次，
+                # 后续 orchestrator 会自动回退到估算。
+                _usage_options_retry = False
+                continue
             _is_max_tokens_err = ("max_tokens" in _msg_low) and any(
                 k in error_msg for k in ("above maximum", "invalid", "exceed", "less than",
                                         "超过", "上限", "最大", "不能大于", "小于等于")

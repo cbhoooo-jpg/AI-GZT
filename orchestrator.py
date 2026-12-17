@@ -1842,7 +1842,8 @@ def _on_secondary_interrupt(session_id: str, slot: int, text: str, task_id: str 
 
 def _call_model_ex(slot: int, messages: List[dict],
                    temperature: float = 0.5,
-                   max_tokens: Optional[int] = None):
+                   max_tokens: Optional[int] = None,
+                   usage_out: Optional[dict] = None):
     """扩展调用入口:额外返回模型「真思考」（reasoning_content），与主控 api_server 同源同口径
 
     - 返回 (content, reasoning) 二元组；非推理型模型 reasoning 为空串（前端不渲染空思考气泡）;
@@ -1851,7 +1852,8 @@ def _call_model_ex(slot: int, messages: List[dict],
       而不是像之前那样拿正文（含工具调用块）冒充思考。
     """
     from llm_client import chat_with
-    resp = chat_with(int(slot), messages, temperature=temperature, max_tokens=max_tokens)
+    resp = chat_with(int(slot), messages, temperature=temperature, max_tokens=max_tokens,
+                     usage_out=usage_out)
     try:
         msg = resp["choices"][0]["message"]
     except Exception:
@@ -1873,7 +1875,8 @@ def _call_model(slot: int, messages: List[dict],
 def _call_model_stream(slot: int, messages: List[dict],
                        on_reasoning=None, on_content=None,
                        temperature: float = 0.5,
-                       max_tokens: Optional[int] = None):
+                       max_tokens: Optional[int] = None,
+                       usage_out: Optional[dict] = None):
     """流式调用入口（对齐主控 api_server /api/chat 的 stream 口径）
 
     - 优先走 llm_client.chat_with(stream=True):逐 delta 回调 on_reasoning / on_content，
@@ -1891,7 +1894,7 @@ def _call_model_stream(slot: int, messages: List[dict],
     full_reasoning = ""
     try:
         stream_resp = chat_with(int(slot), messages, temperature=temperature,
-                                max_tokens=max_tokens, stream=True)
+                                max_tokens=max_tokens, stream=True, usage_out=usage_out)
         # 兼容 llm_client 在无配置/异常时直接返回 dict（非生成器）的分支:直接降级整段
         if isinstance(stream_resp, dict) or not hasattr(stream_resp, "__iter__"):
             raise RuntimeError("stream 初始化失败（返回非迭代对象）")
@@ -1925,7 +1928,8 @@ def _call_model_stream(slot: int, messages: List[dict],
             return full_content, full_reasoning
         # 完全未收到任何增量（stream 初始化失败等）→ 降级为整段调用（行为与改造前一致，保证输出不丢）
         print(f"[Orchestrator] 流式调用失败，降级为整段返回: {str(e)[:150]}")
-        return _call_model_ex(slot, messages, temperature=temperature, max_tokens=max_tokens)
+        return _call_model_ex(slot, messages, temperature=temperature, max_tokens=max_tokens,
+                              usage_out=usage_out)
 
 
 def _main_slot(pool: List[Dict[str, Any]]) -> Optional[int]:
@@ -2706,6 +2710,7 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
             except Exception as _e:
                 print(f"[Orchestrator] ai_output_stream 推送失败(忽略): {str(_e)[:120]}")
 
+        _usage_out = {}
         try:
             # 流式入口:同一次调用里同时拿到「正文 + 真思考」（避免为拿思考再调一次模型）
             # CTX-ORDER-001:传组装后的消息（head + conv + tail），累积区 conv 不动
@@ -2718,6 +2723,7 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
                 slot, _call_msgs,
                 on_reasoning=_on_reasoning_chunk, on_content=_on_content_chunk,
                 temperature=temperature, max_tokens=max_tokens,
+                usage_out=_usage_out,
             )
         except Exception as e:
             # 【2026-12-04 修正】模型调用失败必须上抛:
@@ -2726,14 +2732,29 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
             #   上抛后由 _run_task 的 except 统一收尾为「已中止」并回报主控。
             print(f"[Orchestrator] 模型调用失败(slot={slot}): {str(e)[:200]}")
             raise
-        # 【2026-12-05】次级用量估算（chat_with 不透出 usage，用字符数折算，标记 source=est）
+        # 优先使用 chat_with 透传的真实 usage；只有渠道不返回 usage 时才估算兜底。
         try:
             import usage_stats as _us_sec
-            _in_chars = sum(len(str(m.get("content") or "")) for m in (_call_msgs or []))
-            _us_sec.record(slot=slot, model="",
-                           prompt_tokens=int(_in_chars / 1.6),
-                           completion_tokens=int((len(str(text or "")) + len(str(reasoning or ""))) / 1.6),
-                           source="est", session_id=session_id)
+            _u_obj = (_usage_out or {}).get("usage")
+            if _u_obj is not None:
+                _uv = _us_sec.extract_usage(_u_obj)
+                try:
+                    from model_registry import get_slot_config as _get_slot_cfg
+                    _mname = str((_get_slot_cfg(slot) or {}).get("model_name") or "")
+                except Exception:
+                    _mname = ""
+                _us_sec.record(slot=slot, model=_mname,
+                               prompt_tokens=_uv["prompt"],
+                               completion_tokens=_uv["completion"],
+                               cache_hit=_uv["hit"],
+                               cache_miss=_uv["miss"],
+                               source="api_call", session_id=session_id, calls=1)
+            else:
+                _in_chars = sum(len(str(m.get("content") or "")) for m in (_call_msgs or []))
+                _us_sec.record(slot=slot, model="",
+                               prompt_tokens=int(_in_chars / 1.6),
+                               completion_tokens=int((len(str(text or "")) + len(str(reasoning or ""))) / 1.6),
+                               source="est", session_id=session_id)
         except Exception:
             pass
         cur = str(text or "")
@@ -3031,8 +3052,15 @@ def _execute_tool_sync(tool_name: str, params: Dict[str, Any], session_id: str) 
             return _trc5.dispatch_admin(str(tool_name), params or {})
         except Exception as _e:
             return f"❌ 配方管理失败: {_e}"
+    if str(tool_name) in ("plugin_search", "plugin_install", "plugin_install_git", "plugin_set_enabled", "plugin_inspect", "plugin_audit"):
+        try:
+            import plugin_tools as _pt2
+            return _pt2.dispatch(str(tool_name), params or {})
+        except Exception as _e:
+            return f"❌ 插件能力工具失败: {_e}"
     if str(tool_name) in ("mcp_runtime_check", "mcp_install_preset", "mcp_test_server",
-                          "mcp_enable", "mcp_config_get", "mcp_config_save"):
+                          "mcp_enable", "mcp_config_get", "mcp_config_save",
+                          "mcp_add_server", "mcp_remove_server"):
         try:
             import mcp_tools as _mt2
             return _mt2.dispatch(str(tool_name), params or {})
@@ -3701,6 +3729,17 @@ def _execute_tool_sync(tool_name: str, params: Dict[str, Any], session_id: str) 
                 plugin_config = None
             if plugin_config:
                 try:
+                    if not _api.tool_template_manager.is_enabled(tool_name):
+                        return f"❌ 插件已禁用:{plugin_config.get('name', tool_name)}"
+                except Exception:
+                    pass
+                if str(plugin_config.get("runtime") or "python").lower() in ("cli", "exe"):
+                    try:
+                        import plugin_runtime as _pr2
+                        return _pr2.execute_cli(tool_name, params or {})
+                    except Exception as _pre2:
+                        return f"❌ 插件执行失败: {_pre2}"
+                try:
                     params_str = json.dumps(params, ensure_ascii=False)
                     start_log_content = f"🔄 开始执行插件【{plugin_config['name']}({tool_name})】，参数:{params_str}"
                     _api.add_operation_log("插件执行", start_log_content)
@@ -4289,14 +4328,21 @@ def start_timeout_guard(interval: int = 30) -> threading.Thread:
 # ============================ 对外接口（供 api_server 调用） ============================
 
 def _reuse_task(task_id: str, requirement: str, slot: Optional[int],
-                assignee: str = "") -> Optional[Dict[str, Any]]:
-    """复用未完成任务卡：不新建任务，只追加轮次并派发。归档任务拒绝复用。"""
+                assignee: str = "", card: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """复用未完成任务卡:不新建任务，只追加轮次并派发。归档任务拒绝复用。
+
+    【FIX-REUSE-DELTA-001】card = 本轮任务单（parse_card 产物，可为空）。
+    本轮增量必须写回 meta 的 requirement/card/type/lane/fast_lane —— 否则
+    _run_task_impl 重新 get_task() 后 _build_dev_prompt(meta) 读到的仍是首轮卡。
+    """
     tid = str(task_id or "").strip()
     if not tid:
         return None
     meta = get_task(tid)
     if not meta:
-        return {"ok": False, "msg": f"任务不存在:{tid}"}
+        # 兼容主控预写任务号的常见误用：目标不存在时按新任务创建，
+        # 不要在这里直接吞掉派发；真正“已归档/已完成”仍在下文拒绝复用。
+        return None
     if str(meta.get("doc_state") or "") == "已完成":
         return {"ok": False, "msg": f"任务已归档，不能复用:{tid}，请新建任务卡"}
     rnd = int(meta.get("round") or 1) + 1
@@ -4311,12 +4357,29 @@ def _reuse_task(task_id: str, requirement: str, slot: Optional[int],
         _bt_r.task_state(tid, "进行中")
     except Exception:
         pass
+    # 【FIX-REUSE-DELTA-001】把本轮增量回写 meta:
+    #   原实现只把增量写进任务文档(task_append)，meta 里的 requirement/card 仍是首轮，
+    #   而 _run_task_impl 是重新 get_task() 后再调 _build_dev_prompt(meta) →
+    #   被复用的角色每次唤醒读到的都是首轮卡，本次增量形同未派。
+    _req_new = str(requirement or "").strip()
+    _reuse_fields: Dict[str, Any] = {}
+    if _req_new:
+        _reuse_fields["requirement"] = _req_new
+    if isinstance(card, dict) and card:
+        _new_card = dict(card)
+        _reuse_fields["card"] = _new_card
+        if _new_card.get("type"):
+            _reuse_fields["type"] = str(_new_card.get("type"))
+        if _new_card.get("lane"):
+            _reuse_fields["lane"] = str(_new_card.get("lane"))
+        if "fast_lane" in _new_card:
+            _reuse_fields["fast_lane"] = bool(_new_card.get("fast_lane"))
     _st_name = "待审查" if "审查" in str(assignee or "") else "开发中"
     try:
         advance(tid, STATE_DEV_RUNNING, note=f"复用派发（第 {rnd} 轮）",
                 state_name=_st_name,
                 dev_slot=slot, round=rnd, assignee=assignee,
-                deadline_at=0, terminal=False, queued=False)
+                deadline_at=0, terminal=False, queued=False, **_reuse_fields)
     except Exception:
         pass
     # 复用派发也要广播 dispatch 信号，否则派单窗口不会唤起
@@ -4350,7 +4413,7 @@ def submit_task(requirement: str, session_id: str = "default",
     if _ref:
         _asg = str((card or {}).get("assignee") or "").strip()
         _s = match_role_slot(pool, _asg) if _asg else None
-        _r = _reuse_task(_ref, req, _s, _asg)
+        _r = _reuse_task(_ref, req, _s, _asg, card=card)
         if _r is not None:
             return _r
     meta = create_task(req, session_id, project_name, card=card)
@@ -4409,7 +4472,7 @@ def submit_by_mention(requirement: str, session_id: str = "default",
     _ref2 = str((card or {}).get("task_ref") or "").strip()
     if _ref2:
         _asg2 = str((card or {}).get("assignee") or "").strip()
-        _r2 = _reuse_task(_ref2, req, forced, _asg2)
+        _r2 = _reuse_task(_ref2, req, forced, _asg2, card=card)
         if _r2 is not None:
             return _r2
     meta = create_task(req, session_id, project_name, card=card, main_turns=main_turns)

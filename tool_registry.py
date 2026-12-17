@@ -36,11 +36,11 @@ TOOLS: Dict[str, Dict[str, str]] = {
                     "desc": "重命名"},
     # 执行
     "exec_cmd": {"group": "执行", "sig": "cmd",
-                 "desc": "执行命令；行首 ps: 用 PowerShell"},
+                 "desc": "执行命令；行首 ps: 用 PowerShell。回读 UTF-8 文件请加 -Encoding UTF8（PowerShell 默认编码会中文乱码）"},
     "query_background_task": {"group": "执行", "sig": "task_id",
-                              "desc": "查询后台任务"},
+                              "desc": "查询后台任务（task_id 只能是 exec_cmd 超时被提升为后台时返回的任务ID，不是进程 PID）"},
     "cancel_background_task": {"group": "执行", "sig": "task_id",
-                               "desc": "终止后台任务"},
+                               "desc": "终止后台任务（task_id 同上，仅限本会话 exec_cmd 提升产生的后台任务）"},
     # 验证
     "run_checks": {"group": "验证与质量", "sig": "expr, base?",
                    "desc": "执行验收断言"},
@@ -61,8 +61,8 @@ TOOLS: Dict[str, Dict[str, str]] = {
                      "desc": "主控手动归档任务：关闭并归档任务文档，同时清掉待确认列表（支持多个任务号）"},
     "backup_list": {"group": "写与改", "sig": "keyword?, limit?",
                     "desc": "查看文件修改前快照（统一备份）"},
-    "backup_restore": {"group": "写与改", "sig": "entry_id",
-                       "desc": "按快照 ID 恢复文件到修改前版本"},
+    "backup_restore": {"group": "写与改", "sig": "entry_id, dry_run?",
+                       "desc": "按快照 ID 恢复文件到修改前版本（dry_run 为真时只列出将被覆盖的文件，不写入任何文件）"},
     "log_tail": {"group": "读与探", "sig": "kind?, lines?",
                  "desc": "读取运行日志尾部（trace/wake/compaction/mcp/tool）"},
     "task_state_list": {"group": "读与探", "sig": "state?, limit?",
@@ -86,6 +86,10 @@ TOOLS: Dict[str, Dict[str, str]] = {
                        "desc": "读取 MCP 配置"},
     "mcp_config_save": {"group": "MCP", "sig": "config",
                         "desc": "保存 MCP 配置（JSON 文本）"},
+    "mcp_add_server": {"group": "MCP", "sig": "name, command, args?, env?, enabled?, timeout?",
+                       "desc": "登记自定义 MCP 服务（可用于图像生成等尚未内置预设的服务）"},
+    "mcp_remove_server": {"group": "MCP", "sig": "name",
+                          "desc": "移除自定义 MCP 服务"},
     "tool_recipe_create": {"group": "MCP", "sig": "config",
                            "desc": "创建/更新工具配方（JSON：name/description/params/steps/enabled）"},
     "tool_recipe_list": {"group": "MCP", "sig": "",
@@ -96,6 +100,18 @@ TOOLS: Dict[str, Dict[str, str]] = {
                            "desc": "启用/停用配方"},
     "tool_recipe_get": {"group": "MCP", "sig": "name",
                         "desc": "读取配方定义"},
+    "plugin_search": {"group": "MCP", "sig": "query?",
+                      "desc": "搜索能力/插件：已安装插件、插件市场与 MCP 预设（缺工具时先查）"},
+    "plugin_install": {"group": "MCP", "sig": "plugin_id, kind?",
+                       "desc": "安装/启用插件市场插件或 MCP 预设（kind=plugin 或 mcp_preset）"},
+    "plugin_set_enabled": {"group": "MCP", "sig": "plugin_id, enabled",
+                           "desc": "启用/停用插件或 MCP 服务（状态持久化）"},
+    "plugin_install_git": {"group": "MCP", "sig": "url, ref?, subdir?",
+                            "desc": "从 Git 仓库安装插件（可选分支/标签与子目录），安装后热重载"},
+    "plugin_inspect": {"group": "MCP", "sig": "plugin_id",
+                        "desc": "查看插件清单、来源、权限、能力、文件与审查状态"},
+    "plugin_audit": {"group": "MCP", "sig": "plugin_id",
+                     "desc": "静态审查插件权限声明与代码风险，并保存审查结果"},
     # 网络
     "web_fetch": {"group": "网络", "sig": "url, max_chars?",
                   "desc": "抓取网页正文（公网 http/https）"},
@@ -181,6 +197,16 @@ def render(enabled_tools: Optional[List[str]] = None,
             break
         lines.append(text)
         used += len(text)
+    if "plugin_search" in names:
+        tip = ("【缺少工具时】先调用 plugin_search(query) 检查已安装插件、插件市场与 MCP 预设；"
+               "向用户说明候选来源、权限与依赖，确认后调用 plugin_install(plugin_id, kind)（kind=plugin 或 mcp_preset），"
+               "或 plugin_install_git(url, ref?, subdir?) 从 Git 仓库安装；安装后调用 plugin_inspect 查看来源/权限并调用 plugin_audit 审查，再决定是否启用；也可用 mcp_add_server/mcp_config_save 配置自定义 MCP 服务（图像生成等）；不要假设不存在的工具。")
+        tip += ("【Python 依赖约束】Python 系 MCP/插件必须安装到独立 venv（优先通过外部插件管理器的隔离环境），"
+                "禁止对全局 Python 执行 pip install；遇到 mcp/starlette 等版本冲突必须停止并说明，"
+                "不要擅自升级或降级全局包。")
+        if used + len(tip) <= budget_chars:
+            lines.append(tip)
+            used += len(tip)
     if "tool_recipe_create" in names:
         tip = ("【配方/自建工具】把重复操作固化为工具配方："
                "tool_recipe_create(config={\"name\":\"xxx\",\"description\":\"\",\"params\":{\"参数\":\"说明\"},"

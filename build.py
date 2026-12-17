@@ -41,15 +41,39 @@ import PyInstaller.__main__
 # 目的:①测试不过就不打包，避免"改坏了照样发版"；②杀软会短暂占用 build 中间产物，
 # 导致 update_exe_pe_checksum 权限失败 —— 统一清理+等待+重试一次。
 _SKIP_TESTS = "--skip-tests" in sys.argv
+# 【T-121 门禁收窄】--full-tests:把「可选回归」也一并跑（默认只跑核心门禁）
+_FULL_TESTS = "--full-tests" in sys.argv
+
+# 核心门禁（12 项）:导入自检 / 工具层 / 协议层 / 任务与派发链 / 写盘安全。
+# 只留「坏了就一定影响线上会话」的链路，任一失败即中止打包。
 _TEST_FILES = [
+    # 导入自检:核心模块导入期不抛异常（语法/导入回归的第一道闸）
+    "tests/test_imports.py",
+    # 工具层:注册表 + 基础工具（verify_edit/repo_probe/grep_callers/run_checks/digest_append）
+    "tests/test_tool_registry.py",
+    "tests/test_base_tools.py",
+    # 协议层:原生工具协议检测 + DSML 兜底解析（协议漏判会直接中断会话）
+    "tests/test_protocol_guard.py",
+    "tests/test_dsml_parse.py",
+    # 任务与派发链:任务单协议 / 任务文档读写 / 派发门禁 / 消息账本
     "tests/test_task_card.py",
+    "tests/test_task_tools.py",
+    "tests/test_dispatch_gate.py",
+    "tests/test_msg_ledger.py",
+    # 写盘安全:统一备份 / verify_edit 基线 / write_file 追加
+    "tests/test_backup_service.py",
+    "tests/test_verify_backup.py",
+    "tests/test_write_append.py",
+]
+
+# 可选回归（36 项）:场景/平台相关，默认不阻断打包。
+# 全量验证:python build.py --checks-only --full-tests
+_REGRESSION_TESTS = [
     "tests/test_verifier_b3.py",
     "tests/test_verifier_ext.py",
     "tests/test_slot_queue.py",
     "tests/test_context_builder.py",
-    "tests/test_msg_ledger.py",
     "tests/test_card_chain.py",
-    "tests/test_dispatch_gate.py",
     "tests/test_interaction_stats.py",
     "tests/test_prompt_lint.py",
     "tests/test_rag_busy.py",
@@ -59,14 +83,10 @@ _TEST_FILES = [
     "tests/test_secondary_order.py",
     "tests/test_interrupt_notify.py",
     "tests/test_system_notice.py",
-    "tests/test_base_tools.py",
     "tests/test_doc_tools.py",
     "tests/test_prompt_sync.py",
     "tests/test_manual_slim.py",
-    "tests/test_dsml_parse.py",
     "tests/test_stage1_tools.py",
-    "tests/test_protocol_guard.py",
-    "tests/test_tool_registry.py",
     "tests/test_mcp_store.py",
     "tests/test_recipes.py",
     "tests/test_web_tools.py",
@@ -74,41 +94,56 @@ _TEST_FILES = [
     "tests/test_mainline_dispatch.py",
     "tests/test_schedule_tools.py",
     "tests/test_task_reports.py",
-    "tests/test_backup_service.py",
-    "tests/test_verify_backup.py",
-    "tests/test_write_append.py",
     "tests/test_secondary_ledger.py",
-    "tests/test_task_tools.py",
+    "tests/test_plugin_state_v2.py",
+    "tests/test_plugin_runtime.py",
+    "tests/test_plugin_git.py",
+    "tests/test_plugin_audit.py",
+    "tests/test_external_manager.py",
     "tests/test_no_echo_pollution.py",
     "tests/test_no_sync_rag.py",
     "tests/test_stats_reset.py",
-    "tests/test_imports.py",
+    "tests/test_usage_stats.py",
+    "tests/test_chat_with_usage.py",
 ]
 
 
 def _prebuild_checks() -> None:
-    """打包前跑单测；任一失败立即中止。"""
+    """打包前跑单测；核心门禁任一失败立即中止。"""
     if _SKIP_TESTS:
         print("⚠️ 已跳过打包前测试（--skip-tests）")
         return
     import subprocess
     base = os.path.dirname(os.path.abspath(__file__))
-    print("🧪 打包前测试开始（失败即中止）...")
+    # 【T-121 门禁收窄】默认只跑核心门禁；--full-tests 连可选回归一起跑
+    files = list(_TEST_FILES) + (list(_REGRESSION_TESTS) if _FULL_TESTS else [])
+    _scope = (f"核心门禁 {len(_TEST_FILES)} 项"
+              + (f" + 可选回归 {len(_REGRESSION_TESTS)} 项" if _FULL_TESTS else ""))
+    print(f"🧪 打包前测试开始（{_scope}；失败即中止）...")
     failed = []
-    for rel in _TEST_FILES:
+    for rel in files:
         p = os.path.join(base, rel)
         if not os.path.exists(p):
             failed.append((rel, "文件不存在"))
             print(f"  ❌ {rel}: 文件不存在")
             continue
+        # 【T-121 输出编码】原实现 errors="ignore" 会直接吞掉非 UTF-8 字节，
+        # 失败时只剩一行乱码/警告。改为先按 UTF-8 解码，失败再回退 GBK。
         r = subprocess.run([sys.executable, p], cwd=base, capture_output=True,
-                           text=True, encoding="utf-8", errors="ignore",
                            env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"))
-        lines = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
+        _raw = (r.stdout or b"") + (r.stderr or b"")
+        try:
+            _txt = _raw.decode("utf-8")
+        except UnicodeDecodeError:
+            _txt = _raw.decode("gbk", errors="replace")
+        lines = _txt.strip().splitlines()
         summary = lines[-1] if lines else ""
         if r.returncode != 0:
-            failed.append((rel, summary or f"退出码 {r.returncode}"))
-            print(f"  ❌ {rel}: {summary or r.returncode}")
+            # 【T-121】失败时把所有 FAIL 行抓出来（末尾那行常是 warning/空行，看不出失败点）
+            _fails = [ln.strip() for ln in lines if "FAIL" in ln][:8]
+            why = " ; ".join(_fails) if _fails else (summary or f"退出码 {r.returncode}")
+            failed.append((rel, why))
+            print(f"  ❌ {rel}: {why}")
         else:
             print(f"  ✅ {rel}: {summary}")
     if failed:
@@ -116,7 +151,12 @@ def _prebuild_checks() -> None:
         for rel, why in failed:
             print(f"   - {rel}: {why}")
         sys.exit(2)
-    print("✅ 打包前测试全部通过\n")
+    if _FULL_TESTS:
+        print("✅ 打包前测试全部通过（含可选回归）\n")
+    else:
+        print(f"✅ 核心门禁 {len(_TEST_FILES)} 项全部通过"
+              f"（可选回归 {len(_REGRESSION_TESTS)} 项未跑；需要时: "
+              f"python build.py --checks-only --full-tests）\n")
 
     # 提示词冲突扫描（警告级，不阻断打包）
     try:
@@ -252,7 +292,7 @@ hidden_imports = [
     'tool_registry',        # 工具注册表（P0）
     'mcp_client',           # MCP 客户端（P1）
     'mcp_manager',          # MCP 持久会话
-    'mcp_store', 'mcp_tools', 'tool_recipes', 'desktop_tools', 'mainline_ensure', 'schedule_tools', 'task_reports', 'backup_service', 'debug_tools', 'uiautomation', 'comtypes',
+    'mcp_store', 'mcp_tools', 'tool_recipes', 'desktop_tools', 'mainline_ensure', 'schedule_tools', 'task_reports', 'backup_service', 'plugin_tools', 'plugin_runtime', 'plugin_audit', 'external_manager', 'debug_tools', 'uiautomation', 'comtypes',
     'mcp', 'mcp.client.stdio', 'mcp.server.mcpserver',
     'cache_diag',
     'usage_stats',

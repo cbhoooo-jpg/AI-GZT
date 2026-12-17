@@ -122,15 +122,59 @@ class ToolTemplateManager:
     PLUGIN_DIR = os.path.join(_BASE_DIR, "plugins")
     _plugin_templates = {}
     _enabled_plugins = set()
+    PLUGIN_STATE_FILE = os.path.join(_BASE_DIR, "plugin_state.json")
     # 预制插件模板配置
     PLUGIN_TEMPLATE_DIR = os.path.join(_BASE_DIR, "plugin_templates")
     _preset_templates = {}
+
+    @classmethod
+    def _load_plugin_state(cls):
+        try:
+            if os.path.isfile(cls.PLUGIN_STATE_FILE):
+                data = json.load(open(cls.PLUGIN_STATE_FILE, encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
+        except Exception:
+            pass
+        return {}
+
+    @classmethod
+    def _save_plugin_state(cls, state):
+        try:
+            os.makedirs(os.path.dirname(cls.PLUGIN_STATE_FILE), exist_ok=True)
+            tmp = cls.PLUGIN_STATE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(state or {}, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, cls.PLUGIN_STATE_FILE)
+        except Exception as e:
+            try:
+                print(f"[Plugin] 保存启用状态失败: {e}")
+            except Exception:
+                pass
+
+    @classmethod
+    def is_enabled(cls, plugin_id):
+        return str(plugin_id) in cls._enabled_plugins
+
+    @classmethod
+    def set_plugin_enabled(cls, plugin_id, enabled):
+        pid = str(plugin_id or "")
+        if not pid or pid not in cls._plugin_templates:
+            return False
+        if bool(enabled):
+            cls._enabled_plugins.add(pid)
+        else:
+            cls._enabled_plugins.discard(pid)
+        state = cls._load_plugin_state()
+        state[pid] = bool(enabled)
+        cls._save_plugin_state(state)
+        return True
 
     @classmethod
     def load_plugins(cls):
         """扫描plugins目录加载所有已启用的插件"""
         cls._plugin_templates = {}
         cls._enabled_plugins = set() # 每次加载清空已启用插件缓存
+        _state = cls._load_plugin_state()
         if not os.path.exists(cls.PLUGIN_DIR):
             os.makedirs(cls.PLUGIN_DIR, exist_ok=True)
             return
@@ -184,6 +228,10 @@ class ToolTemplateManager:
                     if "config" in config:
                         for item in config["config"]:
                             config["merged_config"][item["key"]] = item["default"]
+                # 清单 v2 默认值（兼容旧插件）
+                config.setdefault("api_version", "1")
+                config.setdefault("runtime", "python")
+                config.setdefault("capabilities", [])
                 # 从parameters中提取必填参数列表
                 required_params = [p["name"] for p in config["parameters"] if p.get("required", False)]
                 # 所有参数列表（必填+可选，全部加入结构支持传递）
@@ -194,13 +242,15 @@ class ToolTemplateManager:
                     "structure": {"__template_version": cls.TEMPLATE_VERSION, "name": config["plugin_id"], "parameters": {p: "" for p in all_params}},
                     "plugin_config": config
                 }
-                # 打印加载成功日志
-                print(f"✅ 加载插件成功:{config['name']}({config['plugin_id']})")
-                # 默认强制启用所有加载成功的插件
-                cls._enabled_plugins.add(config["plugin_id"])
+                # 启用状态：plugin_state.json 优先，其次 manifest.enabled（默认 true）
+                _pid = config["plugin_id"]
+                _enabled = _state.get(_pid, config.get("enabled", True))
+                if bool(_enabled):
+                    cls._enabled_plugins.add(_pid)
+                print(f"✅ 加载插件成功:{config['name']}({_pid}) enabled={bool(_enabled)}")
                 # 处理后台常驻模式插件
                 run_mode = config.get("run_mode", "lazy")
-                if run_mode == "daemon":
+                if run_mode == "daemon" and bool(_enabled) and str(config.get("runtime") or "python").lower() == "python":
                     try:
                         # 动态导入插件模块
                         module_name = f"plugins.{plugin_dir}.main"

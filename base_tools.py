@@ -41,6 +41,12 @@ _NOISE_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", "dist", "
 _TEXT_EXT = {".py", ".js", ".ts", ".vue", ".html", ".css", ".json", ".md", ".txt",
              ".yaml", ".yml", ".bat", ".sh", ".ini", ".toml"}
 
+# repo_probe 扫描上限：防止 AI 误把父目录/整盘当根导致事件循环长时间阻塞
+_REPO_PROBE_MAX_FILES = 3000
+# 【FIX-REPOPROBE-LIMIT-001】原 2.0 秒过低：475 个文件就触顶 truncated=true（大项目检索必漏）。
+# 实测单次 walk 3000 文件 < 1 秒，放宽到 8 秒；仍保留上限防 API 阻塞。
+_REPO_PROBE_MAX_SECONDS = 8.0
+
 
 def _work_root() -> str:
     """当前工作根:优先当前项目目录，其次仓库根。"""
@@ -225,7 +231,9 @@ def verify_edit(path: str, grep: str = "") -> str:
             except Exception:
                 before = ""
     if not _has_baseline:
-        return _ok({"ok": False, "changed": None,
+        # 【FIX-VERIFY-NOBASE-001】「无基线」≠「校验失败」：ok 置 True，另给 baseline/reason 标记，
+        # 旧实现返回 ok:False，容易被调用方误判为校验未通过。
+        return _ok({"ok": True, "changed": None, "baseline": False, "reason": "no_baseline",
                     "summary": "无编辑基线（该文件未经本工具写入，或基线已清理）；可先 edit 再 verify",
                     "file": os.path.relpath(ap, _repo_root()),
                     "lines": after.count("\n") + 1})
@@ -355,8 +363,27 @@ def run_tests(root: str = ".", args: str = "", timeout: str = "300") -> str:
         detail = _write_log("pytest", out)
         if r.returncode != 0 and ("lineno" in out and "missing from alias" in out or "load_setuptools_entrypoints" in out) and passed == 0 and failed == 0:
             return (f"❌ pytest 环境与当前 Python 不兼容（旧版 pytest 4.x）。"
-                    f"请在该 Python 环境执行：python -m pip install -U pytest；"
+                    f"请在该 Python 环境执行:python -m pip install -U pytest；"
                     f"已尝试 --assert=plain 与禁用插件，仍未跑起来（exit {r.returncode}）。")
+        # 【FIX-RUNTESTS-COLLECT-001】exit 5 = pytest 没收集到任何用例。
+        # 本项目 tests/ 大量脚本是 main() 风格（无 def test_），pytest 会收集到 0 条并返回 exit 5，
+        # 旧实现只回 "0 passed, 0 failed（exit 5）"，看不出是"环境坏了"还是"没有用例"。
+        if r.returncode == 5 or "no tests ran" in out.lower():
+            return _ok({"ok": False,
+                        "summary": ("pytest 未收集到任何用例（exit 5）——不是环境故障。"
+                                    "本仓库 tests/ 多数脚本是 main() 风格（无 def test_ 函数），"
+                                    "pytest 收集不到；可直接运行单个脚本，"
+                                    "或传 args 指定用例文件，例如 args='tests/test_imports.py'。"),
+                        "stats": {"passed": passed, "failed": failed}, "tail": tail,
+                        "detail_path": detail})
+        # 【FIX-RUNTESTS-COLLECT-001】收集阶段被执行 sys.exit() 的脚本打断 → pytest INTERNALERROR。
+        if "INTERNALERROR" in out and "SystemExit" in out:
+            return _ok({"ok": False,
+                        "summary": ("pytest 收集阶段被脚本内的 sys.exit() 打断（INTERNALERROR → SystemExit）:"
+                                    "tests/ 里有脚本在模块顶层直接执行 sys.exit，属 main() 风格。"
+                                    "请用 args 指定单个可被收集的用例文件，或直接运行该脚本。"),
+                        "stats": {"passed": passed, "failed": failed}, "tail": tail,
+                        "detail_path": detail})
         summary = (f"pytest: 约 {passed} 个用例通过（-q 无汇总行，exit {r.returncode}）"
                    if _approx else f"pytest: {passed} passed, {failed} failed（exit {r.returncode}）")
         if _pytest_compat:
@@ -399,29 +426,46 @@ def repo_probe(root: str = ".", depth: str = "2", pattern: str = "") -> str:
                 ext = os.path.splitext(fn)[1].lower() or "(无后缀)"
                 ext_count[ext] = ext_count.get(ext, 0) + 1
         matches = []
+        truncated = False
+        scanned = 0
+        deadline = time.monotonic() + _REPO_PROBE_MAX_SECONDS
         if pattern.strip():
             for dirpath, dirs, files in os.walk(ap):
+                if time.monotonic() > deadline or scanned >= _REPO_PROBE_MAX_FILES:
+                    truncated = True
+                    break
                 dirs[:] = [x for x in dirs if x not in _NOISE_DIRS]
                 for fn in files:
+                    if time.monotonic() > deadline or scanned >= _REPO_PROBE_MAX_FILES:
+                        truncated = True
+                        break
                     fp = os.path.join(dirpath, fn)
                     if os.path.splitext(fn)[1].lower() not in _TEXT_EXT:
                         continue
+                    scanned += 1
                     try:
+                        if os.path.getsize(fp) > 1024 * 1024:
+                            continue
                         with open(fp, "r", encoding="utf-8", errors="ignore") as f:
                             for i, ln in enumerate(f, 1):
                                 if pattern in ln:
                                     matches.append(f"{os.path.relpath(fp, base)}:{i}: {ln.strip()[:100]}")
                                     if len(matches) >= 30:
-                                        raise StopIteration
-                    except StopIteration:
-                        break
+                                        break
+                                if i % 200 == 0 and time.monotonic() > deadline:
+                                    truncated = True
+                                    break
                     except Exception:
                         continue
-                if len(matches) >= 30:
+                    if truncated or len(matches) >= 30:
+                        break
+                if truncated or len(matches) >= 30:
                     break
         stat = ", ".join(f"{k}:{v}" for k, v in sorted(ext_count.items(), key=lambda x: -x[1])[:8])
+        note = "扫描已达到时间/文件上限，结果可能不完整" if truncated else ""
         return _ok({"ok": True, "summary": f"{os.path.relpath(ap, _repo_root()) or '.'}: {total} 文件；{stat}",
-                    "dirs": tree[:20], "matches": matches, "total": total})
+                    "dirs": tree[:20], "matches": matches, "total": total,
+                    "truncated": truncated, "note": note})
     except Exception as e:
         return f"❌ 探测失败: {e}"
 
@@ -431,10 +475,26 @@ def repo_probe(root: str = ".", depth: str = "2", pattern: str = "") -> str:
 def grep_callers(symbol: str, root: str = ".", ext: str = "") -> str:
     if not symbol.strip():
         return "❌ 缺少参数 symbol"
-    ap = _safe_path(root) or _repo_root()
+    # 【FIX-GREP-EXT-002】路径越界/不存在时必须报错，不能静默回落到 _repo_root()：
+    # 旧实现 `_safe_path(root) or _repo_root()` 在 root 解析失败时改成扫仓库根，
+    # 结果表现为「0 命中」，调用方会误判为「没有调用点」（T-112 P-2 的真正触发原因）。
+    ap = _safe_path(root)
+    if ap is None:
+        # 【FIX-GREP-EXT-003】_safe_path 的越界边界是仓库根(repository_path)，相对路径却按
+        # 当前项目根(_work_root)解析；当项目根不在仓库根之下（如 repository_path=D:/仓库文件夹
+        # 而项目在 D:/AI仓库文件夹/AI智能助手）时，所有相对路径都会被拒。
+        # 这里补一条「按当前项目根解析」的兜底，且仍限制在项目根内，不放宽越界。
+        _w = _work_root()
+        _cand = os.path.normpath(root if os.path.isabs(root) else os.path.join(_w, root))
+        if _cand == _w or _cand.startswith(_w + os.sep):
+            ap = _cand
+    if ap is None:
+        return (f"❌ 路径被拒: {root}（仓库根 {_repo_root()}；项目根 {_work_root()}）")
     if not os.path.isdir(ap):
-        return f"❌ 目录不存在: {root}"
-    exts = [e.strip().lower() for e in ext.split(",") if e.strip()] if ext else []
+        return f"❌ 目录不存在: {root}（解析为 {ap}）"
+    # 【FIX-GREP-EXT-001】ext 归一化补前导点:os.path.splitext 返回的是 ".vue"，
+    # 旧实现传 ext=vue 得到 ["vue"] 与 ".vue" 永不匹配 → 恒 0 命中。
+    exts = [("." + e.strip().lower().lstrip(".")) for e in ext.split(",") if e.strip()] if ext else []
     hits: List[str] = []
     try:
         for dirpath, dirs, files in os.walk(ap):
@@ -459,7 +519,12 @@ def grep_callers(symbol: str, root: str = ".", ext: str = "") -> str:
                     continue
             if len(hits) >= 40:
                 break
-        return _ok({"ok": True, "summary": f"「{symbol}」命中 {len(hits)} 处",
+        # 【FIX-GREP-EXT-001】0 命中时给出可能被 ext/路径过滤排除的提示，避免误判"没有调用点"
+        _note = ""
+        if not hits:
+            _note = ("（0 命中；若确认存在，请检查 ext 参数与 root 路径是否过滤掉了目标文件，"
+                     "ext 可留空以扫描默认文本类型）")
+        return _ok({"ok": True, "summary": f"「{symbol}」命中 {len(hits)} 处{_note}",
                     "matches": hits})
     except Exception as e:
         return f"❌ 检索失败: {e}"
@@ -1119,10 +1184,12 @@ def backup_list(keyword: str = "", limit: str = "20") -> str:
         return f"❌ 读取备份失败: {e}"
 
 
-def backup_restore(entry_id: str = "") -> str:
+def backup_restore(entry_id: str = "", dry_run: str = "") -> str:
+    """【FIX-RESTORE-DRYRUN-001】dry_run 为真时只列出将被覆盖的文件，不写入任何文件。"""
     try:
         import backup_service as _bs
-        return _bs.restore(str(entry_id or ""))
+        _dry = str(dry_run or "").strip().lower() in ("1", "true", "yes", "y", "on")
+        return _bs.restore(str(entry_id or ""), dry_run=_dry)
     except Exception as e:
         return f"❌ 恢复备份失败: {e}"
 
@@ -1285,7 +1352,8 @@ def _dispatch_impl(name: str, p: Dict[str, Any]) -> Optional[str]:
         if name == "backup_list":
             return backup_list(str(g("keyword", default="")), str(g("limit", default="20")))
         if name == "backup_restore":
-            return backup_restore(str(g("entry_id", "id", default="")))
+            return backup_restore(str(g("entry_id", "id", default="")),
+                                  str(g("dry_run", default="")))
         if name in ("log_tail", "task_state_list", "task_state_get", "scheduler_status", "system_health"):
             import debug_tools as _dbg
             return _dbg.dispatch(name, p)

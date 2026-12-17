@@ -2044,6 +2044,41 @@ TASK_STATUS_RUNNING = "running"
 TASK_STATUS_SUCCESS = "success"
 TASK_STATUS_FAILED = "failed"
 
+# 【FIX-LOG-GROUP-001】工具 → 日志分类映射表（M-5）
+# 旧实现把 locate_symbol 失败写死成「文件操作」。改为按 tool_registry 的分组落表：
+# 读与探 / 写与改 / 执行 / 验证与质量 / 文档维护 / 定时 / 网络 / 桌面 / MCP / 插件，
+# 未登记的工具回退到「工具执行」。
+_TOOL_LOG_GROUP = {
+    "read_file": "读与探",
+    "read_media": "读与探",
+    "get_project_tree": "读与探",
+    "locate_symbol": "读与探",
+    "repo_probe": "读与探",
+    "grep_callers": "读与探",
+    "log_tail": "读与探",
+    "task_state_list": "读与探",
+    "task_state_get": "读与探",
+    "scheduler_status": "读与探",
+    "system_health": "读与探",
+    "edit_file": "写与改",
+    "create_file": "写与改",
+    "write_file": "写与改",
+    "delete_file": "写与改",
+    "rename_file": "写与改",
+    "backup_list": "写与改",
+    "backup_restore": "写与改",
+    "exec_cmd": "执行",
+    "query_background_task": "执行",
+    "cancel_background_task": "执行",
+    "run_checks": "验证与质量",
+    "run_tests": "验证与质量",
+    "verify_edit": "验证与质量",
+}
+
+def _log_group_for_tool(tool_name: str) -> str:
+    """按工具所属组取日志分类；未登记的工具回退「工具执行」。"""
+    return _TOOL_LOG_GROUP.get(str(tool_name or "").strip(), "工具执行")
+
 def add_operation_log(oper_type: str, content: str, status: str = "success"):
     """新增操作日志，自动记录时间，按倒序存储；ID全局单调递增，满500条滚动删除最早一条"""
     global OPERATION_LOGS, LOG_ID_COUNTER
@@ -3194,6 +3229,7 @@ async def _chat_impl(req: ChatRequest):
                     raise
 
             current_response = ""
+            _usage_snapshot = None
             current_calls += 1
             # 流式接收输出，逐块推送前端
             reasoning_content = ""
@@ -3256,46 +3292,9 @@ async def _chat_impl(req: ChatRequest):
                 if _u is None and isinstance(chunk, dict):
                     _u = chunk.get("usage")
                 if _u:
+                    # 只保留当前流最后一个 usage 快照。部分兼容接口会在每个
+                    # chunk 都返回累计 usage，逐块累加会把一次调用放大几百倍。
                     _usage_snapshot = _u
-                    try:
-                        def _ug(obj, key):
-                            v = getattr(obj, key, None)
-                            if v is None and isinstance(obj, dict):
-                                v = obj.get(key)
-                            return int(v or 0)
-                        _usage_total["prompt"] += _ug(_u, "prompt_tokens")
-                        _usage_total["completion"] += _ug(_u, "completion_tokens")
-                        _hit_v = _ug(_u, "prompt_cache_hit_tokens")
-                        _miss_v = _ug(_u, "prompt_cache_miss_tokens")
-                        # 兼容 OpenAI 风格 usage.prompt_tokens_details.cached_tokens
-                        if not _hit_v:
-                            try:
-                                _det = getattr(_u, "prompt_tokens_details", None)
-                                if _det is None and isinstance(_u, dict):
-                                    _det = _u.get("prompt_tokens_details")
-                                if _det is not None:
-                                    _hit_v = int((getattr(_det, "cached_tokens", 0)
-                                                  if not isinstance(_det, dict)
-                                                  else _det.get("cached_tokens", 0)) or 0)
-                            except Exception:
-                                pass
-                        _usage_total["hit"] += _hit_v
-                        _usage_total["miss"] += _miss_v or max(0, _ug(_u, "prompt_tokens") - _hit_v)
-                        # 逐次调用单独记一条，便于区分"每次请求"与"每轮合计"
-                        try:
-                            import usage_stats as _us_call
-                            _us_call.record(slot=_slot_no,
-                                            model=str(_slot_cfg.get("model_name", "")),
-                                            prompt_tokens=_ug(_u, "prompt_tokens"),
-                                            completion_tokens=_ug(_u, "completion_tokens"),
-                                            cache_hit=_hit_v,
-                                            cache_miss=_miss_v or max(0, _ug(_u, "prompt_tokens") - _hit_v),
-                                            source="api_call", session_id=req.session_id, calls=1)
-                        except Exception:
-                            pass
-                        _usage_total["calls"] += 1
-                    except Exception:
-                        pass
                 _choices = getattr(chunk, "choices", None)
                 if _choices is None and isinstance(chunk, dict):
                     _choices = chunk.get("choices") or []
@@ -3337,6 +3336,30 @@ async def _chat_impl(req: ChatRequest):
                     break
             # 通知生产者线程停止，释放底层流式连接
             _stream_stop.set()
+
+            # 当前 API 调用结束后只记一次真实用量（取最后一个累计快照）。
+            if _usage_snapshot is not None:
+                try:
+                    import usage_stats as _us_call
+                    _uv = _us_call.extract_usage(_usage_snapshot)
+                    _usage_total["prompt"] += _uv["prompt"]
+                    _usage_total["completion"] += _uv["completion"]
+                    _usage_total["hit"] += _uv["hit"]
+                    _usage_total["miss"] += _uv["miss"]
+                    _usage_total["calls"] += 1
+                    _us_call.record(
+                        slot=_slot_no,
+                        model=str(_slot_cfg.get("model_name", "")),
+                        prompt_tokens=_uv["prompt"],
+                        completion_tokens=_uv["completion"],
+                        cache_hit=_uv["hit"],
+                        cache_miss=_uv["miss"],
+                        source="api_call",
+                        session_id=req.session_id,
+                        calls=1,
+                    )
+                except Exception:
+                    pass
             
             # 最后推送完整的正式内容，对齐原有逻辑
             push_sse_message(req.session_id, {
@@ -3927,10 +3950,23 @@ async def _chat_impl(req: ChatRequest):
                                 all_exec_results.append(f"❌ 配方执行失败: {_rce}")
                             continue
 
+                        # ==================== 插件能力发现 / 安装 / 启用 ====================
+                        _plug_name = str(func_call.get("name") or "")
+                        if _plug_name in ("plugin_search", "plugin_install", "plugin_install_git", "plugin_set_enabled", "plugin_inspect", "plugin_audit"):
+                            try:
+                                import plugin_tools as _pt
+                                _plug_res = await asyncio.to_thread(
+                                    _pt.dispatch, _plug_name, func_call.get("parameters") or {})
+                                all_exec_results.append(f"🔧 插件能力结果（{_plug_name}）：\n{_plug_res}")
+                            except Exception as _pte:
+                                all_exec_results.append(f"❌ 插件工具失败: {_pte}")
+                            continue
+
                         # ==================== MCP 管理工具 ====================
                         _mcp_admin = str(func_call.get("name") or "")
                         if _mcp_admin in ("mcp_runtime_check", "mcp_install_preset", "mcp_test_server",
-                                          "mcp_enable", "mcp_config_get", "mcp_config_save"):
+                                          "mcp_enable", "mcp_config_get", "mcp_config_save",
+                                          "mcp_add_server", "mcp_remove_server"):
                             try:
                                 import mcp_tools as _mt
                                 _mcp_admin_res = await asyncio.to_thread(_mt.dispatch, _mcp_admin, func_call.get("parameters") or {})
@@ -4188,11 +4224,13 @@ async def _chat_impl(req: ChatRequest):
                             locate_result = ast_symbol_index.locate_symbol(symbol, file=file_arg or None, with_content=bool(with_content))
                             if not locate_result.get("found"):
                                 exec_result = f"❌ 未定位到符号「{symbol}」:{locate_result.get('message', '')}"
-                                add_operation_log("文件操作", exec_result, "error")
+                                # 【FIX-LOG-GROUP-001】按工具组落表，不再写死「文件操作」（M-5）
+                                add_operation_log(_log_group_for_tool("locate_symbol"), exec_result, "error")
                                 all_exec_results.append(exec_result)
                                 continue
                             exec_result = f"✅ 符号定位结果（共 {locate_result['match_count']} 处，匹配方式:{locate_result.get('match_type')}）:\n"
-                            add_operation_log("文件操作", f"✅ 符号定位结果:{symbol}\n")
+                            # 【FIX-LOG-GROUP-001】同上：成功分支也按组落表（M-5）
+                            add_operation_log(_log_group_for_tool("locate_symbol"), f"✅ 符号定位结果:{symbol}\n")
                             for m in locate_result["matches"]:
                                 header = (f"📄 符号:{m['qualified_name']}（类型:{m['type']}）\n"
                                           f"   文件:{m['file']}（绝对路径:{m['abs_path']}）\n"
@@ -4575,6 +4613,20 @@ async def _chat_impl(req: ChatRequest):
                             # 判断是否是插件
                             plugin_config = tool_template_manager.get_plugin_config(current_tool_name)
                             if plugin_config:
+                                if not tool_template_manager.is_enabled(current_tool_name):
+                                    exec_result = f"❌ 插件已禁用:{plugin_config.get('name', current_tool_name)}（请在插件页或 plugin_set_enabled 中启用）"
+                                    all_exec_results.append(exec_result)
+                                    continue
+                                if str(plugin_config.get("runtime") or "python").lower() in ("cli", "exe"):
+                                    try:
+                                        import plugin_runtime as _pr
+                                        _cli_out = await asyncio.to_thread(
+                                            _pr.execute_cli, current_tool_name,
+                                            func_call.get("parameters") or {})
+                                        all_exec_results.append(f"🔧 插件结果（{current_tool_name}）：\n{_cli_out}")
+                                    except Exception as _pre:
+                                        all_exec_results.append(f"❌ 插件执行失败: {_pre}")
+                                    continue
                                 # 权限校验
                                 allowed_perms = plugin_config.get("permissions", [])
                                 # 校验插件是否有执行权限（可扩展用户授权逻辑）
@@ -4846,21 +4898,10 @@ async def _chat_impl(req: ChatRequest):
     except Exception as _lse:
         print(f"⚠️ 账本保存失败（不影响对话）: {_lse}")
 
-    # 【2026-12-05】真实用量落盘（stream_options.include_usage 生效时才有）
+    # 每次 API 调用已在流结束时单独记账；这里仅打印本轮汇总，不能再写一条
+    # api_turn 汇总，否则看板会把同一批 token 重复统计一遍。
     try:
         if _usage_total["calls"] > 0:
-            import usage_stats as _us
-            _us.record(
-                slot=_slot_no,
-                model=str(_slot_cfg.get("model_name", "")),
-                prompt_tokens=_usage_total["prompt"],
-                completion_tokens=_usage_total["completion"],
-                cache_hit=_usage_total["hit"],
-                cache_miss=_usage_total["miss"],
-                source="api_turn",
-                session_id=req.session_id,
-                calls=int(_usage_total.get("calls") or 0),
-            )
             print(f"[Usage] 本轮 {_usage_total['calls']} 次调用累计: "
                   f"in={_usage_total['prompt']} out={_usage_total['completion']}")
     except Exception as _ue:
@@ -5104,7 +5145,16 @@ async def _chat_impl(req: ChatRequest):
                             main_turns=_turns_multi, payload_len=len(_req2))
                         print(f"[Dispatch] 多单派发 #{_ci}: slot={_s2} 角色={_asg} "
                               f"任务={(_disp2 or {}).get('task_id')} 排队={(_disp2 or {}).get('queued')}")
-                        _multi_done = True
+                        if (_disp2 or {}).get("ok"):
+                            _multi_done = True
+                        else:
+                            _m2msg = str((_disp2 or {}).get("msg") or "未知派发错误")
+                            add_operation_log("编排", f"任务派发失败: {_m2msg}", "error")
+                            try:
+                                if getattr(_orch, "_MAIN_INJECTOR", None):
+                                    _orch._MAIN_INJECTOR(f"【派发失败】{_m2msg}", "系统")
+                            except Exception:
+                                pass
                     except Exception as _me2:
                         print(f"[Dispatch] 第{_ci}张任务单派发失败: {_me2}")
                 if _multi_done:
@@ -5199,7 +5249,31 @@ async def _chat_impl(req: ChatRequest):
                                                 project_name=_task_project, card=_card,
                                                 main_turns=_turns_before,
                                                 payload_len=len(_payload))
-                _dispatched = True
+                _disp_ok = bool((_disp or {}).get("ok"))
+                if _disp_ok:
+                    _dispatched = True
+                    _req_ref = str((_card or {}).get("task_ref") or "").strip()
+                    if _req_ref and not (_disp or {}).get("reused"):
+                        _actual_tid = str((_disp or {}).get("task_id") or "")
+                        if _actual_tid and _actual_tid != _req_ref:
+                            _ref_msg = (f"任务 {_req_ref} 不存在，已按新任务创建为 {_actual_tid}；"
+                                        f"请使用实际任务号。")
+                        else:
+                            _ref_msg = f"任务 {_req_ref} 不存在，已按新任务创建 {_actual_tid}。"
+                        add_operation_log("编排", _ref_msg, "warning")
+                        try:
+                            if getattr(_orch, "_MAIN_INJECTOR", None):
+                                _orch._MAIN_INJECTOR(f"【派发提示】{_ref_msg}", "系统")
+                        except Exception:
+                            pass
+                else:
+                    _disp_msg = str((_disp or {}).get("msg") or "未知派发错误")
+                    add_operation_log("编排", f"任务派发失败: {_disp_msg}", "error")
+                    try:
+                        if getattr(_orch, "_MAIN_INJECTOR", None):
+                            _orch._MAIN_INJECTOR(f"【派发失败】{_disp_msg}", "系统")
+                    except Exception:
+                        pass
                 # 【2026-12-05 B4-lite】依赖等待 / 同文件冲突 → 显式留痕（不唤醒主控，避免事件循环死锁）
                 try:
                     if (_disp or {}).get("waiting"):
@@ -8738,6 +8812,54 @@ class PluginConfigSaveRequest(BaseModel):
     plugin_id: str
     config: Dict[str, Any]
 
+def _get_plugin_audit(plugin_id: str) -> Dict[str, Any]:
+    try:
+        import plugin_audit
+        return plugin_audit.get_audit(plugin_id)
+    except Exception:
+        return {}
+
+
+class PluginGitInstallRequest(BaseModel):
+    url: str
+    ref: str = ""
+    subdir: str = ""
+
+
+@app.post("/api/plugin/install_git")
+async def install_git_plugin(req: PluginGitInstallRequest):
+    """从前端/开发触发的 Git 插件安装。"""
+    try:
+        import asyncio
+        import plugin_tools
+        msg = await asyncio.to_thread(plugin_tools.install_git, req.url, req.ref, req.subdir)
+        return {"code": 200 if str(msg).startswith("✅") else 400, "msg": msg}
+    except Exception as e:
+        return {"code": 500, "msg": f"Git 插件安装失败: {e}"}
+
+
+@app.post("/api/plugin/audit")
+async def audit_plugin(req: PluginOperateRequest):
+    """执行插件权限静态审查并返回报告。"""
+    try:
+        import asyncio
+        import plugin_audit
+        res = await asyncio.to_thread(plugin_audit.run_audit, req.plugin_id, True)
+        return {"code": 200, "msg": plugin_audit.format_report(res), "audit": res}
+    except Exception as e:
+        return {"code": 500, "msg": f"插件审查失败: {e}"}
+
+
+@app.post("/api/plugin/inspect")
+async def inspect_plugin(req: PluginOperateRequest):
+    """查看插件信息/审查状态。"""
+    try:
+        import plugin_audit
+        return {"code": 200, "msg": plugin_audit.inspect_plugin(req.plugin_id)}
+    except Exception as e:
+        return {"code": 500, "msg": f"插件查看失败: {e}"}
+
+
 @app.get("/api/plugin/list")
 async def get_plugin_list():
     """获取所有已安装+可安装插件列表"""
@@ -8754,12 +8876,45 @@ async def get_plugin_list():
             "icon": config.get("icon", ""),
             "enabled": plugin_id in tool_template_manager._enabled_plugins,
             "permissions": config.get("permissions", []),
+            "runtime": config.get("runtime", "python"),
+            "api_version": config.get("api_version", "1"),
+            "capabilities": config.get("capabilities", []),
+            "compatibility": config.get("compatibility", {}),
+            "source": config.get("source", {}),
             "config": config.get("config", []),
-            "actions": config.get("actions", [])
+            "actions": config.get("actions", []),
+            "audit": _get_plugin_audit(plugin_id)
         })
     # 可安装插件（后续扩展云端插件市场）
     available = []
-    return {"code": 200, "data": {"installed": installed, "available": available}}
+    try:
+        import external_manager
+        external = external_manager.get_summary()
+    except Exception as e:
+        external = {"enabled": False, "error": f"读取外部插件管理器失败: {e}"}
+    return {"code": 200, "data": {"installed": installed, "available": available,
+                                   "external_manager": external}}
+
+@app.get("/api/plugin/external")
+async def get_external_manager():
+    """读取外部插件管理器状态（只读）。"""
+    try:
+        import external_manager
+        return {"code": 200, "data": external_manager.get_summary()}
+    except Exception as e:
+        return {"code": 500, "msg": f"读取外部插件管理器失败: {e}"}
+
+
+@app.post("/api/plugin/external/register")
+async def register_external_manager():
+    """把外部插件管理器注册为工作台 MCP Server。"""
+    try:
+        import external_manager
+        msg = external_manager.register_mcp_server()
+        return {"code": 200 if msg.startswith("✅") else 400, "msg": msg}
+    except Exception as e:
+        return {"code": 500, "msg": f"外部管理器接入失败: {e}"}
+
 
 @app.post("/api/plugin/install")
 async def install_plugin(req: PluginInstallRequest):
@@ -9037,6 +9192,12 @@ async def install_market_plugin(req: MarketInstallRequest):
     import asyncio
     try:
         result = await asyncio.to_thread(_install_market_plugin, req.plugin_id)
+        try:
+            if (result or {}).get("code") == 200:
+                import plugin_audit
+                plugin_audit.run_audit(req.plugin_id, True)
+        except Exception:
+            pass
         return result
     except Exception as e:
         return {"code": 500, "msg": f"安装失败:{str(e)}"}
@@ -9084,6 +9245,11 @@ async def install_local_plugin(plugin_file: UploadFile = File(...)):
             if plugin_name not in tool_template_manager._plugin_templates:
                 return {"code": 500, "msg": "文件解压完成但插件加载失败，请检查plugin.json与插件依赖"}
             add_operation_log("插件管理", f"✅ 上传安装插件成功:{plugin_name}")
+            try:
+                import plugin_audit
+                plugin_audit.run_audit(plugin_name, True)
+            except Exception:
+                pass
             return {"code": 200, "msg": "插件安装成功"}
         finally:
             # 6.无条件清理临时文件
@@ -9124,6 +9290,11 @@ async def install_plugin_folder(request: Request, plugin_name: str = Form(...), 
         # 重新加载插件
         tool_template_manager.load_plugins()
         add_operation_log("插件管理", f"✅ 上传文件夹安装插件成功:{plugin_name}")
+        try:
+            import plugin_audit
+            plugin_audit.run_audit(plugin_name, True)
+        except Exception:
+            pass
         return {"code": 200, "msg": "插件安装成功"}
     except Exception as e:
         return {"code": 500, "msg": f"安装失败:{str(e)}"}
@@ -9148,15 +9319,15 @@ async def uninstall_plugin(req: PluginOperateRequest):
 async def enable_plugin(req: PluginOperateRequest):
     """启用插件"""
     if req.plugin_id in tool_template_manager._plugin_templates:
-        tool_template_manager._enabled_plugins.add(req.plugin_id)
+        tool_template_manager.set_plugin_enabled(req.plugin_id, True)
         return {"code": 200, "msg": "插件已启用"}
     return {"code": 404, "msg": "插件不存在"}
 
 @app.post("/api/plugin/disable")
 async def disable_plugin(req: PluginOperateRequest):
     """禁用插件"""
-    if req.plugin_id in tool_template_manager._enabled_plugins:
-        tool_template_manager._enabled_plugins.remove(req.plugin_id)
+    if req.plugin_id in tool_template_manager._plugin_templates:
+        tool_template_manager.set_plugin_enabled(req.plugin_id, False)
         return {"code": 200, "msg": "插件已禁用"}
     return {"code": 404, "msg": "插件不存在"}
 @app.get("/api/plugin/config")

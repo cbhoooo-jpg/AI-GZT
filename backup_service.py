@@ -243,16 +243,51 @@ def list_entries(project: str = "", keyword: str = "", days: int = 0, limit: int
     return out
 
 
-def restore(entry_id: str) -> str:
+def restore(entry_id: str, dry_run: bool = False) -> str:
+    """按快照 ID 恢复文件到修改前版本。
+    【FIX-RESTORE-DRYRUN-001】dry_run=True 时只列出「将被覆盖的文件」与将被替换的现有内容概要，
+    不写入任何文件 —— 供回归/验收安全验证备份能力。
+    """
     e = next((x for x in reversed(_read_manifest()) if x.get("id") == entry_id), None)
     if not e:
         return f"❌ 备份记录不存在: {entry_id}"
     ap = e.get("abs_path") or ""
-    if not ap or not (os.path.normpath(ap).startswith(os.path.normpath(repo_root()))):
+    # 【FIX-RESTORE-DRYRUN-002】越界边界补上「当前项目根」:
+    # repo_root() 取 config.json 的 repository_path，可能不在项目根之上
+    # （当前 = D:/仓库文件夹，项目实际在 D:/AI仓库文件夹/AI智能助手），
+    # 合法快照会被误判「路径越界」→ dry_run 也拿不到结果。边界仍限定在
+    # 仓库根或项目根之内，不放宽校验。
+    _bounds = [os.path.normpath(repo_root())]
+    try:
+        import base_tools as _bt_b
+        _wr = os.path.normpath(str(_bt_b._work_root() or ""))
+        if _wr:
+            _bounds.append(_wr)
+    except Exception:
+        pass
+    _apn = os.path.normpath(ap) if ap else ""
+    if not ap or not any(_apn == b or _apn.startswith(b + os.sep) for b in _bounds):
         return "❌ 路径越界，拒绝恢复"
     obj = _obj_path(str(e.get("hash")))
     if not os.path.exists(obj):
         return "❌ 备份对象缺失"
+    if dry_run:
+        exist = os.path.isfile(ap)
+        backup_size = os.path.getsize(obj) if os.path.exists(obj) else 0
+        cur_size = os.path.getsize(ap) if exist else 0
+        try:
+            with open(obj, "r", encoding="utf-8", errors="ignore") as f:
+                _head = f.readline().strip()[:80]
+        except Exception:
+            _head = ""
+        return (f"🧪 试运行（未写入任何文件）\n"
+                f"将被覆盖的文件: {e.get('path')}\n"
+                f"绝对路径: {ap}\n"
+                f"文件当前是否存在: {'是' if exist else '否（将新建）'}\n"
+                f"当前大小: {cur_size} 字节 → 快照大小: {backup_size} 字节\n"
+                f"快照首行: {_head}\n"
+                f"快照时间: {e.get('time')}　来源: {e.get('source') or '修改'}\n"
+                f"确认无误后请去掉 dry_run 再调用一次执行真实恢复。")
     try:
         if os.path.isfile(ap):
             snapshot(ap, source="恢复前自动快照")

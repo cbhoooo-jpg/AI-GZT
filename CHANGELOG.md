@@ -6,6 +6,17 @@
 
 ## [Unreleased]
 
+### 插件体系第一阶段（2026-12-16）
+
+- 插件清单 v2：支持 `api_version` / `runtime` / `capabilities` / `compatibility` / `source`，旧清单兼容
+- 启用状态持久化：`plugin_state.json`；禁用插件不注入提示词，执行层拒绝调用；重启保持状态
+- 模型侧能力发现/安装：`plugin_search` / `plugin_install` / `plugin_set_enabled`；另新增 `plugin_install_git` 支持 Git 仓库插件
+- MCP 优先：`plugin_search` 列出 MCP 预设与已配置 MCP 服务；新增 `mcp_add_server` / `mcp_remove_server` 登记自定义 MCP（为图像生成等能力预留）
+- CLI 运行时：新增 `plugin_runtime.py`，支持 `runtime=cli/exe` 子进程 JSON 通信
+- 现有 4 款插件补充 v2 元数据；插件页显示 runtime/source/capabilities
+- 新增插件审查：`plugin_inspect` / `plugin_audit`（声明权限与代码风险静态检查，结果写入 `plugin_audit.json`）
+- 插件页新增 Git 仓库安装入口、审查按钮和审查状态展示
+
 ### 工具层与上下文（2026-12-16）
 
 - **统一消息账本**:主控与次级模型统一读写 `sessions/ledger/`；旧 `latest_chat_history_*` / `latest_secondary_history_*` 不再写入，旧文件首次读取时迁移为 `.migrated`；移除「记忆」导航、记忆管理/记忆文件/记忆召回页面

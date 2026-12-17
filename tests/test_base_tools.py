@@ -45,7 +45,12 @@ def main():
     f2 = os.path.join(tmp, "b.py")
     open(f2, "w", encoding="utf-8").write("x=1\n")
     r2 = json.loads(B.verify_edit(f2))
-    check("无基线返回提示", r2.get("ok") is False and "基线" in str(r2.get("summary")), r2)
+    # 【FIX-VERIFY-NOBASE-001】「无基线」不再是 ok:False（会被误读成校验未通过）:
+    # 现返回 ok:True + baseline:False + reason:"no_baseline"，断言按新语义走。
+    check("无基线返回提示",
+          r2.get("ok") is True and r2.get("baseline") is False
+          and r2.get("reason") == "no_baseline"
+          and "基线" in str(r2.get("summary")), r2)
 
     # repo_probe
     os.makedirs(os.path.join(tmp, "src"), exist_ok=True)

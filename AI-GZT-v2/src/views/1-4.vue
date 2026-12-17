@@ -151,7 +151,7 @@ async function saveConfig() {
 }
 
 // ---------------- MCP 服务管理 ----------------
-const mcpServers = ref<Array<{ name: string; command: string; argsText: string; enabled: boolean }>>([])
+const mcpServers = ref<Array<{ name: string; command: string; argsText: string; enabled: boolean; _raw?: any }>>([])
 const recipeList = ref<Array<any>>([])
 async function loadRecipes() {
   try {
@@ -176,6 +176,7 @@ async function loadMcpServers() {
       command: x.command || '',
       argsText: Array.isArray(x.args) ? x.args.join(' ') : '',
       enabled: x.enabled !== false,
+      _raw: x,
     }))
   } catch (e) {
     console.error('加载 MCP 配置失败', e)
@@ -183,25 +184,29 @@ async function loadMcpServers() {
 }
 
 function addMcp() {
-  mcpServers.value.push({ name: '', command: '', argsText: '', enabled: true })
+  mcpServers.value.push({ name: '', command: '', argsText: '', enabled: true, _raw: {} })
 }
 
-function removeMcp(idx: number) {
+async function removeMcp(idx: number) {
+  const s = mcpServers.value[idx]
+  if (!s) return
+  if (!confirm(`删除 MCP 服务「${s.name || '(未命名)'}」？`)) return
   mcpServers.value.splice(idx, 1)
+  await saveMcp()
 }
 
 function addPlaywrightPreset() {
-  mcpServers.value.push({ name: 'playwright', command: 'npx', argsText: '@playwright/mcp@latest', enabled: false })
+  mcpServers.value.push({ name: 'playwright', command: 'npx', argsText: '@playwright/mcp@latest', enabled: false, _raw: { preset: 'playwright' } })
 }
 
-async function testMcp(srv: { name: string; command: string; argsText: string; enabled: boolean }) {
+async function testMcp(srv: { name: string; command: string; argsText: string; enabled: boolean; _raw?: any }) {
   mcpTip.value = '测试中…'
   try {
     const data: any = await post('/api/mcp/test', {
       name: srv.name,
       command: srv.command,
       args: srv.argsText.split(/\s+/).filter(Boolean),
-      env: {},
+      env: srv._raw?.env || {},
       enabled: true,
     }, 60000)
     mcpTip.value = `连接成功：${(Array.isArray(data) ? data : []).join(', ')}`
@@ -213,10 +218,10 @@ async function testMcp(srv: { name: string; command: string; argsText: string; e
 async function saveMcp() {
   try {
     const payload = mcpServers.value.map((s) => ({
+      ...(s._raw || {}),
       name: s.name.trim(),
       command: s.command.trim(),
       args: s.argsText.split(/\s+/).filter(Boolean),
-      env: {},
       enabled: !!s.enabled,
     }))
     await post('/api/mcp/servers', { servers: payload })

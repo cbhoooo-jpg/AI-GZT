@@ -123,7 +123,8 @@
                   <div v-else class="box-div-e9vp9">
                     <img class="box-span-fq7xn" src="/assets/icons/logo.png" alt="AI" />
                     <div class="box-div-tn7ye" :class="{ 'msg-folded': m.collapsed }">
-                      <span class="box-span-faprc">{{ m.content }}</span>
+                      <!-- 【BLANK-001】展示层收敛:气泡开头与工具调用起始标记前的连续空行（不改数据、不落盘） -->
+                      <span class="box-span-faprc">{{ normalizeBubbleText(m.content) }}</span>
                     </div>
                     <div class="box-div-msgact">
                       <button class="box-button-msgact" type="button" @click="toggleFold(m)">{{ m.collapsed ? '▸' : '▾' }}</button>
@@ -217,6 +218,8 @@ import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 // 【人设名展示】读取 9 槽位模型配置:用于取主控（slot=1）的 persona_name 显示在标题区
 import { listModels } from '@/api/model'
+// 【BLANK-001】气泡文本展示层规范化（只影响渲染，不回写数据）
+import { normalizeBubbleText } from '@/utils/bubbleText'
 
 /** 路由实例:由导航按钮的点击跳转使用（第 18 批自动生成） */
 const router = useRouter()

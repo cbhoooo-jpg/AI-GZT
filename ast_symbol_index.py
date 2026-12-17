@@ -337,12 +337,15 @@ def locate_symbol(symbol, file=None, with_content=True):
     index = _get_index(repo_path)
     matches, match_type = _match_entries(index, symbol, file)
     if not matches:
+        # 【FIX-LOCATE-HINT-001】只接受符号名（如 locate_symbol / main），
+        # 传「def main」「class Foo」这类带关键字的写法不会命中（P-7）。
         return {
             "found": False,
             "symbol": symbol,
             "match_count": 0,
             "matches": [],
-            "message": "未找到该符号，可改用 rag_search 或 exec_cmd findstr 检索。",
+            "message": ("未找到该符号。symbol 只填符号名本身（如 locate_symbol、main），"
+                        "不要带 def/class/括号；可改用 rag_search 或 exec_cmd findstr 检索。"),
         }
 
     results = [_make_result(entry, abs_path, repo_path, with_content) for abs_path, entry in matches]

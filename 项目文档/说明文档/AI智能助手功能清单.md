@@ -29,6 +29,10 @@
 | 语音能力 | 语音识别推理 | 本地语音识别推理:懒加载模型、VAD 可选、失败返回中文原因不抛异常 | ✅ 已实现 | asr_engine.py |
 | 语音能力 | ASR 模型管理 | 语音识别模型状态查询、分块下载断点续传、删除 | ✅ 已实现 | asr_manager.py |
 | 插件体系 | 插件管理器 | 支持插件加载、配置读取、一键生成插件模板、全量插件列表合并 | ✅ 已实现 | tool_template_manager.py |
+| 插件体系 | 插件清单 v2 与启用状态 | `api_version/runtime/capabilities/compatibility/source`；`plugin_state.json` 持久化，禁用插件不注入/不可执行 | ✅ 已实现 | tool_template_manager.py |
+| 插件体系 | 能力发现/安装 | `plugin_search` / `plugin_install` / `plugin_set_enabled`；MCP 预设与自定义 MCP 服务可登记 | ✅ 已实现 | plugin_tools.py、mcp_tools.py |
+| 插件体系 | CLI/EXE 运行时 | `runtime=cli/exe` 通过 stdin JSON/stdout 子进程运行，支持超时/环境/工作目录 | ✅ 已实现 | plugin_runtime.py |
+| 插件体系 | Git/前端安装与权限审查 | 插件页支持从 Git 仓库安装；`plugin_inspect`/`plugin_audit` 做声明与风险审查；`plugin_audit.json` 持久化并在插件页展示审查状态 | ✅ 已实现 | plugin_audit.py、api_server.py、8.vue |
 | 插件体系 | 文件格式转换插件 | 支持图片格式互转、MD转Word、MD转Excel，批量转换、容错校验 | ✅ 已实现 | plugins/file_converter/（市场安装） |
 | 插件体系 | 进程监控插件 | 高危进程实时监控、弹窗确认、白名单管理、顽固进程强制终止 | ✅ 已实现 | plugins/process_monitor/（市场安装） |
 | 插件体系 | 安全文件编辑插件 | 独立参数通道，避免编辑内容包含关键词导致的截断问题 | ✅ 已实现 | plugins/safe_file_editor/（市场安装） |

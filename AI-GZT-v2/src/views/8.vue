@@ -26,6 +26,28 @@
                 <input ref="folderInputRef" type="file" webkitdirectory directory multiple class="pl-hidden-input" @change="handleFolderImport" />
               </div>
             </div>
+            <div class="pl-git-bar">
+              <input v-model="gitUrl" class="pl-input" placeholder="Git 仓库地址（https://... 或 git@...）" />
+              <input v-model="gitRef" class="pl-input pl-input-sm" placeholder="分支/标签（可选）" />
+              <input v-model="gitSubdir" class="pl-input pl-input-sm" placeholder="插件子目录（可选）" />
+              <button class="pl-btn pl-btn-primary" type="button" :disabled="gitInstalling" @click="installGitPlugin">
+                {{ gitInstalling ? '安装中...' : '从 Git 安装' }}
+              </button>
+            </div>
+            <div v-if="externalManager && externalManager.enabled" class="pl-external">
+              <div class="pl-external-head">
+                <h3>外部插件管理器</h3>
+                <span class="pl-badge" :class="externalManager.ok ? 'is-on' : 'is-off'">{{ externalManager.ok ? '运行中' : '未连接' }}</span>
+                <button class="pl-btn pl-btn-primary" type="button" @click="registerExternalManager">接入工作台 MCP</button>
+              </div>
+              <p class="pl-sub">外部管理器：{{ externalManager.name || 'AI-GZT Plugin Manager' }} · 工具 {{ externalManager.tool_count || 0 }} 个</p>
+              <div v-for="p in (externalManager.providers || [])" :key="p.id" class="pl-external-provider">
+                <span class="pl-external-id">{{ p.id }}</span>
+                <span class="pl-audit-status" :class="p.running ? 'is-passed' : 'is-failed'">{{ p.running ? '运行中' : '异常' }}</span>
+                <span v-for="t in (p.tools || [])" :key="t" class="pl-perm">{{ t }}</span>
+              </div>
+              <p v-if="externalManager.error" class="pl-audit-status is-failed">{{ externalManager.error }}</p>
+            </div>
             <div class="box-div-gro4u"></div>
             <div class="box-div-vd5lx">
               <div v-for="plugin in installedPlugins" :key="plugin.plugin_id" class="pl-card">
@@ -34,20 +56,26 @@
                     <span class="pl-icon">🧩</span>
                     <div>
                       <h4 class="pl-name">{{ plugin.name }}</h4>
-                      <p class="pl-sub">v{{ plugin.version }} · 作者:{{ plugin.author }}</p>
+                      <p class="pl-sub">v{{ plugin.version }} · 作者:{{ plugin.author }} · {{ plugin.runtime || 'python' }} · 来源:{{ (plugin.source && plugin.source.type) || '未知' }}</p>
                     </div>
                   </div>
                   <span class="pl-badge" :class="plugin.enabled ? 'is-on' : 'is-off'">{{ plugin.enabled ? '启用' : '已禁用' }}</span>
                 </div>
                 <p class="pl-desc">{{ plugin.description }}</p>
+                <p class="pl-audit" :title="auditTitle(plugin)">
+                  审查：<span :class="'pl-audit-status is-' + auditKey(plugin)">{{ auditLabel(plugin) }}</span>
+                  <span v-if="auditFindings(plugin)" class="pl-audit-count">· {{ auditFindings(plugin) }} 条发现</span>
+                </p>
                 <div class="pl-perms">
                   <span v-for="p in (plugin.permissions || [])" :key="p" class="pl-perm">{{ p }}</span>
+                  <span v-for="c in (plugin.capabilities || [])" :key="'cap-'+c" class="pl-perm">能力:{{ c }}</span>
                 </div>
                 <div class="pl-actions">
                   <button v-if="plugin.enabled" class="pl-btn" type="button" @click="operatePlugin(plugin.plugin_id, 'disable')">禁用</button>
                   <button v-else class="pl-btn" type="button" @click="operatePlugin(plugin.plugin_id, 'enable')">启用</button>
                   <button class="pl-btn pl-btn-danger" type="button" @click="operatePlugin(plugin.plugin_id, 'uninstall')">卸载</button>
                   <button class="pl-btn" type="button" @click="openPluginConfig(plugin.plugin_id)">配置</button>
+                  <button class="pl-btn" type="button" @click="auditPlugin(plugin.plugin_id)">审查</button>
                   <button v-for="action in (plugin.actions || [])" :key="action.key" class="pl-btn" type="button" @click="executePluginAction(plugin.plugin_id, action.key)">
                     {{ action.label }}
                   </button>
@@ -143,6 +171,10 @@ interface InstalledPlugin {
   description: string
   enabled: boolean
   permissions?: string[]
+  runtime?: string
+  capabilities?: string[]
+  source?: { type?: string }
+  audit?: { status?: string; ts?: string; findings?: Array<{ level?: string; message?: string }> }
   actions?: PluginAction[]
 }
 
@@ -158,7 +190,22 @@ interface ConfigItem {
   options?: Array<string | { value: string; label: string }>
 }
 
+interface ExternalManager {
+  enabled?: boolean
+  ok?: boolean
+  name?: string
+  version?: string
+  tool_count?: number
+  error?: string
+  providers?: Array<{ id?: string; running?: boolean; tools?: string[]; error?: string }>
+}
+
 const installedPlugins = ref<InstalledPlugin[]>([])
+const externalManager = ref<ExternalManager | null>(null)
+const gitUrl = ref('')
+const gitRef = ref('')
+const gitSubdir = ref('')
+const gitInstalling = ref(false)
 const zipInputRef = ref<HTMLInputElement | null>(null)
 const folderInputRef = ref<HTMLInputElement | null>(null)
 
@@ -172,8 +219,9 @@ const configSupportTest = ref(false)
 /** 加载已安装插件列表 */
 async function loadPlugins() {
   try {
-    const data = await get<{ installed: InstalledPlugin[] }>('/api/plugin/list')
+    const data = await get<{ installed: InstalledPlugin[]; external_manager?: ExternalManager }>('/api/plugin/list')
     installedPlugins.value = data.installed || []
+    externalManager.value = data.external_manager || null
   } catch (e) {
     console.error('加载插件列表失败', e)
   }
@@ -272,6 +320,85 @@ async function executePluginAction(pluginId: string, actionKey: string) {
     console.error('执行操作失败', e)
     window.alert('操作执行失败，请检查服务是否正常')
   }
+}
+
+/** 从 Git 仓库安装插件（前端入口） */
+async function installGitPlugin() {
+  const url = gitUrl.value.trim()
+  if (!url) {
+    window.alert('请填写 Git 仓库地址')
+    return
+  }
+  gitInstalling.value = true
+  try {
+    const res: any = await post('/api/plugin/install_git', {
+      url,
+      ref: gitRef.value.trim(),
+      subdir: gitSubdir.value.trim(),
+    })
+    window.alert(res.msg || (res.code === 200 ? '安装成功' : '安装失败'))
+    if (res.code === 200) {
+      gitUrl.value = ''
+      gitRef.value = ''
+      gitSubdir.value = ''
+      loadPlugins()
+    }
+  } catch (e) {
+    console.error('Git 插件安装失败', e)
+    window.alert('Git 插件安装失败，请检查地址或网络')
+  } finally {
+    gitInstalling.value = false
+  }
+}
+
+/** 把外部管理器注册到工作台 MCP 配置 */
+async function registerExternalManager() {
+  try {
+    const res: any = await post('/api/plugin/external/register', {})
+    window.alert(res.msg || '操作完成')
+    loadPlugins()
+  } catch (e) {
+    console.error('注册外部管理器失败', e)
+    window.alert('注册外部管理器失败，请检查管理器配置')
+  }
+}
+
+/** 执行插件权限审查 */
+async function auditPlugin(pluginId: string) {
+  try {
+    const res: any = await post('/api/plugin/audit', { plugin_id: pluginId })
+    window.alert(res.msg || '审查完成')
+    loadPlugins()
+  } catch (e) {
+    console.error('插件审查失败', e)
+    window.alert('插件审查失败，请重试')
+  }
+}
+
+function auditKey(plugin: InstalledPlugin) {
+  const s = plugin.audit?.status
+  if (s === 'passed') return 'passed'
+  if (s === 'failed') return 'failed'
+  if (s === 'warning') return 'warning'
+  return 'pending'
+}
+
+function auditLabel(plugin: InstalledPlugin) {
+  const s = plugin.audit?.status
+  if (s === 'passed') return '通过'
+  if (s === 'failed') return '失败'
+  if (s === 'warning') return '有警告'
+  return '未审查'
+}
+
+function auditFindings(plugin: InstalledPlugin) {
+  return plugin.audit?.findings?.length || 0
+}
+
+function auditTitle(plugin: InstalledPlugin) {
+  const f = plugin.audit?.findings || []
+  if (!f.length) return '尚无审查发现'
+  return f.map((x) => `[${x.level || 'info'}] ${x.message || ''}`).join('\n')
 }
 
 /** 打开插件配置弹窗（读取磁盘最新配置，强制禁用浏览器缓存） */
@@ -670,6 +797,75 @@ onMounted(loadPlugins)
 }
 .pl-hidden-input {
   display: none;
+}
+.pl-git-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 10px;
+}
+.pl-input {
+  height: 30px;
+  border: 1px solid #dcdfe6;
+  border-radius: 6px;
+  padding: 0 10px;
+  font-size: 13px;
+  color: #1f2329;
+  flex: 1 1 280px;
+  min-width: 180px;
+  outline: none;
+}
+.pl-input-sm {
+  flex: 0 1 150px;
+  min-width: 110px;
+}
+.pl-audit {
+  font-size: 12px;
+  color: #86909c;
+  margin: 0 0 8px;
+}
+.pl-audit-status {
+  font-weight: 600;
+}
+.pl-audit-status.is-passed { color: #00b42a; }
+.pl-audit-status.is-warning { color: #d97706; }
+.pl-audit-status.is-failed { color: #f53f3f; }
+.pl-audit-status.is-pending { color: #86909c; }
+.pl-audit-count { margin-left: 4px; }
+.pl-external {
+  border: 1px dashed #9fb8d8;
+  border-radius: 8px;
+  padding: 12px;
+  margin-top: 12px;
+  background: #f7fbff;
+}
+.pl-external-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.pl-external-head h3 {
+  margin: 0;
+  font-size: 15px;
+  color: #1f2329;
+}
+.pl-external-head .pl-btn {
+  margin-left: auto;
+}
+.pl-external-provider {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 8px 0;
+  border-top: 1px solid #e5e6eb;
+}
+.pl-external-id {
+  font-weight: 600;
+  color: #1f2329;
+  font-size: 13px;
 }
 .pl-card {
   border: 1px solid #e5e6eb;

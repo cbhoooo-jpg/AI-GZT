@@ -80,7 +80,7 @@ hidden_imports = [
     'tool_registry',        # 工具注册表（P0）
     'mcp_client',           # MCP 客户端（P1）
     'mcp_manager',          # MCP 持久会话
-    'mcp_store', 'mcp_tools', 'tool_recipes', 'desktop_tools', 'mainline_ensure', 'schedule_tools', 'task_reports', 'backup_service', 'debug_tools', 'uiautomation', 'comtypes',
+    'mcp_store', 'mcp_tools', 'tool_recipes', 'desktop_tools', 'mainline_ensure', 'schedule_tools', 'task_reports', 'backup_service', 'plugin_tools', 'plugin_runtime', 'plugin_audit', 'external_manager', 'debug_tools', 'uiautomation', 'comtypes',
     'mcp', 'mcp.client.stdio', 'mcp.server.mcpserver',
     'cache_diag',
     'usage_stats',
@@ -177,7 +177,8 @@ excludes = [
     'certifi', 'charset_normalizer', 'idna', 'urllib3', 'requests',
     # OpenAI 及各传输层依赖
     'openai', 'httpx', 'httpcore', 'h11', 'anyio', 'sniffio',
-    'distro', 'tqdm', 'annotated_types', 'typing_extensions', 'jiter',
+    'distro', 'tqdm', 'annotated_types', 'typing_extensions', 'typing_inspection',
+    'typing_inspection.typing_objects', 'typing_inspection.introspection', 'jiter',
     # Web 服务剩余件
     'starlette', 'click',
     # 资讯采集/定时任务/截图/拼音等可选功能依赖

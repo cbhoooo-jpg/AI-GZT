@@ -59,7 +59,8 @@
                 <!-- 【头像接入】原「AI」文字徽标 → 本页槽位头像（圆形透明底 PNG，CSS 已同步去蓝底） -->
                 <img class="box-span-4x3up" :src="secAvatarUrl" alt="AI" />
                 <div class="box-div-kdism" :class="{ 'msg-folded': m.collapsed }">
-                  <span class="box-span-qexcn">{{ m.content }}</span>
+                  <!-- 【BLANK-001】展示层收敛:气泡开头与工具调用起始标记前的连续空行（不改数据、不落盘） -->
+                  <span class="box-span-qexcn">{{ normalizeBubbleText(m.content) }}</span>
                 </div>
                 <div class="box-div-msgact">
                   <button class="box-button-msgact" type="button" @click="toggleFold(m)">{{ m.collapsed ? '▸' : '▾' }}</button>
@@ -142,6 +143,8 @@
 import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import LayoutPageO0x2f from '@/layouts/LayoutPageO0x2f.vue'
+// 【BLANK-001】气泡文本展示层规范化（只影响渲染，不回写数据）
+import { normalizeBubbleText } from '@/utils/bubbleText'
 /* 阶段5-1（V1 主线口径）:任务卡已融入消息流，listTasks / abortTask / TaskListItem 均已不再需要 */
 
 /** 路由实例:由导航按钮的点击跳转使用（第 18 批自动生成） */
