@@ -1,4 +1,4 @@
-# ============================================================
+﻿# ============================================================
 # 发布GiteeRelease.ps1 — AI智能助手 V2.0 Gitee Release 发布脚本
 # 用法: $env:GITEE_TOKEN="令牌"; powershell -ExecutionPolicy Bypass -File 发布GiteeRelease.ps1 -Step All
 # 说明: Gitee 单附件上限 100MB，本脚本只上传外置依赖版(21.84MB)；完整版 154MB 超限不发
@@ -14,7 +14,7 @@ $ErrorActionPreference = 'Stop'
 
 # ===== 配置（Gitee 仓库 / Release 标签 / 附件路径）=====
 $Repo        = 'chen-bohan3000/ai-gzt'
-$Tag         = 'v2.0.0'
+$Tag         = 'v2.0.6'
 $ReleaseName = 'AI智能助手 V2.0'
 $ExePath     = Join-Path $PSScriptRoot 'dist\AI_GZT_NoDeps_Setup_V2.0.exe'
 $AssetName   = 'AI_GZT_NoDeps_Setup_V2.0.exe'

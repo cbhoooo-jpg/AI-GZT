@@ -67,8 +67,9 @@ _oss_path_cleanup.py
 push_log.txt
 push_err.txt
 
-# ===== GitHub Release 发布状态缓存（本机临时文件，不进仓库） =====
+# ===== GitHub Release 发布状态缓存（本机临时文件，不进仓库）=====
 release_info.json
+release_info_gitee.json
 
 # ===== 运行时自动生成的数据/配置（首次启动自动创建，禁止提交） =====
 file_upload_map.json
