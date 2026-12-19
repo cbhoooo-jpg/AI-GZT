@@ -30,6 +30,7 @@ from pydantic import BaseModel, field_validator
 import uvicorn
 import re
 import platform
+import loop_guard as _loop_guard
 # 【B1】任务单协议（顶层导入:PyInstaller 静态分析才能收集到；缺失时降级为 None）
 try:
     import task_card
@@ -291,11 +292,13 @@ def load_config() -> Dict:
             "save_to_disk": True,            # 完整结果是否落盘
             "output_dir_name": "tool_outputs", # 落盘目录名（打包时exe同级）
             "max_saved_files": 50,          # 落盘文件最多保留个数
-            "exec_cmd_timeout": 60,          # exec_cmd超时秒数
-            "aging_enabled": True,           # 跨轮老化总开关
-            "aging_keep_rounds": 4,          # 保护代数:最近N代工具结果完整保留
-            "aging_trigger_chars": 250000,    # messages总字符超此值才触发老化
-            "aging_max_per_round": 3         # 单轮最多归档条数
+            "exec_cmd_timeout": 60,          # exec_cmd秒数
+        },
+        # 【BG-WAKE-001】后台任务配置（超时转后台 / 结束唤醒主控）
+        "bg_task": {
+            "enabled": True,            # 超时命令是否自动提升为后台任务
+            "wake_on_done": True,       # 后台任务结束时是否唤醒主控
+            "wake_min_seconds": 0,      # 运行时长低于此秒数不唤醒（0=不限制）
         }
     }
     if os.path.exists(CONFIG_PATH):
@@ -387,6 +390,7 @@ _MODEL_SLOT_FIELDS = {
     "temperature": 0.5,       # 温度参数
     "max_tokens": 0,          # 单次输出上限（0=自动，调用时不发送该参数，自动使用模型上限）
     "max_reply_rounds": 20,   # 每轮回复次数上限（承接旧界面「回复上限」的循环次数语义）
+    "context_window_tokens": 1000000,  # 该模型的上下文窗口（0=回退全局 context_window_tokens）
     "compact_threshold_ratio": 0.35,  # 上下文压缩阈值（占窗口比例）
     "compact_retain_ratio": 0.10,     # 压缩后保留比例
     "enabled_plugins": [],    # 已启用插件ID列表（空数组=全量注入，向后兼容）
@@ -739,6 +743,22 @@ def _format_wake_batch(batch: list) -> str:
     return "\n".join(lines)[:8000]
 
 
+def _build_main_chat_payload(query: str, session_id: str) -> Dict:
+    """内部唤醒主控时的请求体：与用户对话页请求参数保持一致。
+
+    用户对话页固定发送 thinking=true、model_slot=1；开发回报、
+    系统通知、定时任务等所有内部唤醒都必须走同一口径，避免
+    同一会话在两条入口之间切换请求模式而破坏前缀缓存。
+    """
+    return {
+        "query": str(query or ""),
+        "session_id": str(session_id or "default"),
+        "thinking": True,
+        "attachments": [],
+        "model_slot": 1,
+    }
+
+
 def _enqueue_main_wake(text: str, sender: str = "", task_id: str = "",
                        session_id: str = "default") -> None:
     """回报进队列（不直接唤醒）:由 worker 在合并窗口后统一提交。"""
@@ -795,7 +815,7 @@ def _wake_worker(session_id: str) -> None:
                 try:
                     _resp = httpx.post(
                         f"http://127.0.0.1:{port}/api/chat",
-                        json={"query": query, "session_id": session_id, "attachments": []},
+                        json=_build_main_chat_payload(query, session_id),
                         timeout=600,
                     )
                     if _resp.status_code == 200:
@@ -1703,8 +1723,8 @@ background_task_manager.background_task_manager.set_sse_pusher(push_sse_message)
 
 
 def _bg_done_notify(snap):
-    """后台任务完成：写系统通知；若只有一个进行中任务，推进其任务文档。
-    不做模型唤醒、不额外调用模型。"""
+    """后台任务完成：写系统通知；若只有一个进行中任务，推进其任务文档；
+    末尾按配置唤醒主控（走回报合并队列，不直接调 wake_main）。"""
     try:
         tid = str(snap.get("task_id") or "")
         rc = snap.get("returncode")
@@ -1729,6 +1749,26 @@ def _bg_done_notify(snap):
                 _bt.task_append(_t, f"后台任务 {tid} 完成（退出码 {rc}）", role="系统")
                 _orch.advance(_t, _orch.STATE_CLOSED, note="后台任务完成，等待用户确认",
                               doc_state="待确认")
+        except Exception:
+            pass
+        # 【BG-WAKE-001】后台任务结束→唤醒主控。本函数跑在 bg-task-monitor 守护线程，
+        # 只能用 _enqueue_main_wake 入队（自带合并窗口 + daemon 线程），严禁直接调 wake_main。
+        try:
+            _bgc = load_config().get("bg_task", {}) or {}
+            _wake_on = bool(_bgc.get("wake_on_done", True))
+            _min_s = float(_bgc.get("wake_min_seconds", 0) or 0)
+            _elapsed = 0.0
+            try:
+                if snap.get("start_time") and snap.get("end_time"):
+                    _elapsed = max(0.0, float(snap["end_time"]) - float(snap["start_time"]))
+            except Exception:
+                _elapsed = 0.0
+            if _wake_on and _elapsed >= _min_s:
+                _sid = str(snap.get("session_id") or "default")
+                _enqueue_main_wake(
+                    f"后台任务 {tid} 已结束（退出码 {rc}，状态 {snap.get('status')}），"
+                    f"请调用 query_background_task(task_id='{tid}') 读取结果后继续。",
+                    sender="后台任务", task_id=tid, session_id=_sid)
         except Exception:
             pass
     except Exception:
@@ -1880,7 +1920,7 @@ def _run_main_compaction(project, session, slot, cap, maxc, budget, force=False)
         chunk, rest = _cc3.split_first_rounds(msgs, _comp)
         dig = _cc3.summarize(int(slot), old, _cc3.messages_to_text(chunk), int(maxc))
         _cc3.save_digest(project, session, dig, _comp)
-        _ml3.save(project, session, rest, max_chars=int(budget))
+        _ml3.save(project, session, rest, max_chars=10 ** 9)
         print(f"[Compactor] 主控后台压缩完成：{rounds_now} 轮 → 压 {_comp} 留 {_keep}，摘要 {len(dig)} 字")
         # 同步裁剪对话记忆文件：只保留最近 keep 条（摘要另存 digest）
         try:
@@ -2120,10 +2160,6 @@ def _get_tool_output_config() -> Dict:
         "output_dir_name": "tool_outputs", # 落盘目录名（打包时exe同级）
         "max_saved_files": 50,            # 落盘文件最多保留个数
         "exec_cmd_timeout": 60,            # exec_cmd超时秒数
-        "aging_enabled": True,             # 跨轮老化总开关
-        "aging_keep_rounds": 4,            # 保护代数:最近N代工具结果完整保留
-        "aging_trigger_chars": 120000,      # messages总字符超此值才触发老化
-        "aging_max_per_round": 3,          # 单轮最多归档条数
     }
     try:
         cfg = load_config().get("tool_output") or {}
@@ -2469,6 +2505,8 @@ def _build_history_text(session_history: list, skip_last: int = 0) -> str:
         parts = content.split("\n回答:", 1)
         ask = parts[0].replace("用户问:", "", 1).strip() if parts else ""
         ans = parts[1].strip() if len(parts) == 2 else ""
+        ask = _strip_leading_history_ts(ask)
+        ans = _strip_leading_history_ts(ans)
         ans_brief = _brief_history_answer(ans)
         items.append(f"[{time_str}] 用户:{ask}\n助手:{ans_brief}")
     if not items:
@@ -2479,6 +2517,20 @@ def _build_history_text(session_history: list, skip_last: int = 0) -> str:
     return (_hist_wrap + "\n========== 历史记忆（倒序·最新在前，仅供背景参考）==========\n"
             + "\n---\n".join(items)
             + "\n==================================\n" + _hist_wrap + "\n")
+
+
+_LEADING_HISTORY_TS_RE = re.compile(
+    r"^\s*(?:\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}\]\s*)+"
+)
+
+
+def _strip_leading_history_ts(text: str) -> str:
+    """历史消息里模型自己写的前置时间戳不属于系统时间线，读入模型上下文前去掉。
+
+    系统时间戳由历史构造逻辑统一重新添加；这样模型不会继续模仿旧时间戳，
+    同时保留正确的系统时间信息。
+    """
+    return _LEADING_HISTORY_TS_RE.sub("", str(text or ""), count=1).strip()
 def _compose_chat_messages(head, conv, tail, support_multi_system=True):
     """CTX-ORDER-001 消息组装（唯一入口）:head(项目+记忆) → 历史 → 当前消息 → tail(身份+工具+规则)
 
@@ -2503,58 +2555,6 @@ def _compose_chat_messages(head, conv, tail, support_multi_system=True):
             else:
                 msgs.append({"role": "user", "content": tail})
     return msgs
-def age_tool_messages(messages: list, current_round: int = 0) -> int:
-    """跨轮老化（P0-5）:最近aging_keep_rounds代工具结果完整保留；更早的消息仅在messages
-    总字符超阈值时，把最老的最多aging_max_per_round条原地替换为'一行结论+落盘指针'。
-    只处理role=user且以🔹执行结果标记开头的消息，不删消息、不破坏角色配对；
-    归档后消息不以🔹开头，天然退出代际序列且幂等；落盘失败的消息本轮不老化。返回归档条数。"""
-    try:
-        cfg = _get_tool_output_config()
-        if not cfg.get("aging_enabled", True):
-            return 0
-        keep = int(cfg.get("aging_keep_rounds", 2))
-        trigger = int(cfg.get("aging_trigger_chars", 60000))
-        max_per_round = int(cfg.get("aging_max_per_round", 3))
-        total_chars = sum(len(m.get("content") or "") for m in messages)
-        if total_chars <= trigger:
-            return 0
-        # 仅识别真实工具结果消息（归档后的指针消息不以🔹开头，天然退出代际序列、幂等）
-        tool_positions = [i for i, m in enumerate(messages)
-                          if m.get("role") == "user" and str(m.get("content") or "").lstrip().startswith("🔹")]
-        # 最近keep代完整保留，其余按时间从老到新作为候选
-        candidates = tool_positions[:-keep] if len(tool_positions) > keep else []
-        if not candidates:
-            return 0
-        archived = 0
-        for idx in candidates:
-            if archived >= max_per_round:
-                break
-            content = messages[idx].get("content") or ""
-            if "工具结果已归档" in content:
-                continue
-            saved = save_full_tool_output("age_archive", f"r{current_round}_{idx}", content)
-            if not saved:
-                continue  # 失败安全:落盘失败本轮不老化，保持原文，下轮再试
-            lines = content.split("\n")
-            first_line = lines[0].strip()[:100]
-            last_line = ""
-            for ln in reversed(lines):
-                if ln.strip():
-                    last_line = ln.strip()[:100]
-                    break
-            k = tool_positions.index(idx) + 1  # 该消息为第几条工具结果（代次序号）
-            messages[idx]["content"] = (
-                f"[第{k}轮工具结果已归档] {first_line}；"
-                f"结论/要点:{last_line or '见存盘文件'}；"
-                f"原始共{len(lines)}行已存盘:{saved}，"
-                f"需要时用 read_file 的 start_line/end_line 翻页或 Select-String 关键词检索取回。"
-            )
-            archived += 1
-        return archived
-    except Exception as e:
-        print(f"⚠️ 跨轮老化失败:{e}")
-        return 0
-
 def update_current_project_file_list():
     """更新当前项目的文件清单内存缓存，操作文件后自动调用，无需用户手动刷新"""
     global CURRENT_PROJECT
@@ -2887,7 +2887,11 @@ async def _chat_impl(req: ChatRequest):
     _ledger_on = bool(_ctx_cfg.get("ledger", True))
     # 【2026-12-06】按 token 预算换算字符上限:窗口 × 60% ÷ (1 字符≈1.6 token)
     try:
-        _win_tokens = int(_ctx_cfg.get("context_window_tokens", 0) or 0)
+        _win_tokens = int(
+            (_slot_cfg or {}).get("context_window_tokens")
+            or _ctx_cfg.get("context_window_tokens", 0)
+            or 0
+        )
         _ledger_max_cfg = int(_ctx_cfg.get("ledger_max_chars", 400000) or 400000)
         # 账本不再按 60% 窗口裁剪，保留到窗口上限，由压缩器决定何时压
         _ledger_budget = (int(_win_tokens * 1.8) if _win_tokens > 0 else 10 ** 9)
@@ -2906,7 +2910,11 @@ async def _chat_impl(req: ChatRequest):
                 try:
                     import context_compactor as _cc
                     import context_compactor_tokens as _cct
-                    _win = int(_ctx_cfg.get("context_window_tokens", 1000000) or 1000000)
+                    _win = int(
+                        (_slot_cfg or {}).get("context_window_tokens")
+                        or _ctx_cfg.get("context_window_tokens", 1000000)
+                        or 1000000
+                    )
                     _cmp = (_slot_cfg.get("compaction") or {}) if isinstance(_slot_cfg, dict) else {}
                     _ratio = float((_slot_cfg or {}).get("compact_threshold_ratio")
                                    or _cmp.get("threshold_ratio") or 0.7)
@@ -3089,7 +3097,8 @@ async def _chat_impl(req: ChatRequest):
             if ext in DIRECT_UPLOAD_CONFIG['image']['exts'] and size <= DIRECT_UPLOAD_CONFIG['image']['max_size']:
                 use_direct_mode = True
                 # 【多图修正】每张图片各收集一条提示（顺序即发送顺序），循环结束后统一前置到提问原文上方
-                _image_hints.append(original_name)
+                # 图片本体不再写入账本；提示文本保留只读路径，便于后续按需重新读取。
+                _image_hints.append(f"{original_name}（本地路径:{local_path}）")
                 # 图片转base64直传
                 with open(local_path, "rb") as f:
                     base64_data = base64.b64encode(f.read()).decode('utf-8')
@@ -3145,6 +3154,7 @@ async def _chat_impl(req: ChatRequest):
     structured_content = ""  # 存储结构化的交互内容，用于记忆写入
     _empty_body_retried = False
     _native_retry = 0
+    _loop_retry_count = 0
     while current_calls < max_tool_calls:
         # CTX-ORDER-001:每轮调用模型前重新组装 messages（末尾 system 恒紧邻生成）
         messages = _compose_chat_messages(sys_head, conv_msgs, sys_tail, SUPPORT_MULTI_SYSTEM)
@@ -3192,9 +3202,27 @@ async def _chat_impl(req: ChatRequest):
             #   去掉该参数原样重试一次，绝不因为"想统计用量"而让整轮对话失败。
             async def _create_stream_with(kw):
                 return await asyncio.to_thread(lambda: _slot_client.chat.completions.create(**kw))
+
+            # 流式连接尚未建立时也要能响应用户中断：上游 create() 可能长时间不返回，
+            # 不能等第一个 chunk 才检查停止信号。
+            async def _create_stream_with_stop(kw):
+                _ctask = asyncio.create_task(_create_stream_with(kw))
+                while not _ctask.done():
+                    if req.session_id in CHAT_STOP_SIGNALS:
+                        _ctask.cancel()
+                        def _consume_cancelled(_t):
+                            try:
+                                _t.exception()
+                            except Exception:
+                                pass
+                        _ctask.add_done_callback(_consume_cancelled)
+                        return None
+                    await asyncio.sleep(0.2)
+                return await _ctask
+
             try:
-                output_stream = await _create_stream_with(_slot_call_kwargs)
-                if current_calls == 0:
+                output_stream = await _create_stream_with_stop(_slot_call_kwargs)
+                if output_stream is not None and current_calls == 0:
                     _trace_sched(f"model_stream_open session={req.session_id}")
             except Exception as _call_err:
                 _emsg = str(_call_err)
@@ -3207,7 +3235,7 @@ async def _chat_impl(req: ChatRequest):
                     _dropped = True
                 if _dropped:
                     print(f"⚠️ 部分调用参数不被支持，已去掉后重试:{_emsg[:120]}")
-                    output_stream = await _create_stream_with(_slot_call_kwargs)
+                    output_stream = await _create_stream_with_stop(_slot_call_kwargs)
                 elif any(k in _emsg.lower() for k in
                          ("context length", "context_length", "maximum context", "too long",
                           "context window", "tokens exceed")):
@@ -3220,15 +3248,21 @@ async def _chat_impl(req: ChatRequest):
                         import msg_ledger as _mlc
                         _mlc.save(current_project_name, req.session_id,
                                   _slot_call_kwargs["messages"],
-                                  max_chars=max(20000, int(_ledger_budget * 0.5)))
+                                  max_chars=10 ** 9)
                     except Exception:
                         pass
                     print(f"⚠️ 上下文超窗，已压缩到 {len(_slot_call_kwargs['messages'])} 条后重试:{_emsg[:120]}")
-                    output_stream = await _create_stream_with(_slot_call_kwargs)
+                    output_stream = await _create_stream_with_stop(_slot_call_kwargs)
                 else:
                     raise
 
+            if output_stream is None:
+                print(f"[API] 模型连接建立前收到停止信号（session={req.session_id}）")
+                break
+
             current_response = ""
+            _manual_stop = False
+            _loop_hit = None
             _usage_snapshot = None
             current_calls += 1
             # 流式接收输出，逐块推送前端
@@ -3259,10 +3293,19 @@ async def _chat_impl(req: ChatRequest):
                 _stall_sec = int((load_config().get("llm") or {}).get("stream_stall_sec", 180) or 180)
             except Exception:
                 _stall_sec = 180
+            _last_chunk_at = time.time()
             while True:
+                # 等待 chunk 时也轮询停止信号；否则上游迟迟不返回首块时，
+                # 用户点中断后界面会一直停在“连接中”，新消息还会被当成补充信息排队。
+                if req.session_id in CHAT_STOP_SIGNALS:
+                    _stream_stop.set()
+                    _manual_stop = True
+                    break
                 try:
-                    chunk = await asyncio.wait_for(_chunk_queue.get(), timeout=_stall_sec)
+                    chunk = await asyncio.wait_for(_chunk_queue.get(), timeout=0.25)
                 except asyncio.TimeoutError:
+                    if time.time() - _last_chunk_at < _stall_sec:
+                        continue
                     # 【2026-12-06 P0】RAG 建索引期间不判卡住（避免误杀正常任务）
                     try:
                         import rag_manager as _rm
@@ -3275,6 +3318,7 @@ async def _chat_impl(req: ChatRequest):
                     _stream_stop.set()
                     print(f"⚠️ 模型流式输出卡住超过 {_stall_sec}s（槽位 {_slot_no}），按中断处理")
                     raise RuntimeError(f"模型流式输出卡住超过 {_stall_sec}s（上游未结束流）")
+                _last_chunk_at = time.time()
                 if current_calls == 0 and not locals().get("_first_chunk_traced"):
                     _first_chunk_traced = True
                     _trace_sched(f"model_first_chunk session={req.session_id}")
@@ -3285,6 +3329,7 @@ async def _chat_impl(req: ChatRequest):
                 # 检查停止信号，收到立即终止流式输出
                 if req.session_id in CHAT_STOP_SIGNALS:
                     _stream_stop.set()
+                    _manual_stop = True
                     break
                 # 兼容 OpenAI SDK 对象（ChatCompletionChunk）与 dict 两种返回形态:SDK 对象属性访问优先，dict 下标兜底
                 # （切换 get_client(slot) 后返回的是 SDK 对象，chunk["choices"] 会抛 not subscriptable）
@@ -3327,13 +3372,20 @@ async def _chat_impl(req: ChatRequest):
                         "content": delta_content,
                         "timestamp": time.time()
                     })
-                
-                # 处理完内容后再判断是否结束（同一兼容口径:SDK 对象属性访问优先，dict 兜底）
-                _finish_reason = getattr(_choice, "finish_reason", None)
-                if _finish_reason is None and isinstance(_choice, dict):
-                    _finish_reason = _choice.get("finish_reason")
-                if _finish_reason == "stop":
+
+                # 思考/正文退化重复检测：模型持续输出重复字符或短模式时，
+                # 不等待上游自然结束，立即中止本轮流。
+                if not _loop_hit:
+                    _loop_hit = _loop_guard.detect_repetition(reasoning_content, "reasoning")
+                if not _loop_hit:
+                    _loop_hit = _loop_guard.detect_repetition(current_response, "content")
+                if _loop_hit:
+                    _stream_stop.set()
                     break
+                
+                # 不在 finish_reason 处提前退出：OpenAI/部分兼容渠道会在 finish_reason
+                # 之后再补一个只带 usage 的 chunk。提前 break 会导致主控用量和
+                # prompt_cache_hit_tokens 丢失，统计看板只剩次级模型记录。
             # 通知生产者线程停止，释放底层流式连接
             _stream_stop.set()
 
@@ -3360,6 +3412,45 @@ async def _chat_impl(req: ChatRequest):
                     )
                 except Exception:
                     pass
+
+            if _manual_stop:
+                # 用户主动中断：不继续解析/执行本轮半截工具调用。
+                response += current_response
+                print(f"[API] 用户手动中断模型输出（session={req.session_id}）")
+                break
+
+            if _loop_hit:
+                _loop_kind = str(_loop_hit.get("kind") or "repeat")
+                _loop_msg = (
+                    "检测到思考输出连续重复（" + _loop_kind + "），已中止本轮。"
+                    if _loop_hit.get("source") == "reasoning"
+                    else "检测到回复输出连续重复（" + _loop_kind + "），已中止本轮。"
+                )
+                _will_retry = _loop_retry_count < 1
+                push_sse_message(req.session_id, {
+                    "type": "ai_loop_detected",
+                    "content": _loop_msg,
+                    "source": _loop_hit.get("source"),
+                    "kind": _loop_kind,
+                    "retry": _will_retry,
+                    "timestamp": time.time(),
+                })
+                if _will_retry:
+                    _loop_retry_count += 1
+                    # 只把简短纠正反馈给模型；绝不把重复出来的大段内容回灌上下文。
+                    conv_msgs.append({
+                        "role": "system",
+                        "content": (
+                            "【系统检测】上一轮思考/回复出现连续重复，已被中止。"
+                            "请重新分析当前任务，只输出简洁结论和必要的下一步，"
+                            "避免重复输出同一字符或同一段内容。"
+                        ),
+                    })
+                    print(f"[API] 检测到输出循环，已中止并重试（session={req.session_id}）")
+                    continue
+                response += "\n\n⚠️ " + _loop_msg
+                print(f"[API] 检测到输出循环，重试后仍重复，停止（session={req.session_id}）")
+                break
             
             # 最后推送完整的正式内容，对齐原有逻辑
             push_sse_message(req.session_id, {
@@ -3465,6 +3556,10 @@ async def _chat_impl(req: ChatRequest):
                 params_str = params_match.group(1).strip()
                 params = {}
                 parse_success = False
+                # 【FIX-MCP-SCHEMA-PARSE-001】MCP 参数名集合（解析前准备）
+                _mcp_schema_names = None
+                _mcp_required_names = []
+                _mcp_unknown_keys = []
 
                 # ========== 分通道解析：高风险编辑类工具走专用稳定通道，其他走通用灵活通道 ==========
                 if tool_name in ("edit_file", "create_file"):
@@ -3560,12 +3655,25 @@ async def _chat_impl(req: ChatRequest):
                         plugin_params = [p["name"] for p in plugin_config["parameters"]]
                         current_param_names.update(plugin_params)
                     
+                    # 【FIX-MCP-SCHEMA-PARSE-001】MCP 工具的参数名以服务端 inputSchema 为准:
+                    # 旧规则「任何顶格 key: 行都算新参数」会把脚本里的 for x: / if y: 当参数，
+                    # 导致 code 被静默截断。schema 不可用时回退旧行为（任意顶格 key 均算参数）。
+                    if str(tool_name).startswith("mcp__"):
+                        try:
+                            import mcp_client as _mc_schema
+                            _sn, _sr = _mc_schema.tool_param_names(tool_name)
+                            if _sn:
+                                _mcp_schema_names = set(_sn)
+                                _mcp_required_names = list(_sr or [])
+                        except Exception:
+                            _mcp_schema_names = None
+                    _name_set_for_colon = set(current_param_names) | set(_mcp_schema_names or ())
                     current_param = None
                     current_value = []
                     for line in params_str.split('\n'):
                         # 仅替换行首参数名后的全角冒号，内容内部全角冒号完全保留
                         line_for_check = line
-                        for p_name in current_param_names:
+                        for p_name in _name_set_for_colon:
                             if line.lstrip().startswith(f"{p_name}："):
                                 line_for_check = line.replace('：', ':', 1)
                                 break
@@ -3576,8 +3684,15 @@ async def _chat_impl(req: ChatRequest):
                             k_part, v_part = line_for_check.split(':', 1)
                             k = k_part.strip()
                             _is_mcp = str(tool_name).startswith("mcp__") or str(tool_name).startswith("recipe__")
-                            # MCP 工具参数名来自服务端 schema，白名单里不可能预置；直接按 key: value 接收
-                            if (_is_mcp and k and k not in params) or (k in current_param_names and k not in params):
+                            if _mcp_schema_names is not None:
+                                # schema 可用:只认 schema 里的参数名，其余顶格 key: 行按续行内容追加
+                                _k_ok = bool(k) and (k in _mcp_schema_names) and (k not in params)
+                                if k and (k not in params) and not _k_ok:
+                                    _mcp_unknown_keys.append(k)
+                            else:
+                                # schema 不可用:回退旧行为，任意顶格 key: 都算新参数
+                                _k_ok = (bool(k) and _is_mcp and (k not in params)) or (k in current_param_names and k not in params)
+                            if _k_ok:
                                 # 保存上一个参数内容
                                 if current_param is not None:
                                     params[current_param] = '\n'.join(current_value).rstrip('\n')
@@ -3640,9 +3755,23 @@ async def _chat_impl(req: ChatRequest):
                     }
                     current_required_params = builtin_required.get(tool_name, [])
                 # 校验必填参数
-                for p in current_required_params:
+                # 【FIX-MCP-SCHEMA-PARSE-001】MCP 工具额外按 inputSchema 的 required 校验，
+                # 缺参数时把「未识别/疑似拼错的参数名」一并报出，避免静默吞掉。
+                _req_check_list = list(current_required_params or [])
+                if _mcp_required_names:
+                    _req_check_list = list(dict.fromkeys(_req_check_list + list(_mcp_required_names)))
+                for p in _req_check_list:
                     if p not in params or not str(params[p]).strip():
-                        all_exec_results.append(f'❌ 参数解析失败:{p}参数值为空，请检查格式是否正确（参数名必须顶格写，冒号使用英文/中文冒号均可）')
+                        _tip = ""
+                        if _mcp_unknown_keys:
+                            _kw = {"if", "else", "elif", "for", "while", "try", "except", "finally", "def",
+                                   "class", "with", "return", "import", "from", "raise", "assert", "break",
+                                   "continue", "pass", "print"}
+                            _sus = [x for x in dict.fromkeys(_mcp_unknown_keys)
+                                    if str(x).isidentifier() and str(x) not in _kw]
+                            if _sus:
+                                _tip = "；检测到未识别的参数名（可能拼错）:" + "、".join(_sus[:5])
+                        all_exec_results.append(f'❌ 参数解析失败:{p}参数值为空，请检查格式是否正确（参数名必须顶格写，冒号使用英文/中文冒号均可）{_tip}')
                         parse_success = False
                         break
                 # 兼容delete操作无需content字段，自动补全避免模板生成失败
@@ -4618,14 +4747,168 @@ async def _chat_impl(req: ChatRequest):
                                     all_exec_results.append(exec_result)
                                     continue
                                 if str(plugin_config.get("runtime") or "python").lower() in ("cli", "exe"):
+                                    # 【FIX-PLUGIN-LOG-002】cli/exe 分支补齐「插件执行」日志与 SSE（开始/成功/失败）
+                                    _pname_c = plugin_config.get('name', current_tool_name)
+                                    try:
+                                        _cstart = f"🔄 开始执行插件【{_pname_c}({current_tool_name})】，参数:{json.dumps(func_call.get('parameters') or {}, ensure_ascii=False)}"
+                                        add_operation_log("插件执行", _cstart)
+                                        try:
+                                            push_sse_message(req.session_id, {
+                                                "type": "operation_log",
+                                                "oper_type": "插件执行",
+                                                "content": _cstart,
+                                                "status": "running",
+                                                "timestamp": time.time()
+                                            })
+                                        except Exception:
+                                            pass
+                                    except Exception:
+                                        pass
                                     try:
                                         import plugin_runtime as _pr
-                                        _cli_out = await asyncio.to_thread(
-                                            _pr.execute_cli, current_tool_name,
+                                        # 【FIX-PLUGIN-OKFLAG-001】用 (ok, text)，不按「❌」前缀猜成败
+                                        _cli_ok, _cli_out = await asyncio.to_thread(
+                                            _pr.execute_cli_ex, current_tool_name,
                                             func_call.get("parameters") or {})
-                                        all_exec_results.append(f"🔧 插件结果（{current_tool_name}）：\n{_cli_out}")
+                                        try:
+                                            if not _cli_ok:
+                                                _cfail = f"❌ 执行插件【{_pname_c}】失败:{str(_cli_out)[:500]}"
+                                                add_operation_log("插件执行", _cfail, "error")
+                                                try:
+                                                    push_sse_message(req.session_id, {
+                                                        "type": "operation_log",
+                                                        "oper_type": "插件执行",
+                                                        "content": _cfail,
+                                                        "status": "error",
+                                                        "timestamp": time.time()
+                                                    })
+                                                except Exception:
+                                                    pass
+                                            else:
+                                                _csuc = f"✅ 执行插件【{_pname_c}】成功，返回结果:{str(_cli_out)[:200]}"
+                                                add_operation_log("插件执行", _csuc)
+                                                try:
+                                                    push_sse_message(req.session_id, {
+                                                        "type": "operation_log",
+                                                        "oper_type": "插件执行",
+                                                        "content": _csuc,
+                                                        "status": "success",
+                                                        "timestamp": time.time()
+                                                    })
+                                                except Exception:
+                                                    pass
+                                        except Exception:
+                                            pass
+                                        all_exec_results.append(f"🔧 插件结果（{current_tool_name}）:\n{_cli_out}")
                                     except Exception as _pre:
+                                        try:
+                                            _cexc = f"❌ 执行插件【{_pname_c}】异常:{_pre}"
+                                            add_operation_log("插件执行", _cexc, "error")
+                                            try:
+                                                push_sse_message(req.session_id, {
+                                                    "type": "operation_log",
+                                                    "oper_type": "插件执行",
+                                                    "content": _cexc,
+                                                    "status": "error",
+                                                    "timestamp": time.time()
+                                                })
+                                            except Exception:
+                                                pass
+                                        except Exception:
+                                            pass
                                         all_exec_results.append(f"❌ 插件执行失败: {_pre}")
+                                    continue
+                                if str(plugin_config.get("runtime") or "python").lower() in (
+                                        "native-python", "python", "python-venv", "python-venv-stdio"):
+                                    # 【FIX-PLUGIN-SUBPROC-001】native-python 改走子进程：插件崩溃/退出/死循环
+                                    # 不再连累工作台主进程（超时 kill）。协议见 plugin_runtime.execute_native。
+                                    try:
+                                        import plugin_runtime as _prn
+                                        # 【FIX-PLUGIN-LOG-001】补回「插件执行」日志与 SSE：
+                                        # 子进程改造后旧同进程块被跳过，开始/成功/失败三类日志全部丢失。
+                                        try:
+                                            _pname = plugin_config.get('name', current_tool_name)
+                                            _pstart = f"🔄 开始执行插件【{_pname}({current_tool_name})】，参数:{json.dumps(func_call.get('parameters') or {}, ensure_ascii=False)}"
+                                            add_operation_log("插件执行", _pstart)
+                                            try:
+                                                push_sse_message(req.session_id, {
+                                                    "type": "operation_log",
+                                                    "oper_type": "插件执行",
+                                                    "content": _pstart,
+                                                    "status": "running",
+                                                    "timestamp": time.time()
+                                                })
+                                            except Exception:
+                                                pass
+                                        except Exception:
+                                            pass
+                                        _wp = any("write" in str(x).lower()
+                                                  for x in (plugin_config.get("permissions") or []))
+                                        if _wp:
+                                            await asyncio.to_thread(_external_checkpoint, f"before plugin {current_tool_name}")
+                                        # 【FIX-PLUGIN-OKFLAG-001】改用 (ok, text):不再靠「以 ❌ 开头」猜成败，
+                                        # 插件自身返回以 ❌ 开头的结果（如 video_editor 失败回执）不再被误判。
+                                        _nat_ok, _nat_out = await asyncio.to_thread(
+                                            _prn.execute_native_ex, current_tool_name,
+                                            func_call.get("parameters") or {})
+                                        if _wp:
+                                            await asyncio.to_thread(_external_checkpoint, f"after plugin {current_tool_name}")
+                                        _nat_res = (f"✅ 插件执行成功:{current_tool_name}\n{_nat_out}"
+                                                    if _nat_ok else
+                                                    f"❌ 插件执行失败:{current_tool_name}\n{_nat_out}")
+                                        # 【FIX-PLUGIN-LOG-001】按 execute_native_ex 的 ok 标记区分成功/失败
+                                        try:
+                                            _pname2 = plugin_config.get('name', current_tool_name)
+                                            _rs = str(_nat_out)
+                                            if not _nat_ok:
+                                                _pfail = f"❌ 执行插件【{_pname2}】失败:{_rs[:500]}"
+                                                add_operation_log("插件执行", _pfail, "error")
+                                                try:
+                                                    push_sse_message(req.session_id, {
+                                                        "type": "operation_log",
+                                                        "oper_type": "插件执行",
+                                                        "content": _pfail,
+                                                        "status": "error",
+                                                        "timestamp": time.time()
+                                                    })
+                                                except Exception:
+                                                    pass
+                                            else:
+                                                _psuc = f"✅ 执行插件【{_pname2}】成功，返回结果:{_rs[:200]}{'...' if len(_rs) > 200 else ''}"
+                                                add_operation_log("插件执行", _psuc)
+                                                try:
+                                                    push_sse_message(req.session_id, {
+                                                        "type": "operation_log",
+                                                        "oper_type": "插件执行",
+                                                        "content": _psuc,
+                                                        "status": "success",
+                                                        "timestamp": time.time()
+                                                    })
+                                                except Exception:
+                                                    pass
+                                        except Exception:
+                                            pass
+                                        all_exec_results.append(truncate_tool_output(
+                                            current_tool_name, len(all_exec_results) + 1, _nat_res))
+                                    except Exception as _prner:
+                                        # 【FIX-PLUGIN-LOG-001】异常分支同样落日志+SSE，日志带错误摘要
+                                        try:
+                                            _pname3 = plugin_config.get('name', current_tool_name)
+                                            _pexc = f"❌ 执行插件【{_pname3}】异常:{_prner}"
+                                            add_operation_log("插件执行", _pexc, "error")
+                                            try:
+                                                push_sse_message(req.session_id, {
+                                                    "type": "operation_log",
+                                                    "oper_type": "插件执行",
+                                                    "content": _pexc,
+                                                    "status": "error",
+                                                    "timestamp": time.time()
+                                                })
+                                            except Exception:
+                                                pass
+                                        except Exception:
+                                            pass
+                                        all_exec_results.append(f"❌ 插件执行失败: {_prner}")
                                     continue
                                 # 权限校验
                                 allowed_perms = plugin_config.get("permissions", [])
@@ -4779,7 +5062,7 @@ async def _chat_impl(req: ChatRequest):
                 conv_msgs.append({"role": "assistant", "content": current_response})
                 conv_msgs.append({"role": "user", "content": final_result})
                 # P0-6: 媒体像素补插——read_media 登记的图片/视频帧只能落在 user 角色多模态消息内（工具角色消息不接受 image_url 块）
-                # 位置固定在 age_tool_messages 之前，否则刚插入的像素消息可能被老化归档；无登记则零开销跳过
+                # 媒体像素消息插入在工具结果回灌之后、下一轮模型调用之前；无登记则零开销跳过
                 try:
                     import media_reader as _mr_push
                     _pending_media = _mr_push.take_media()
@@ -4817,9 +5100,6 @@ async def _chat_impl(req: ChatRequest):
                 except Exception as _media_e:
                     # 补插失败不阻断主流程（工具文字结果里已说明读取情况），仅记录日志便于排查
                     add_operation_log("文件操作", f"⚠️ 媒体像素补插失败:{_media_e}", "error")
-                # P0-5: 跨轮老化——messages总字符超60000时，把最老的工具结果（保护最近2代）原地替换为一行结论+落盘指针，单轮最多归档3条
-                # CTX-ORDER-001:老化对象必须是会话累积区 conv_msgs（不是每轮重建的 messages），否则历史工具结果不会被归档
-                age_tool_messages(conv_msgs, current_round)
                 continue
             # ========== 无工具调用直接停止 ==========
             # 【2026-10-13 根因修复·取消静默收尾（主控侧对齐次级侧已验证口径）】
@@ -4892,8 +5172,9 @@ async def _chat_impl(req: ChatRequest):
             if _final_txt and (not conv_msgs or conv_msgs[-1].get("role") != "assistant"):
                 conv_msgs.append({"role": "assistant", "content": _final_txt})
             import msg_ledger as _ml2
+            # 账本不再按字符数裁剪历史；上下文规模由 token 压缩器统一控制。
             _saved = _ml2.save(current_project_name, req.session_id, conv_msgs,
-                               max_chars=_ledger_budget)
+                               max_chars=10 ** 9)
             print(f"[CTX] 账本已保存 {_saved} 条")
     except Exception as _lse:
         print(f"⚠️ 账本保存失败（不影响对话）: {_lse}")
@@ -6446,7 +6727,7 @@ async def manual_compact(project: str = "", session: str = "default", slot: int 
         old = _cc.load_digest(proj, session)
         dig = _cc.summarize(int(slot), old, _cc.messages_to_text(chunk), 10000)
         _cc.save_digest(proj, session, dig, comp)
-        _ml.save(proj, session, rest, max_chars=400000)
+        _ml.save(proj, session, rest, max_chars=10 ** 9)
         _pruned = _prune_memory_file(proj, keep)
         print(f"[Compactor] 手动压缩：{rounds_now} 轮 → 压 {comp} 留 {keep}，摘要 {len(dig)} 字，记忆文件 {_pruned} 条")
         return {"code": 200, "msg": "已压缩",
@@ -7812,6 +8093,7 @@ class ModelConfigSaveRequest(BaseModel):
     temperature: Optional[float] = None
     max_tokens: Optional[int] = None
     max_reply_rounds: Optional[int] = None
+    context_window_tokens: Optional[int] = None
     compact_threshold_ratio: Optional[float] = None
     compact_retain_ratio: Optional[float] = None
     stream_output: Optional[bool] = None
@@ -7934,6 +8216,35 @@ async def mcp_servers_save(payload: MCPServersPayload):
         return {"code": 200, "msg": "MCP 配置已保存"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"保存 MCP 配置失败: {e}")
+
+
+@app.get("/api/mcp/servers_detail")
+async def mcp_servers_detail():
+    """【FIX-PLUGINPAGE-TABS-001】MCP 服务列表 + 每个服务已发现的工具数。
+    工具数取自 mcp_client 的 TTL 缓存（list_tools_fast 不阻塞事件循环）；
+    缓存尚未建立时 tool_count 为 0，界面提示"刷新"后重新统计。"""
+    try:
+        import mcp_store
+        import mcp_client as _mc
+        servers = mcp_store.load() or []
+        counts = {}
+        try:
+            for t in _mc.list_tools_fast() or []:
+                sv = str(t.get("server") or "")
+                if sv:
+                    counts[sv] = counts.get(sv, 0) + 1
+        except Exception:
+            counts = {}
+        data = []
+        for s in servers:
+            if not isinstance(s, dict):
+                continue
+            item = dict(s)
+            item["tool_count"] = int(counts.get(str(s.get("name") or ""), 0))
+            data.append(item)
+        return {"code": 200, "data": data}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取 MCP 配置失败: {e}")
 
 
 @app.post("/api/mcp/test")
@@ -8845,7 +9156,12 @@ async def audit_plugin(req: PluginOperateRequest):
         import asyncio
         import plugin_audit
         res = await asyncio.to_thread(plugin_audit.run_audit, req.plugin_id, True)
-        return {"code": 200, "msg": plugin_audit.format_report(res), "audit": res}
+        _report = plugin_audit.format_report(res)
+        # 【FIX-PLUGIN-AUDIT-POST-001】前端 post() 只取 payload.data；本接口原来只给 msg/audit，
+        # 前端拿到 undefined 再取 .msg 会抛 TypeError（表现为"插件审查失败"）。
+        # 补 data（保留 msg/audit 兼容旧调用），data 里带报告文本与审查结果。
+        return {"code": 200, "msg": _report, "audit": res,
+                "data": {"report": _report, "audit": res}}
     except Exception as e:
         return {"code": 500, "msg": f"插件审查失败: {e}"}
 
@@ -8867,6 +9183,13 @@ async def get_plugin_list():
     installed = []
     for plugin_id, template in tool_template_manager._plugin_templates.items():
         config = template["plugin_config"]
+        # 【FIX-PLUGIN-ENVFIELD-001】环境字段（只读，供前端卡片悬停提示）；取不到时保持空值，不影响列表
+        _env = {"env_name": "", "env_req_count": 0}
+        try:
+            import plugin_envs as _pe_env
+            _env = _pe_env.env_info(plugin_id)
+        except Exception:
+            _env = {"env_name": "", "env_req_count": 0}
         installed.append({
             "plugin_id": plugin_id,
             "name": config["name"],
@@ -8883,7 +9206,11 @@ async def get_plugin_list():
             "source": config.get("source", {}),
             "config": config.get("config", []),
             "actions": config.get("actions", []),
-            "audit": _get_plugin_audit(plugin_id)
+            "audit": _get_plugin_audit(plugin_id),
+            # 【FIX-PLUGIN-ENVFIELD-001】环境名 / 环境依赖数（无环境时 "" 与 0）
+            "env_name": str(_env.get("env_name") or ""),
+            "env_req_count": int(_env.get("env_req_count") or 0),
+            "requires": list(_env.get("requires") or [])
         })
     # 可安装插件（后续扩展云端插件市场）
     available = []
@@ -8895,6 +9222,20 @@ async def get_plugin_list():
     return {"code": 200, "data": {"installed": installed, "available": available,
                                    "external_manager": external}}
 
+@app.get("/api/plugin/envs")
+async def get_plugin_envs():
+    """【FIX-PLUGIN-ENVFIELD-001】插件依赖环境池明细（只读，供前端悬停提示）。"""
+    try:
+        import plugin_envs as _pe_env
+        data = _pe_env.list_envs_detail()
+        return {"code": 200, "data": data}
+    except Exception as e:
+        return {"code": 500, "msg": f"读取插件环境池失败: {e}"}
+
+
+@app.get("/api/plugin/external")
+async def get_external_manager():
+    """读取外部插件管理器状态（只读）。"""
 @app.get("/api/plugin/external")
 async def get_external_manager():
     """读取外部插件管理器状态（只读）。"""
@@ -9309,8 +9650,15 @@ async def uninstall_plugin(req: PluginOperateRequest):
         plugin_dir = os.path.join(tool_template_manager.PLUGIN_DIR, req.plugin_id)
         import shutil
         shutil.rmtree(plugin_dir)
+        # 【FIX-PLUGIN-ENVPOOL-001】卸载时释放环境归属；无人使用的环境连目录一起清理
+        _env_note = ""
+        try:
+            import plugin_envs as _pe
+            _env_note = _pe.release_env(req.plugin_id)
+        except Exception as _e:
+            _env_note = f"环境清理跳过: {str(_e)[:80]}"
         tool_template_manager.load_plugins()
-        add_operation_log("插件管理", f"✅ 卸载插件成功:{req.plugin_id}")
+        add_operation_log("插件管理", f"✅ 卸载插件成功:{req.plugin_id}" + (f"（{_env_note}）" if _env_note else ""))
         return {"code": 200, "msg": "插件卸载成功"}
     except Exception as e:
         return {"code": 500, "msg": f"卸载失败:{str(e)}"}
@@ -9320,7 +9668,20 @@ async def enable_plugin(req: PluginOperateRequest):
     """启用插件"""
     if req.plugin_id in tool_template_manager._plugin_templates:
         tool_template_manager.set_plugin_enabled(req.plugin_id, True)
-        return {"code": 200, "msg": "插件已启用"}
+        # 【FIX-PLUGIN-ENVPOOL-001】启用时保证依赖环境就绪(requires 为空 → 纯标准库插件，不建环境)
+        _env_msg = ""
+        _env_ok = True
+        try:
+            import plugin_envs as _pe
+            _r = _pe.ensure_env(req.plugin_id, tool_template_manager.get_plugin_config(req.plugin_id) or {})
+            _env_ok = bool(_r.get("ok"))
+            _env_msg = str(_r.get("msg") or "")
+        except Exception as _e:
+            _env_ok = False
+            _env_msg = f"环境池异常: {str(_e)[:100]}"
+        if not _env_ok:
+            return {"code": 200, "msg": f"插件已启用，但依赖环境未就绪: {_env_msg}"}
+        return {"code": 200, "msg": "插件已启用" + (f"（{_env_msg}）" if _env_msg else "")}
     return {"code": 404, "msg": "插件不存在"}
 
 @app.post("/api/plugin/disable")
@@ -10323,7 +10684,8 @@ def start_api_server(port=8000):
             # 动态注入当前服务端口到进程监控插件，避免硬编码
             import importlib.util
             import sys
-            plugin_path = os.path.join(BASE_DIR, "plugins", "process_monitor", "main.py")
+            # 【FIX-PLUGIN-USERDIR-001】插件目录已迁到用户数据区，不再拼 BASE_DIR/plugins
+            plugin_path = os.path.join(tool_template_manager.PLUGIN_DIR, "process_monitor", "main.py")
             if os.path.exists(plugin_path):
                 spec = importlib.util.spec_from_file_location("plugin_process_monitor", plugin_path)
                 plugin_module = importlib.util.module_from_spec(spec)

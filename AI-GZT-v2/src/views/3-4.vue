@@ -200,10 +200,6 @@ const config = ref<{ tool_output: Record<string, any> }>({
     output_dir_name: 'tool_outputs',
     max_saved_files: 200,
     exec_cmd_timeout: 60,
-    aging_enabled: true,
-    aging_keep_rounds: 2,
-    aging_trigger_chars: 60000,
-    aging_max_per_round: 3,
     // 音频读取（AUDIO-READ-001 阶段 3A）:默认值与 media_reader.MEDIA_DEFAULTS 保持一致，
     // 保存时随完整 tool_output 子对象一并落盘，后端 get_media_config() 直接读取。
     audio_enabled: true,

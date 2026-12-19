@@ -31,7 +31,7 @@ def _load_tools_cache() -> None:
         if os.path.exists(_CACHE_FILE):
             d = json.load(open(_CACHE_FILE, encoding="utf-8"))
             if isinstance(d, dict) and isinstance(d.get("tools"), list):
-                _CACHE["tools"] = d["tools"]
+                _CACHE["tools"] = sorted(d["tools"], key=lambda t: str((t or {}).get("name") or ""))
                 _CACHE["ts"] = float(d.get("ts") or 0)
     except Exception:
         pass
@@ -139,13 +139,35 @@ def _tool_schema(tool) -> str:
         return ""
 
 
+def _tool_param_lists(tool):
+    """【FIX-MCP-SCHEMA-PARSE-001】返回 (全部参数名, 必填参数名)。
+    参数解析层用它区分「真正的参数名」和「脚本里的顶格 key: 行」，避免 code 被截断。"""
+    try:
+        _schema = getattr(tool, "inputSchema", None) or getattr(tool, "input_schema", None) or {}
+        props = _schema.get("properties") or {}
+        req = _schema.get("required") or []
+        return [str(k) for k in props.keys()], [str(k) for k in req]
+    except Exception:
+        return [], []
+
+
 def list_tools(force: bool = False) -> List[Dict[str, Any]]:
     """返回 [{name(qualified), server, tool, desc, sig, group}]，带 TTL 缓存。"""
     with _LOCK:
         if not force and _CACHE["tools"] and time.time() - _CACHE["ts"] < _TTL:
             return list(_CACHE["tools"])
+    # 先保存上一份完整快照：某个 MCP Server 临时启动失败/刷新未完成时，
+    # 保留该 Server 的旧工具，避免系统提示在 40 个和 3 个工具之间抖动。
+    with _LOCK:
+        _previous = list(_CACHE["tools"])
+    _previous_by_server: Dict[str, List[Dict[str, Any]]] = {}
+    for _t in _previous:
+        if isinstance(_t, dict):
+            _previous_by_server.setdefault(str(_t.get("server") or ""), []).append(_t)
+
     tools: List[Dict[str, Any]] = []
-    for s in _servers():
+    _servers_now = _servers()
+    for s in _servers_now:
         try:
             import mcp_manager as _mm
             res = _mm.list_tools(s)
@@ -156,16 +178,22 @@ def list_tools(force: bool = False) -> List[Dict[str, Any]]:
             except Exception:
                 pass
             for t in getattr(res, "tools", []) or []:
+                _names, _reqs = _tool_param_lists(t)
                 tools.append({
                     "name": f"{_PREFIX}{s['name']}__{t.name}",
                     "server": s["name"],
                     "tool": t.name,
                     "desc": str(getattr(t, "description", "") or "")[:120],
                     "sig": _tool_schema(t),
+                    "params": _names,
+                    "required": _reqs,
                     "group": f"MCP:{s['name']}",
                 })
         except Exception as e:
             print(f"[MCP] 列出 {s.get('name')} 工具失败: {e}")
+            # 失败时沿用该 Server 上一次成功发现的工具；其它 Server 不受影响。
+            tools.extend(_previous_by_server.get(str(s.get("name") or ""), []))
+    tools.sort(key=lambda t: str((t or {}).get("name") or ""))
     with _LOCK:
         _CACHE["tools"] = tools
         _CACHE["ts"] = time.time()
@@ -185,6 +213,21 @@ def call_tool(qualified: str, args: Dict[str, Any], timeout: int = 120) -> str:
     server = next((s for s in _servers() if s["name"] == server_name), None)
     if not server:
         return f"❌ MCP Server 未启用或不存在: {server_name}"
+
+    # 【FIX-MCP-ARGS-NORM-001】blender look 参数容错：views 需 list，字符串自动包成列表；
+    # shading 先小写归一（"Material"→"material"），避免 server 端校验报错。
+    if not isinstance(args, dict):
+        args = {}
+    else:
+        args = dict(args)
+    if server_name == "blender" and tool_name == "look":
+        # views:字符串（可逗号分隔）自动包成 list；shading:统一小写
+        views = args.get("views")
+        if isinstance(views, str) and views.strip():
+            args["views"] = [x.strip() for x in views.split(",") if x.strip()]
+        shading = args.get("shading")
+        if isinstance(shading, str) and shading.strip():
+            args["shading"] = shading.strip().lower()
 
     try:
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "mcp_debug.log"), "a", encoding="utf-8") as _f:
@@ -224,9 +267,52 @@ def brief(tools: Optional[List[Dict[str, Any]]] = None) -> str:
     return "\n".join(lines)
 
 
+def tool_param_names(qualified: str):
+    """【FIX-MCP-SCHEMA-PARSE-001】返回 (参数名集合, 必填参数名列表)。
+
+    供参数解析层判定「顶格 key: 行」是否为真正的参数名，避免脚本里的
+    `for x:` / `if y:` 等被当成新参数导致 code 被截断。
+    旧缓存条目没有 params 字段时退回解析 sig（"a, b?, c" 形式），
+    两者都拿不到则返回 (None, [])，调用方回退旧行为。
+    """
+    q = str(qualified or "")
+    entry = None
+    try:
+        # 用 fast 版避免解析层等 MCP 服务启动（过期时后台刷新，本函数只读快照）
+        _tools = list_tools_fast()
+    except Exception:
+        _tools = []
+    for t in (_tools or []):
+        if str((t or {}).get("name") or "") == q:
+            entry = t
+            break
+    if not entry:
+        return None, []
+    _p = entry.get("params")
+    if isinstance(_p, list) and _p:
+        return set(str(x) for x in _p), [str(x) for x in (entry.get("required") or [])]
+    sig = str(entry.get("sig") or "")
+    if sig:
+        names = set()
+        reqs = []
+        for part in sig.split(","):
+            _s = part.strip()
+            if not _s:
+                continue
+            _opt = _s.endswith("?")
+            nm = _s.rstrip("?")
+            if nm:
+                names.add(nm)
+                if not _opt:
+                    reqs.append(nm)
+        if names:
+            return names, reqs
+    return None, []
+
+
 def refresh() -> None:
     with _LOCK:
-        _CACHE["tools"] = []
+        # 只是标记过期，不清空当前可用工具；刷新完成前继续使用上一份完整快照。
         _CACHE["ts"] = 0.0
 
 

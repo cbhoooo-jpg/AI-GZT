@@ -70,6 +70,18 @@ def main():
     got = ML.load(proj, sid)
     check("摘要不落账本", [m["role"] for m in got] == ["user", "assistant"], got)
 
+    # 图片 base64 不进账本（2026-12-19 对齐上下文存储）
+    ML.save(proj, sid, [
+        {"role": "user", "content": [
+            {"type": "text", "text": "看一下这张截图"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 10000}},
+        ]},
+        {"role": "assistant", "content": "已查看"},
+    ], max_chars=10 ** 9)
+    got = ML.load(proj, sid)
+    blob = str(got)
+    check("图片 base64 不进账本", "data:image/png" not in blob and "image_url" not in blob, got)
+
     print(f"\n合计 PASS={ok} FAIL={fail}")
     return 0 if fail == 0 else 1
 

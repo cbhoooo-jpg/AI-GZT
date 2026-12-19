@@ -68,6 +68,9 @@ def record(slot, session_id: str, messages, tag: str = "") -> None:
             "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
             "msg_hashes": msg_hashes,
             "msg_lens": msg_lens,
+            # 最前面两条消息的独立指纹：区分“系统头变化”和“后面的历史变化”。
+            "head_hash": msg_hashes[0] if msg_hashes else "",
+            "second_hash": msg_hashes[1] if len(msg_hashes) > 1 else "",
             "slot": slot,
             "session_id": str(session_id or ""),
             "tag": tag,

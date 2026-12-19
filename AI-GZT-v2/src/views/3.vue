@@ -47,7 +47,9 @@
           <div class="box-div-mgprl">
             <p class="box-p-wtcle">回复上限</p>
             <input class="box-input-c1tu3" type="text" placeholder="每轮回复次数上限" v-model.number="form.max_reply_rounds" />
-            </div>
+            <p class="box-p-wtcle">上下文窗口</p>
+            <input class="box-input-c1tu3" type="text" placeholder="如 1000000，0=使用全局" v-model.number="form.context_window_tokens" />
+          </div>
         <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
           <p class="box-p-fq3pu">压缩阈值（%）</p>
           <input class="box-input-4owg1" type="text" placeholder="如 50" v-model.number="form.compact_threshold_pct" />
@@ -191,6 +193,8 @@ const form = reactive<ModelConfig & { enabled_plugins: string[] }>({
   max_reply_rounds: 20,
   compact_threshold_pct: 35,
         compact_retain_pct: 10,
+  
+  context_window_tokens: 1000000,
   stream_output: true,
   persona_name: '',
   persona_prompt: '',

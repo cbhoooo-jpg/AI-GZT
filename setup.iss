@@ -42,9 +42,19 @@ Name: "chinesesimplified"; MessagesFile: "Languages\ChineseSimplified.isl"
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加图标:"; Flags: checkedonce
 Name: "startupicon"; Description: "开机自动启动AI_GZT"; GroupDescription: "启动选项:"; Flags: unchecked
 
+[InstallDelete]
+; 【FIX-ASSETS-STALE-001】升级时清掉旧版前端 assets：Inno 覆盖安装不删旧文件，历次构建残留会
+; 堆在安装目录（实测 1895 个文件里只有 77 个是本次入口可达的）。先整目录删，随后 [Files] 会按新包重铺。
+Type: filesandordirs; Name: "{app}\_internal\AI-GZT-v2\dist\assets"
+
 [Files]
 ; 打包所有绿色版文件
 Source: "dist\AI_GZT\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; 【FIX-PLUGIN-ISSDIR-001】内置插件同时装到 exe 同级 {app}\plugins（程序读取的用户插件目录）
+;   目的:升级时新版内置插件直接覆盖旧版，无需靠程序内迁移比较版本。
+;   与上面 dist\AI_GZT\* 规则不冲突:那条落 {app}\_internal\plugins，这条落 {app}\plugins。
+;   代价（已知并接受）:同名用户插件会被内置版覆盖；用户手改的内置插件文件升级后还原（配置在 user_config.json，不受影响）。
+Source: "dist\AI_GZT\_internal\plugins\*"; DestDir: "{app}\plugins"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; 第三方开源许可证文件（强制打包到程序根目录，合规要求）
 Source: "THIRD_PARTY_LICENSES.md"; DestDir: "{app}"; Flags: ignoreversion
 ; 项目自身 Apache 2.0 许可证（二次分发须保留版权声明与 LICENSE，合规要求）

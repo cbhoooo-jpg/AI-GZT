@@ -591,22 +591,51 @@ def _secondary_ledger_session(slot: int) -> str:
     return f"sec_slot{int(slot)}"
 
 
+def _normalize_secondary_messages(messages: List[dict]) -> List[dict]:
+    """把次级账本统一成与主控相同的 user/assistant 消息。
+
+    旧版一条记录形如 {"role":"assistant","content":"用户问:...\\n回答:..."}；
+    这里拆成 user + assistant 两条，后续压缩器、历史注入和前端读取都走同一格式。
+    """
+    out: List[dict] = []
+    for m in (messages or []):
+        if not isinstance(m, dict):
+            continue
+        if str(m.get("msg_type") or "") in ("think", "ai", "tool"):
+            continue
+        c = str(m.get("content") or "")
+        ts = m.get("timestamp") or m.get("ts")
+        if str(m.get("role") or "") != "user" and c.startswith("用户问:") and "\n回答:" in c:
+            ask_raw, ans_raw = c.split("\n回答:", 1)
+            ask = ask_raw[len("用户问:"):]
+            ans = ans_raw[len("回答:"):] if ans_raw.startswith("回答:") else ans_raw
+            out.append({"role": "user", "content": ask, "timestamp": ts})
+            out.append({"role": "assistant", "content": ans, "timestamp": ts})
+            continue
+        role = str(m.get("role") or "assistant")
+        if role not in ("user", "assistant", "system"):
+            role = "assistant"
+        item = dict(m)
+        item["role"] = role
+        if ts is not None:
+            item["timestamp"] = ts
+        out.append(item)
+    return out
+
+
 def _save_secondary_state(slot: int, project_name: str, messages: List[dict],
                           digest: str = "") -> None:
-    """把次级消息与摘要写入账本（digest 作为特殊 system 条目存储）。"""
+    """把次级消息写入账本，摘要与主控一样保存到 sessions/digest。"""
     try:
         import msg_ledger as _ml
         proj = str(project_name or "default")
-        out: List[dict] = []
         if digest:
-            out.append({"role": "system", "content": _SEC_DIGEST_PREFIX + "\n" + str(digest)})
-        for m in (messages or []):
-            if not isinstance(m, dict):
-                continue
-            mm = dict(m)
-            if mm.get("role") not in ("user", "assistant", "system"):
-                mm["role"] = "assistant"
-            out.append(mm)
+            try:
+                import context_compactor as _cc
+                _cc.save_digest(proj, _secondary_ledger_session(slot), str(digest))
+            except Exception as _de:
+                print(f"[Orchestrator] 次级摘要保存失败: {_de}")
+        out = _normalize_secondary_messages(messages)
         _ml.save(proj, _secondary_ledger_session(slot), out, max_chars=10 ** 9)
     except Exception as e:
         try:
@@ -711,7 +740,7 @@ def _load_secondary_history(slot: int, project_name: str = "") -> List[dict]:
         msgs = [m for m in raw
                 if not str(m.get("content") or "").startswith(_SEC_DIGEST_PREFIX)]
         if msgs:
-            return msgs
+            return _normalize_secondary_messages(msgs)
         if raw:
             return []
     except Exception:
@@ -726,7 +755,7 @@ def _load_secondary_history(slot: int, project_name: str = "") -> List[dict]:
                 os.replace(_old_path, _old_path + ".migrated")
         except Exception:
             pass
-        return legacy
+        return _normalize_secondary_messages(legacy)
     return []
 
 
@@ -747,6 +776,13 @@ def _ctx_config() -> dict:
 def _load_secondary_digest(slot: int, project_name: str = "") -> str:
     """读次级摘要（账本特殊 system 条目；兼容旧文件）。"""
     proj = str(project_name or "default")
+    try:
+        import context_compactor as _cc
+        _dig = _cc.load_digest(proj, _secondary_ledger_session(slot))
+        if _dig:
+            return _dig
+    except Exception:
+        pass
     try:
         import msg_ledger as _ml
         raw = _ml.load(proj, _secondary_ledger_session(slot))
@@ -935,7 +971,11 @@ def _append_secondary_msg(slot: int, project_name: str, content: str) -> None:
         _ctx_cfg = (_ctx_config().get("context") or {})
     except Exception:
         _ctx_cfg = {}
-    _win = int(_ctx_cfg.get("context_window_tokens", 1000000) or 1000000)
+    _win = int(
+        (locals().get("cfg") or {}).get("context_window_tokens")
+        or _ctx_cfg.get("context_window_tokens", 1000000)
+        or 1000000
+    )
     _ratio, _retain, _sum_cap = 0.5, 0.15, 20000
     try:
         from model_registry import get_slot_config as _gsc
@@ -951,8 +991,10 @@ def _append_secondary_msg(slot: int, project_name: str, content: str) -> None:
     with _IO_LOCK:
         msgs = _load_secondary_history(slot, project_name)
         digest = _load_secondary_digest(slot, project_name)
-        item = {"content": str(content or ""), "timestamp": int(time.time() * 1000)}
-        msgs.append(item)
+        ts = int(time.time() * 1000)
+        msgs.extend(_normalize_secondary_messages([
+            {"role": "assistant", "content": str(content or ""), "timestamp": ts}
+        ]))
         _save_secondary_state(slot, project_name, msgs, digest)
     try:
         _run_sub_compaction(int(slot), project_name, _win, _ratio, _retain, _sum_cap)
@@ -2204,6 +2246,14 @@ def _build_secondary_history(slot: Optional[int] = None, project_name: str = "")
             _n = _n / 1000.0
         return time.strftime("%Y-%m-%d %H:%M", time.localtime(_n))
 
+    _ts_prefix_re = re.compile(
+        r"^\s*(?:\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}\]\s*)+"
+    )
+
+    def _strip_model_ts(value) -> str:
+        """去掉历史消息中模型自己写的时间戳；系统时间由下方统一重加。"""
+        return _ts_prefix_re.sub("", str(value or ""), count=1).strip()
+
     # 归一化:1 条 = 1 轮(用户问 + 回答)
     #   - 新格式（纯数组 + f"用户问:…\n回答:…"）:按主模型口径拆成 user / assistant 两条;
     #   - 老格式（{role, content, ts, header, msg_type}）:无 "\n回答:" 标记 → 按 role 原样透传,
@@ -2221,22 +2271,28 @@ def _build_secondary_history(slot: Optional[int] = None, project_name: str = "")
             _ask_raw, _ans_raw = _c.split("\n回答:", 1)
             _ask = _ask_raw[len("用户问:"):] if _ask_raw.startswith("用户问:") else _ask_raw
             _ans = _ans_raw[len("回答:"):] if _ans_raw.startswith("回答:") else _ans_raw
+            _ask = _strip_model_ts(_ask)
+            _ans = _strip_model_ts(_ans)
             norm.append({"role": "user", "content": f"[{_ts_str}] {_ask}"})
             norm.append({"role": "assistant", "content": f"[{_ts_str}] {_ans}"})
         else:
             norm.append({
                 "role": str(m.get("role") or "assistant"),
-                "content": f"[{_ts_str}] {_c}",
+                "content": f"[{_ts_str}] {_strip_model_ts(_c)}",
             })
-    _digest_line = ""
+    _digest_msg = None
     if _digest_txt:
-        _digest_line = "【历史摘要·本角色历史决策与偏好】\n" + _digest_txt
+        try:
+            import context_compactor as _cc
+            _digest_msg = _cc.digest_message(_digest_txt)
+        except Exception:
+            _digest_msg = {"role": "system", "content": "【会话摘要·本会话权威背景】\n" + _digest_txt}
     if not norm:
-        return ([{"role": "system", "content": _digest_line}] if _digest_line else [])
+        return ([_digest_msg] if _digest_msg else [])
     # 1 轮 = user + assistant 两条，取尾部 rounds*2 条；摘要放最前，保证前缀稳定
     out = norm[-(rounds * 2):]
-    if _digest_line:
-        out = [{"role": "system", "content": _digest_line}] + out
+    if _digest_msg:
+        out = [_digest_msg] + out
     return out
 
 def _build_secondary_history_text(history: list) -> str:
@@ -2513,18 +2569,39 @@ def _tool_parse_params(tool_name: str, params_str: str) -> Dict[str, Any]:
     _BULK_PARAMS = {"cmd", "content", "gzt_newtext"}
     names = _tool_param_names(tool_name)
     _is_mcp = str(tool_name).startswith("mcp__") or str(tool_name).startswith("recipe__")
+    # 【FIX-MCP-SCHEMA-PARSE-001】MCP 参数名以服务端 inputSchema 为准:
+    # 旧规则「任何顶格 key: 行都算新参数」会把脚本里的 for x: / if y: 当成参数，code 被静默截断。
+    _mcp_schema_names = None
+    _mcp_required: List[str] = []
+    _mcp_unknown: List[str] = []
+    if str(tool_name).startswith("mcp__"):
+        try:
+            import mcp_client as _mc_schema2
+            _sn2, _sr2 = _mc_schema2.tool_param_names(tool_name)
+            if _sn2:
+                _mcp_schema_names = set(_sn2)
+                _mcp_required = list(_sr2 or [])
+        except Exception:
+            _mcp_schema_names = None
+    _names_for_check = set(names) | set(_mcp_schema_names or ())
     cur_name = None
     cur_val: List[str] = []
     for line in raw.split("\n"):
         check_line = line
-        for pn in names:
+        for pn in _names_for_check:
             if line.lstrip().startswith(pn + _FC):
                 check_line = line.replace(_FC, ":", 1)
                 break
         # 吞内容型参数生效中:跳过新参数识别,整行原样追加
         if (cur_name not in _BULK_PARAMS) and (not line.startswith((" ", "\t"))) and ":" in check_line.strip():
             k = check_line.split(":", 1)[0].strip()
-            if ((_is_mcp and k) or k in names) and k not in params:
+            if _mcp_schema_names is not None:
+                _k_ok = bool(k) and (k in _mcp_schema_names) and (k not in params)
+                if k and (k not in params) and not _k_ok:
+                    _mcp_unknown.append(k)
+            else:
+                _k_ok = bool((( _is_mcp and k) or k in names) and k not in params)
+            if _k_ok:
                 if cur_name is not None:
                     params[cur_name] = "\n".join(cur_val).rstrip("\n")
                 cur_name = k
@@ -2534,6 +2611,21 @@ def _tool_parse_params(tool_name: str, params_str: str) -> Dict[str, Any]:
             cur_val.append(line)
     if cur_name is not None:
         params[cur_name] = "\n".join(cur_val).rstrip("\n")
+    # 【FIX-MCP-SCHEMA-PARSE-001】schema 可用时校验必填参数；缺参把可疑拼错的参数名一并报出
+    if _mcp_schema_names is not None and _mcp_required:
+        _missing = [p for p in _mcp_required if p not in params or not str(params[p]).strip()]
+        if _missing:
+            _tip = ""
+            if _mcp_unknown:
+                _kw2 = {"if", "else", "elif", "for", "while", "try", "except", "finally", "def",
+                        "class", "with", "return", "import", "from", "raise", "assert", "break",
+                        "continue", "pass", "print"}
+                _sus = [x for x in dict.fromkeys(_mcp_unknown)
+                        if str(x).isidentifier() and str(x) not in _kw2]
+                if _sus:
+                    _tip = "；检测到未识别的参数名（可能拼错）:" + "、".join(_sus[:5])
+            params["__parse_error__"] = (f"❌ 参数解析失败:{_missing[0]}参数值为空，"
+                                         f"请检查格式是否正确（参数名必须顶格写，冒号使用英文/中文冒号均可）{_tip}")
 
     # ---- 统一后置:类型归一（与主控口径一致） ----
     if tool_name == "edit_file" and params.get("operation") == "delete":
@@ -2587,7 +2679,12 @@ def _tool_parse_blocks(text: str) -> List[Dict[str, Any]]:
         pm = re.search(r'参数列表' + _FC_SEP + r'\s*(.*)', body, re.S)
         if not pm:
             continue
-        blocks.append({"name": name, "params": _tool_parse_params(name, pm.group(1))})
+        _blk_params = _tool_parse_params(name, pm.group(1))
+        _blk_err = _blk_params.pop("__parse_error__", "") if isinstance(_blk_params, dict) else ""
+        _blk: Dict[str, Any] = {"name": name, "params": _blk_params}
+        if _blk_err:
+            _blk["error"] = _blk_err
+        blocks.append(_blk)
     # 【2026-12-09】原生格式兜底:模型偶尔会输出 DeepSeek 原生 XML 工具调用
     #   <｜｜DSML｜｜invoke name="exec_cmd">…</…>，不是本平台的【工具调用开始】协议。
     #   以前解析结果为空 → 被判"无工具且无@主控" → 任务中断（实测 T-3538/T-3540）。
@@ -2937,6 +3034,9 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
         for idx, blk in enumerate(blocks):
             name = str(blk.get("name") or "").strip()
             params = blk.get("params") or {}
+            if blk.get("error"):
+                results.append(f"🔹 指令{idx + 1}执行结果:{blk.get('error')}")
+                continue
             if not name:
                 results.append("❌ 工具指令解析失败:缺少工具名称字段")
                 continue
@@ -3734,11 +3834,149 @@ def _execute_tool_sync(tool_name: str, params: Dict[str, Any], session_id: str) 
                 except Exception:
                     pass
                 if str(plugin_config.get("runtime") or "python").lower() in ("cli", "exe"):
+                    # 【FIX-PLUGIN-LOG-002】cli/exe 分支补齐「插件执行」日志与 SSE（开始/成功/失败）
+                    _pname_c2 = plugin_config.get('name', tool_name)
+                    try:
+                        _cstart2 = f"🔄 开始执行插件【{_pname_c2}({tool_name})】，参数:{json.dumps(params or {}, ensure_ascii=False)}"
+                        _api.add_operation_log("插件执行", _cstart2)
+                        try:
+                            _api.push_sse_message(session_id, {
+                                "type": "operation_log",
+                                "oper_type": "插件执行",
+                                "content": _cstart2,
+                                "status": "running",
+                                "timestamp": time.time()
+                            })
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
                     try:
                         import plugin_runtime as _pr2
-                        return _pr2.execute_cli(tool_name, params or {})
+                        # 【FIX-PLUGIN-OKFLAG-001】用 (ok, text)，不按「❌」前缀猜成败
+                        _cli2_ok, _cli2_out = _pr2.execute_cli_ex(tool_name, params or {})
+                        try:
+                            if not _cli2_ok:
+                                _cfail2 = f"❌ 执行插件【{_pname_c2}】失败:{str(_cli2_out)[:500]}"
+                                _api.add_operation_log("插件执行", _cfail2, "error")
+                                try:
+                                    _api.push_sse_message(session_id, {
+                                        "type": "operation_log",
+                                        "oper_type": "插件执行",
+                                        "content": _cfail2,
+                                        "status": "error",
+                                        "timestamp": time.time()
+                                    })
+                                except Exception:
+                                    pass
+                            else:
+                                _csuc2 = f"✅ 执行插件【{_pname_c2}】成功，返回结果:{str(_cli2_out)[:200]}"
+                                _api.add_operation_log("插件执行", _csuc2)
+                                try:
+                                    _api.push_sse_message(session_id, {
+                                        "type": "operation_log",
+                                        "oper_type": "插件执行",
+                                        "content": _csuc2,
+                                        "status": "success",
+                                        "timestamp": time.time()
+                                    })
+                                except Exception:
+                                    pass
+                        except Exception:
+                            pass
+                        return _cli2_out
                     except Exception as _pre2:
+                        try:
+                            _cexc2 = f"❌ 执行插件【{_pname_c2}】异常:{_pre2}"
+                            _api.add_operation_log("插件执行", _cexc2, "error")
+                            try:
+                                _api.push_sse_message(session_id, {
+                                    "type": "operation_log",
+                                    "oper_type": "插件执行",
+                                    "content": _cexc2,
+                                    "status": "error",
+                                    "timestamp": time.time()
+                                })
+                            except Exception:
+                                pass
+                        except Exception:
+                            pass
                         return f"❌ 插件执行失败: {_pre2}"
+                if str(plugin_config.get("runtime") or "python").lower() in (
+                        "native-python", "python", "python-venv", "python-venv-stdio"):
+                    # 【FIX-PLUGIN-SUBPROC-001】次级链路同样改走子进程（原来同进程 import + run）
+                    # 【FIX-PLUGIN-LOG-001】补回「插件执行」日志与 SSE（开始/成功/失败三类）
+                    _pname_n = plugin_config.get('name', tool_name)
+                    try:
+                        _pstart_n = f"🔄 开始执行插件【{_pname_n}({tool_name})】，参数:{json.dumps(params or {}, ensure_ascii=False)}"
+                        _api.add_operation_log("插件执行", _pstart_n)
+                        try:
+                            _api.push_sse_message(session_id, {
+                                "type": "operation_log",
+                                "oper_type": "插件执行",
+                                "content": _pstart_n,
+                                "status": "running",
+                                "timestamp": time.time()
+                            })
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+                    try:
+                        # 【FIX-PLUGIN-OKFLAG-001】改用 (ok, text):不再靠「以 ❌ 开头」猜成败
+                        import plugin_runtime as _prn2
+                        _nat2_ok, _nat2 = _prn2.execute_native_ex(tool_name, params or {})
+                        _nat2_str = str(_nat2)
+                        try:
+                            if not _nat2_ok:
+                                _pfail_n = f"❌ 执行插件【{_pname_n}】失败:{_nat2_str[:500]}"
+                                _api.add_operation_log("插件执行", _pfail_n, "error")
+                                try:
+                                    _api.push_sse_message(session_id, {
+                                        "type": "operation_log",
+                                        "oper_type": "插件执行",
+                                        "content": _pfail_n,
+                                        "status": "error",
+                                        "timestamp": time.time()
+                                    })
+                                except Exception:
+                                    pass
+                            else:
+                                _psuc_n = f"✅ 执行插件【{_pname_n}】成功，返回结果:{_nat2_str[:200]}{'...' if len(_nat2_str) > 200 else ''}"
+                                _api.add_operation_log("插件执行", _psuc_n)
+                                try:
+                                    _api.push_sse_message(session_id, {
+                                        "type": "operation_log",
+                                        "oper_type": "插件执行",
+                                        "content": _psuc_n,
+                                        "status": "success",
+                                        "timestamp": time.time()
+                                    })
+                                except Exception:
+                                    pass
+                        except Exception:
+                            pass
+                        return _api.truncate_tool_output(
+                            tool_name, 1,
+                            (f"✅ 插件执行成功:{tool_name}\n{_nat2}" if _nat2_ok else
+                             f"❌ 插件执行失败:{tool_name}\n{_nat2}"))
+                    except Exception as _prn2e:
+                        try:
+                            _pexc_n = f"❌ 执行插件【{_pname_n}】异常:{_prn2e}"
+                            _api.add_operation_log("插件执行", _pexc_n, "error")
+                            try:
+                                _api.push_sse_message(session_id, {
+                                    "type": "operation_log",
+                                    "oper_type": "插件执行",
+                                    "content": _pexc_n,
+                                    "status": "error",
+                                    "timestamp": time.time()
+                                })
+                            except Exception:
+                                pass
+                        except Exception:
+                            pass
+                        return f"❌ 插件执行失败: {_prn2e}"
                 try:
                     params_str = json.dumps(params, ensure_ascii=False)
                     start_log_content = f"🔄 开始执行插件【{plugin_config['name']}({tool_name})】，参数:{params_str}"

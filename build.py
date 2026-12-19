@@ -261,7 +261,18 @@ data_files = [
     # 此处同步清理，防止 PyInstaller 因"找不到数据文件"直接中断打包。
     'config.example.json', 'models_config.example.json', 'memory_config.json', 'prompt_templates.json', 'requirements.txt',
     'logo.png', 'app_icon.ico', 'editor_empty_bg.png',
-    'AI_GZT_User_Guide.md', 'THIRD_PARTY_LICENSES.md'
+    'AI_GZT_User_Guide.md', 'THIRD_PARTY_LICENSES.md',
+    # 【FIX-PLUGIN-HOSTDATAS-001】插件子进程需要的宿主模块（frozen 下只剩 exe 里的 PYZ，
+    # 外部 Python 子进程看不见）。以 datas 形式落 _internal/ 根，子进程 PYTHONPATH=_internal 时可 import。
+    # 闭包依据: tools/intelligent_file_editor.py 顶层 import backup_service（safe_file_editor 用）；
+    #   plugins/video_editor 延迟 import media_reader；media_reader 函数内 import asr_manager/asr_engine；
+    #   asr_manager 顶层 import download_manager。tools/ 目录已由 data_dirs 覆盖。
+    'media_reader.py', 'backup_service.py', 'asr_manager.py', 'asr_engine.py', 'download_manager.py',
+    # 【FIX-PLUGIN-HOSTDATAS-002】base_tools 是被「函数内延迟 import」引用的宿主模块:
+    #   backup_service.repo_root() 内 `import base_tools as _bt`、restore() 内同款延迟 import，
+    #   静态看顶层 import 看不到，漏掉会让 repo_root() 静默回退到 _internal（备份写进安装目录、
+    #   restore 越界判定错误）。必须一并进 datas。
+    'base_tools.py'
 ]
 
 # 定义要打包的目录数据

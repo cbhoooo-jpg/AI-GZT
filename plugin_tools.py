@@ -262,7 +262,20 @@ def set_enabled(plugin_id: str, enabled: Any) -> str:
                 except Exception as _e:
                     _note = f"（审查未执行: {str(_e)[:60]}）"
             ttm.set_plugin_enabled(pid, flag)
-            return f"✅ 插件 {pid} 已{'启用' if flag else '停用'}（状态已持久化）{_note}"
+            # 【FIX-PLUGIN-ENVPOOL-001】启用时保证依赖环境就绪（requires 为空=纯标准库，不建环境）
+            _env_note = ""
+            if flag:
+                try:
+                    import plugin_envs as _pe
+                    _r = _pe.ensure_env(pid, ttm.get_plugin_config(pid) or {})
+                    if _r.get("ok"):
+                        if _r.get("env"):
+                            _env_note = f"；插件环境: {_r.get('msg')}"
+                    else:
+                        _env_note = f"；⚠️ 依赖环境未就绪: {_r.get('msg')}"
+                except Exception as _e2:
+                    _env_note = f"；⚠️ 环境池异常: {str(_e2)[:80]}"
+            return f"✅ 插件 {pid} 已{'启用' if flag else '停用'}（状态已持久化）{_note}{_env_note}"
     except Exception:
         pass
     try:

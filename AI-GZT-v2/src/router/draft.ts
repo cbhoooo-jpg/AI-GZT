@@ -187,12 +187,6 @@ export const routes = [
     meta: { title: '1' },
   },
   {
-    path: '/2-5',
-    name: '25',
-    component: () => import('@/views/2-5.vue'),
-    meta: { title: '2' },
-  },
-  {
     // 【FLOAT-002·P1】派单独立窗口专用页（由 main.py 新增 dispatch_window 加载）
     path: '/dispatch-window',
     name: 'dispatchWindow',

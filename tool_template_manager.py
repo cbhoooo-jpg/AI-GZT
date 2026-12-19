@@ -5,6 +5,7 @@ import json
 import re
 import os
 import sys
+import shutil
 
 class ToolTemplateManager:
     # 全局唯一模板版本标识，只有带这个标识的指令才会被执行
@@ -117,15 +118,101 @@ class ToolTemplateManager:
         _exe_dir = os.path.dirname(sys.executable)
         _internal_dir = os.path.join(_exe_dir, "_internal")
         _BASE_DIR = _internal_dir if os.path.exists(_internal_dir) else _exe_dir
+        # 【FIX-PLUGIN-USERDIR-001】用户数据区 = exe 同级（重装/升级不丢失）
+        USER_DATA_DIR = _exe_dir
     else:
         _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-    PLUGIN_DIR = os.path.join(_BASE_DIR, "plugins")
+        # 【FIX-PLUGIN-USERDIR-001】源码态:用户数据区 = 项目根，与旧行为一致
+        USER_DATA_DIR = _BASE_DIR
+        _internal_dir = _BASE_DIR
+    # 【FIX-PLUGIN-USERDIR-001】用户插件目录与启用状态落用户数据区，
+    # 不再放 _internal（_internal 随安装包被整体覆盖，用户插件会丢）。
+    PLUGIN_DIR = os.path.join(USER_DATA_DIR, "plugins")
     _plugin_templates = {}
     _enabled_plugins = set()
-    PLUGIN_STATE_FILE = os.path.join(_BASE_DIR, "plugin_state.json")
-    # 预制插件模板配置
+    PLUGIN_STATE_FILE = os.path.join(USER_DATA_DIR, "plugin_state.json")
+    # 预制插件模板配置:内置只读资源，仍留 _internal（不随用户数据走）
     PLUGIN_TEMPLATE_DIR = os.path.join(_BASE_DIR, "plugin_templates")
     _preset_templates = {}
+
+    @classmethod
+    def migrate_legacy_plugins(cls) -> str:
+        """【FIX-PLUGIN-USERDIR-001】首次启动自动迁移：旧版用户插件(_internal/plugins)搬到用户数据区。
+
+        约束：①源=目标(源码态)直接跳过；②目标同名插件已存在则不覆盖(用户区优先)；
+        ③逐插件复制，复制成功后才清源，失败只记录并清理半成品——源始终不动，不丢数据；
+        ④plugin_state.json 仅在用户区缺失时复制，已存在则合并缺失键(不覆盖当前状态)。
+        """
+        try:
+            src_base = os.path.normpath(cls._BASE_DIR)
+            dst_base = os.path.normpath(cls.USER_DATA_DIR)
+        except Exception as e:
+            return f"⚠️ 插件迁移跳过(路径不可解析): {e}"
+        if os.path.normcase(src_base) == os.path.normcase(dst_base):
+            return "插件迁移: 同目录(源码态)，无需迁移"
+        moved, kept, failed = [], [], []
+        src_plugins = os.path.join(src_base, "plugins")
+        if os.path.isdir(src_plugins):
+            try:
+                os.makedirs(cls.PLUGIN_DIR, exist_ok=True)
+            except Exception as e:
+                return f"❌ 插件迁移失败(无法创建目标目录 {cls.PLUGIN_DIR}): {e}"
+            for name in sorted(os.listdir(src_plugins)):
+                s = os.path.join(src_plugins, name)
+                if not os.path.isdir(s):
+                    continue
+                d = os.path.join(cls.PLUGIN_DIR, name)
+                if os.path.exists(d):
+                    kept.append(name)
+                    continue
+                try:
+                    shutil.copytree(s, d)
+                except Exception as e:
+                    shutil.rmtree(d, ignore_errors=True)  # 清半成品，源不动
+                    failed.append(f"{name}({e})")
+                    continue
+                try:
+                    shutil.rmtree(s)  # 复制成功才清源；清源失败不影响用户区可用
+                except Exception:
+                    pass
+                moved.append(name)
+        state_note = ""
+        src_state = os.path.join(src_base, "plugin_state.json")
+        if os.path.isfile(src_state):
+            try:
+                if not os.path.isfile(cls.PLUGIN_STATE_FILE):
+                    os.makedirs(os.path.dirname(cls.PLUGIN_STATE_FILE), exist_ok=True)
+                    shutil.copy2(src_state, cls.PLUGIN_STATE_FILE)
+                    state_note = "plugin_state.json 已迁移"
+                else:
+                    cur = cls._load_plugin_state()
+                    try:
+                        old = json.load(open(src_state, encoding="utf-8")) or {}
+                    except Exception:
+                        old = {}
+                    added = 0
+                    if isinstance(old, dict):
+                        for k, v in old.items():
+                            if k not in cur:
+                                cur[k] = v
+                                added += 1
+                    if added:
+                        cls._save_plugin_state(cur)
+                    state_note = f"plugin_state.json 已存在，合并缺失 {added} 项"
+            except Exception as e:
+                state_note = f"plugin_state.json 迁移失败: {e}"
+        # 【FIX-PLUGIN-USERDIR-001】其它运行态数据一并搬(仅用户区缺失时复制，不覆盖现有)
+        for _extra in ("plugin_audit.json", "plugin_manager.json"):
+            _s = os.path.join(src_base, _extra)
+            _d = os.path.join(dst_base, _extra)
+            if os.path.isfile(_s) and not os.path.exists(_d):
+                try:
+                    shutil.copy2(_s, _d)
+                    state_note = (state_note + "; " if state_note else "") + f"{_extra} 已迁移"
+                except Exception as e:
+                    state_note = (state_note + "; " if state_note else "") + f"{_extra} 迁移失败: {e}"
+        return (f"插件迁移: 搬移 {len(moved)}{moved or ''}，保留(目标已存在) {len(kept)}"
+                f"，失败 {len(failed)}{failed or ''}；{state_note or '无 state 需迁移'}")
 
     @classmethod
     def _load_plugin_state(cls):
@@ -174,6 +261,11 @@ class ToolTemplateManager:
         """扫描plugins目录加载所有已启用的插件"""
         cls._plugin_templates = {}
         cls._enabled_plugins = set() # 每次加载清空已启用插件缓存
+        # 【FIX-PLUGIN-USERDIR-001】首次启动把旧版 _internal/plugins 搬进用户数据区
+        try:
+            cls._last_migrate_msg = cls.migrate_legacy_plugins()
+        except Exception as e:
+            cls._last_migrate_msg = f"⚠️ 插件迁移异常(已跳过): {e}"
         _state = cls._load_plugin_state()
         if not os.path.exists(cls.PLUGIN_DIR):
             os.makedirs(cls.PLUGIN_DIR, exist_ok=True)

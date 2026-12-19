@@ -10,9 +10,10 @@
       <div class="box-div-0gp97">
         <span class="box-span-6epxs"></span>
         <span class="box-span-8eijf">插件管理</span>
-        <button class="box-button-bioqf" type="button" @click="goPage8()" :class="{ 'lc-nav-active': route.path === '/8' }">已装插件</button>
+        <!-- 【FIX-NAV-CONSIST-001】导航与 /8 页内一致：已装插件 / MCP 工具 / 插件市场（去掉「插件模版」） -->
+        <button class="box-button-bioqf" type="button" @click="goPage8()" :class="{ 'lc-nav-active': route.path === '/8' && route.query.tab !== 'mcp' }">已装插件</button>
+        <button class="box-button-ao38r" type="button" @click="goMcp()" :class="{ 'lc-nav-active': route.path === '/8' && route.query.tab === 'mcp' }">MCP 工具</button>
         <button class="box-button-3e8l5" type="button" @click="goPage15()" :class="{ 'lc-nav-active': route.path === '/1-5' }">插件市场</button>
-        <button class="box-button-ao38r" type="button" @click="goPage25()" :class="{ 'lc-nav-active': route.path === '/2-5' }">插件模版</button>
       </div>
       <div class="box-div-gvzko"><slot /></div>
     </div>
@@ -32,13 +33,16 @@ function goPage8() {
   router.push('/8')
 }
 
+/** 【FIX-NAV-CONSIST-001】直达 /8 的 MCP 工具 tab（8.vue 读 route.query.tab 切换） */
+function goMcp() {
+  router.push({ path: '/8', query: { tab: 'mcp' } })
+}
+
 function goPage15() {
   router.push('/1-5')
 }
-
-function goPage25() {
-  router.push('/2-5')
-}
+/* 【FIX-NAV-CONSIST-001】goPage25 已随「插件模版」导航项移除；插件模版页与路由已删除（【FIX-NAV-REMOVE25-001】）。
+   goPage8() 里 push('/8') 已自动清掉 query.tab（8.vue 以 query.tab 为唯一 tab 源）。 */
 </script>
 
 <style scoped>

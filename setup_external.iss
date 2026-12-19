@@ -43,9 +43,16 @@ Name: "chinesesimplified"; MessagesFile: "Languages\ChineseSimplified.isl"
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加图标:"; Flags: checkedonce
 Name: "startupicon"; Description: "开机自动启动AI_GZT_NoDeps"; GroupDescription: "启动选项:"; Flags: unchecked
 
+[InstallDelete]
+; 【FIX-ASSETS-STALE-001】与 setup.iss 同规则：升级前删旧前端 assets，由 [Files] 按新包重铺
+Type: filesandordirs; Name: "{app}\_internal\AI-GZT-v2\dist\assets"
+
 [Files]
 ; 打包全外置依赖版绿色包所有文件
 Source: "dist\AI_GZT_NoDeps\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; 【FIX-PLUGIN-ISSDIR-001】内置插件同时装到 exe 同级 {app}\plugins（与 setup.iss 同一规则）
+;   升级时新版内置插件直接覆盖旧版；与 dist\AI_GZT_NoDeps\* 不冲突（那条落 _internal\plugins）。
+Source: "dist\AI_GZT_NoDeps\_internal\plugins\*"; DestDir: "{app}\plugins"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; 第三方开源许可证文件（强制打包到程序根目录，合规要求）
 Source: "THIRD_PARTY_LICENSES.md"; DestDir: "{app}"; Flags: ignoreversion
 ; 项目自身 Apache 2.0 许可证（二次分发须保留版权声明与 LICENSE，合规要求）

@@ -147,6 +147,13 @@
                   <button class="box-button-qit6d" type="button" @click="handleSendFile">发送文件</button>
                   <!-- 悬浮窗专用:打开工作台（复用旧悬浮窗 local:// 协议拦截，后端零改动） -->
                   <button v-if="isFloat" class="box-button-qit6d" type="button" @click="handleOpenWorkbench">打开工作台</button>
+                  <!-- 独立中断按钮：不占用发送按钮的中途信息追加语义，随时可中断当前模型连接 -->
+                  <button class="box-button-qit6d box-button-stop" type="button"
+                          :disabled="!taskActive || stopping"
+                          :title="taskActive ? '中断当前模型连接' : '当前没有正在生成的模型输出'"
+                          @click="handleStopChat">
+                    {{ stopping ? '中断中…' : '中断' }}
+                  </button>
                   <div class="box-div-nkke7" :class="{ 'energy-active': taskActive }">
                     <div class="box-div-z2jyo"></div>
                     <div class="box-div-scpjn"></div>
@@ -346,6 +353,8 @@ async function loadPersonaName() {
 
 /** 能量条任务进行中标志（Q3甲:由 SSE 的 task_active 事件驱动蓝色流光） */
 const taskActive = ref<boolean>(false)
+/** 中断请求进行中，防止重复点击；与发送按钮无关 */
+const stopping = ref<boolean>(false)
 
 /** 当前会话ID（同时作为消息持久化键:chat_<session_id>） */
 const sessionId = ref<string>('default')
@@ -667,6 +676,7 @@ function upsertTaskCard(t: any) {
 async function handleChatSend() {
   const text = String(chatInput.value || '').trim()
   if (!text) return
+  stopping.value = false
   // 【T-1391·B】生成用户消息唯一键:随消息一起落盘，跨窗广播时作为幂等去重键。
   //  仅前端生成（后端不造 id）:自己发出的广播回来必命中同 id → 接收端直接跳过，不产生重复气泡。
   // 【批4·C1】全文件唯一生成点（静态核验 S8）:doSend 与中继事件分支一律只接收不生成。
@@ -711,6 +721,28 @@ async function handleChatSend() {
   }
 }
 
+/** 独立中断按钮：只发送停止信号，不修改输入框、不替代发送按钮。 */
+async function handleStopChat() {
+  if (!taskActive.value || stopping.value) return
+  stopping.value = true
+  try {
+    const resp = await fetch('/api/chat/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: sessionId.value }),
+    })
+    let data: any = {}
+    try { data = await resp.json() } catch {}
+    if (!resp.ok) throw new Error(data.msg || data.detail || `HTTP ${resp.status}`)
+    // 这里不能立刻把 taskActive 置 false：后端可能还在等模型首块/做收尾，
+    // 立刻允许重发会让 /api/chat 把新消息当成“补充信息排队”。等 memory_saved/error 确认。
+    messages.value.push({ type: 'ai', content: '⏹ 正在中断当前模型连接…' })
+  } catch (e) {
+    messages.value.push({ type: 'ai', content: `中断失败:${e}` })
+    stopping.value = false
+  }
+}
+
 /** 【批4·C1·R3 兜底】投递失败:移除本地待发 pending 气泡 + 插一条可见错误气泡（不静默） */
 function rollbackPending(clientMsgId: string, reason: string) {
   const idx = messages.value.findIndex((m) => m.type === 'user' && m.client_msg_id === clientMsgId)
@@ -745,6 +777,7 @@ async function doSend(text: string, attach: any[], clientMsgId: string, clearInp
   if (clearInput) chatInput.value = ''
   // Q3甲:发送即进入「任务进行中」→ 能量条流光（结束时由 SSE 的 memory_saved / error 熄灭）
   taskActive.value = true
+  stopping.value = false
   streamedThisTurn.value = false // C 修复:重置本轮流式标记，供 SSE / fetch 兜底互斥
   try {
     // 请求体字段名必须与后端 ChatRequest 对齐:query / session_id / thinking / attachments
@@ -1421,6 +1454,26 @@ function connectStatusSSE() {
         } else if (msg.type === 'task_state_changed') {
           // 任务状态变化：只刷新待确认入口，不再向消息流插卡
           refreshPendingTasks()
+        } else if (msg.type === 'ai_loop_detected') {
+          // 后端检测到思考/回复退化重复：清掉本轮已流出的异常内容，避免把成千上万个重复字符留在气泡里。
+          pendingThink = ''
+          pendingStream = ''
+          if (roundThinkMsg) {
+            roundThinkMsg.content = '【检测到思考输出循环，已中止本轮】'
+            roundThinkMsg = null
+          }
+          if (roundAiMsg) {
+            roundAiMsg.content = ''
+            roundAiMsg = null
+          }
+          if (!msg.retry) {
+            messages.value.push({
+              type: 'ai',
+              content: `⚠️ ${String(msg.content || '检测到思考/回复输出重复，已中止。')}`,
+            })
+            taskActive.value = false
+          }
+          return
         } else if (msg.type === 'ai_reasoning') {
           // 思考流:入帧节流缓冲，同一帧内合并提交，避免高频重排
           pendingThink += String(msg.content || '')
@@ -1448,6 +1501,7 @@ function connectStatusSSE() {
             messages.value.push({ type: 'ai', content: `❌ ${String(msg.content ?? '')}` })
             // error 为异常终态，直接熄灭能量条
             taskActive.value = false
+            stopping.value = false
           }
           // 【R1 修复·根因级，对齐旧前端 chat_ui.html L1451-1518】终态事件显式置空本轮气泡指针:
           // 旧前端靠 ai_output / error 让 currentReasoningMsg / currentStreamMsg 置 null 来分轮，
@@ -1485,6 +1539,7 @@ function connectStatusSSE() {
         } else if (msg.type === 'memory_saved') {
           // 记忆落盘=整轮对话真正结束，此时才熄灭蓝色能量条
           taskActive.value = false
+          stopping.value = false
         } else if (msg.type === 'user_message_saved') {
           // 【T-1391·B】跨窗用户消息广播（缺口②治本）:另一窗口发出的用户消息，本窗补齐渲染。
           // 硬约束:本分支只做「本地渲染补充」，不重设项目归属、不调 switchProject()；
@@ -2905,6 +2960,18 @@ onUnmounted(() => {
   border-bottom-left-radius: 4px;
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
   gap: 8px;
+}
+
+.box-button-stop {
+  color: #c92a2a;
+  background-color: #fff1f0;
+}
+
+.box-button-stop:disabled {
+  color: #b8bcc4;
+  background-color: #f7f8fa;
+  cursor: not-allowed;
+  opacity: 0.7;
 }
 
 .box-div-nkke7 {

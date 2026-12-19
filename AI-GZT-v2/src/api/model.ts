@@ -33,6 +33,8 @@ export interface ModelConfig {
   max_tokens?: number
   /** 每轮回复次数上限（承接旧界面「回复上限」的循环次数语义） */
   max_reply_rounds?: number
+  /** 该模型上下文窗口（tokens）；0/缺失 = 使用全局 context_window_tokens */
+  context_window_tokens?: number
   /** 上下文压缩阈值（占窗口比例，0~1） */
   compact_threshold_ratio?: number
   /** 压缩后保留比例（0~1） */

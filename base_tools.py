@@ -552,8 +552,8 @@ def run_checks(expr: str, base: str = ".") -> str:
 
 def mainline_edit(path: str, action: str = "add", text: str = "",
                   task_id: str = "", max_lines: str = "150",
-                  section: str = "") -> str:
-    """主线增删：按任务号覆盖、按章节插入，不再默认追加到文件末尾。"""
+                  section: str = "", old: str = "") -> str:
+    """主线增删改：按任务号覆盖、按章节插入、按 section+旧文本定位替换一行。"""
     try:
         import mainline_ensure as _me
         _ml_created = _me.ensure_mainline()
@@ -566,7 +566,8 @@ def mainline_edit(path: str, action: str = "add", text: str = "",
         lines = open(ap, encoding="utf-8").read().splitlines() if os.path.exists(ap) else []
     except Exception as e:
         return f"❌ 读取失败: {e}"
-    act = str(action or "add").lower()
+    # 【FIX-MAINLINE-UPDATE-002】归一化后回写 action，检索/日志可直接按 action == "update" 识别
+    action = str(action or "add").lower()
     before_n = len(lines)
     tid = str(task_id or "").strip()
 
@@ -585,7 +586,7 @@ def mainline_edit(path: str, action: str = "add", text: str = "",
                 break
         return head, tail
 
-    if act == "add":
+    if action == "add":
         row = str(text or "").strip()
         if not row:
             return "❌ add 需要 text"
@@ -615,12 +616,38 @@ def mainline_edit(path: str, action: str = "add", text: str = "",
                     lines.append(row)
             else:
                 lines.append(row)
-    elif act == "remove":
+    elif action == "remove":
         if not tid:
             return "❌ remove 需要 task_id"
         lines = [ln for ln in lines if tid not in ln]
+    elif action == "update":
+        # 【FIX-MAINLINE-UPDATE-001】按 section + 旧文本定位，替换整行为 text
+        needle = str(old or "").strip() or tid
+        if not needle:
+            return "❌ update 需要 old（旧文本）或 task_id 用于定位"
+        row = str(text or "").strip()
+        if not row:
+            return "❌ update 需要 text（新行内容）"
+        sec = str(section or "").strip()
+        lo, hi = 0, len(lines)
+        if sec:
+            head, tail = _section_bounds(sec)
+            if head < 0:
+                return f"❌ 未找到章节: {sec}"
+            lo, hi = head + 1, tail
+        hit = -1
+        for i in range(lo, hi):
+            if needle in lines[i]:
+                hit = i
+                break
+        if hit < 0:
+            return (f"❌ update 未找到匹配行: {needle[:60]}"
+                    f"（section={sec or '全文件'}）")
+        _old_row = lines[hit]
+        lines[hit] = row
+        tid = f"第 {hit + 1} 行"
     else:
-        return "❌ action 仅支持 add/remove"
+        return "❌ action 仅支持 add/remove/update"
 
     try:
         os.makedirs(os.path.dirname(ap), exist_ok=True)
@@ -628,7 +655,7 @@ def mainline_edit(path: str, action: str = "add", text: str = "",
             f.write("\n".join(lines) + ("\n" if lines else ""))
     except Exception as e:
         return f"❌ 写入失败: {e}"
-    _summary = f"主线 {before_n} → {len(lines)} 行（{act}{'/' + str(section or '任务') if section or tid else ''}）"
+    _summary = f"主线 {before_n} → {len(lines)} 行（{action}{'/' + str(section or '任务') if section or tid else ''}）"
     if _ml_created:
         _summary += "；系统已创建主线骨架，请补全目标/阶段/任务/关键决策/文件索引"
     return _ok({"ok": True,
@@ -1315,7 +1342,8 @@ def _dispatch_impl(name: str, p: Dict[str, Any]) -> Optional[str]:
                                  str(g("text", "content", default="")),
                                  str(g("task_id", "task", default="")),
                                  str(g("max_lines", default="150")),
-                                 str(g("section", default="")))
+                                 str(g("section", default="")),
+                                 str(g("old", "old_text", "needle", default="")))
         if name == "task_open":
             return task_open(str(g("goal", default="")), str(g("done_when", "done", default="")),
                              str(g("scope", "boundary", default="")), str(g("owner", default="")),

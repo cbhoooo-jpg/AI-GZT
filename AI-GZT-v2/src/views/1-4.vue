@@ -9,35 +9,12 @@
   <div class="box-div-zvafx">
     <div class="box-div-y2o29">
       <div class="box-div-8j9ko">
-        <div class="tm-row tm-w66" style="align-items: center;">
-          <h2 class="box-h2-3af74" style="margin: 0;">MCP 服务</h2>
+        <!-- 【FIX-NAV-CONSIST-001】MCP 服务区块已移除：统一在「插件管理 → MCP 工具」(/8?tab=mcp) 维护 -->
+        <div class="tm-row" style="margin-top: 8px; align-items: center;">
+          <h2 class="box-h2-3af74" style="margin: 0;">网页搜索</h2>
           <button class="tm-btn" type="submit" @click="saveConfig" style="margin-left: auto;">保存配置</button>
         </div>
-        <div class="tm-w66" style="display: flex; flex-direction: column; gap: 10px;">
-          <div v-for="(srv, idx) in mcpServers" :key="idx" class="tm-card">
-            <div class="tm-row">
-              <input class="tm-input" v-model="srv.name" placeholder="名称（英文，如 playwright）" style="width: 220px;" />
-              <input class="tm-input" v-model="srv.command" placeholder="命令（如 npx）" style="flex: 1;" />
-              <label style="display: flex; align-items: center; gap: 4px; font-size: 14px; white-space: nowrap;">
-                <input type="checkbox" v-model="srv.enabled" /> 启用
-              </label>
-            </div>
-            <div class="tm-row">
-              <input class="tm-input" v-model="srv.argsText" placeholder="参数（空格分隔）" style="flex: 1;" />
-              <button class="tm-btn-plain" type="button" @click="testMcp(srv)">测试连接</button>
-              <button class="tm-btn-plain" type="button" @click="removeMcp(idx)">删除</button>
-            </div>
-          </div>
-          <div class="tm-row">
-            <button class="tm-btn" type="button" @click="addMcp">新增服务</button>
-            <button class="tm-btn" type="button" @click="saveMcp">保存 MCP</button>
-            <button class="tm-btn" type="button" @click="addPlaywrightPreset">添加 Playwright 预设</button>
-            <span style="font-size: 12px; color: #86909c;">{{ mcpTip }}</span>
-          </div>
-        </div>
-        <div class="tm-row" style="margin-top: 8px;">
-          <h2 class="box-h2-3af74" style="margin: 0;">网页搜索</h2>
-        </div>
+        <p style="font-size: 12px; color: #86909c; margin: 0;">MCP 服务已移至「插件管理 → MCP 工具」页签维护。</p>
         <div style="display: flex; flex-direction: column; gap: 10px;">
           <div class="tm-row">
             <p style="width: 110px; font-size: 14px; color: #4e5969;">搜索源</p>
@@ -150,8 +127,7 @@ async function saveConfig() {
   }
 }
 
-// ---------------- MCP 服务管理 ----------------
-const mcpServers = ref<Array<{ name: string; command: string; argsText: string; enabled: boolean; _raw?: any }>>([])
+// 【FIX-NAV-CONSIST-001】MCP 服务管理已移出本页（统一在「插件管理 → MCP 工具」/8?tab=mcp）
 const recipeList = ref<Array<any>>([])
 async function loadRecipes() {
   try {
@@ -166,73 +142,9 @@ async function deleteRecipe(r: any) {
   if (!confirm(`删除配方 ${r.name}？`)) return
   try { await post('/api/recipes/delete', { name: r.name }); await loadRecipes() } catch (e) { console.error(e) }
 }
-const mcpTip = ref('')
-
-async function loadMcpServers() {
-  try {
-    const data = await get<Array<any>>('/api/mcp/servers')
-    mcpServers.value = (Array.isArray(data) ? data : []).map((x) => ({
-      name: x.name || '',
-      command: x.command || '',
-      argsText: Array.isArray(x.args) ? x.args.join(' ') : '',
-      enabled: x.enabled !== false,
-      _raw: x,
-    }))
-  } catch (e) {
-    console.error('加载 MCP 配置失败', e)
-  }
-}
-
-function addMcp() {
-  mcpServers.value.push({ name: '', command: '', argsText: '', enabled: true, _raw: {} })
-}
-
-async function removeMcp(idx: number) {
-  const s = mcpServers.value[idx]
-  if (!s) return
-  if (!confirm(`删除 MCP 服务「${s.name || '(未命名)'}」？`)) return
-  mcpServers.value.splice(idx, 1)
-  await saveMcp()
-}
-
-function addPlaywrightPreset() {
-  mcpServers.value.push({ name: 'playwright', command: 'npx', argsText: '@playwright/mcp@latest', enabled: false, _raw: { preset: 'playwright' } })
-}
-
-async function testMcp(srv: { name: string; command: string; argsText: string; enabled: boolean; _raw?: any }) {
-  mcpTip.value = '测试中…'
-  try {
-    const data: any = await post('/api/mcp/test', {
-      name: srv.name,
-      command: srv.command,
-      args: srv.argsText.split(/\s+/).filter(Boolean),
-      env: srv._raw?.env || {},
-      enabled: true,
-    }, 60000)
-    mcpTip.value = `连接成功：${(Array.isArray(data) ? data : []).join(', ')}`
-  } catch (e: any) {
-    mcpTip.value = `失败：${e?.message || e}`
-  }
-}
-
-async function saveMcp() {
-  try {
-    const payload = mcpServers.value.map((s) => ({
-      ...(s._raw || {}),
-      name: s.name.trim(),
-      command: s.command.trim(),
-      args: s.argsText.split(/\s+/).filter(Boolean),
-      enabled: !!s.enabled,
-    }))
-    await post('/api/mcp/servers', { servers: payload })
-    mcpTip.value = '已保存'
-    await loadMcpServers()
-  } catch (e: any) {
-    mcpTip.value = `保存失败：${e?.message || e}`
-  }
-}
-
-onMounted(async () => { await loadConfig(); await loadMcpServers(); await loadRecipes() })
+// 【FIX-NAV-CONSIST-001】MCP 服务管理脚本（loadMcpServers / addMcp / saveMcp / testMcp / removeMcp / addPlaywrightPreset）
+// 已随页面区块一并移除；统一维护入口为「插件管理 → MCP 工具」(/8?tab=mcp)
+onMounted(async () => { await loadConfig(); await loadRecipes() })
 </script>
 
 <style scoped>
