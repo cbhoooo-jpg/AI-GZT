@@ -33,6 +33,9 @@ from typing import Optional
 
 # Windows:新建独立进程组标志，终止时只按本任务根 PID 递归 /T，不误杀其他任务
 CREATE_NEW_PROCESS_GROUP = 0x00000200
+# 【CFG-NO-CONSOLE-001】不创建控制台窗口:父进程是 GUI（无控制台）时，
+# 子进程 cmd.exe/powershell.exe 会新开一个黑框；加此标志后完全不弹窗
+CREATE_NO_WINDOW = 0x08000000
 
 # 任务日志根目录（复用项目现有 tool_outputs 目录约定）
 # 路径策略与 api_server.py 完全一致:
@@ -111,7 +114,9 @@ def start_command(cmd, cwd=None, task_id=None, log_max_bytes=DEFAULT_LOG_MAX_BYT
         cwd=cwd,
     )
     if sys.platform == "win32":
-        popen_kwargs["creationflags"] = CREATE_NEW_PROCESS_GROUP
+        # 【CFG-NO-CONSOLE-001】CREATE_NEW_PROCESS_GROUP 与 CREATE_NO_WINDOW 按位或:
+        # 保留独立进程组（终止时 /T 杀树），同时不弹出 cmd.exe/powershell 控制台窗口
+        popen_kwargs["creationflags"] = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
     else:
         # 非 Windows:独立会话，终止时可整组 kill（预留跨平台）
         popen_kwargs["start_new_session"] = True
@@ -199,7 +204,8 @@ def terminate_tree(handle):
         if sys.platform == "win32":
             # /F 强制 /T 递归终止子树；输出吞掉（中文系统返回 GBK，无需解析）
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
-                           capture_output=True, timeout=15)
+                           capture_output=True, timeout=15,
+                           creationflags=CREATE_NO_WINDOW)
         else:
             try:
                 os.killpg(os.getpgid(pid), signal.SIGKILL)

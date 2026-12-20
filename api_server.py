@@ -170,8 +170,8 @@ def _atomic_write_json(path: str, data, indent: int = 4, do_fsync: bool = True):
             try:
                 if os.path.exists(tmp_path):
                     os.remove(tmp_path)
-            except OSError:
-                pass
+            except OSError as _e:
+                _exc_trace("tmp_file_remove", _e)
 
 
 DEFAULT_PORT = 8000
@@ -235,7 +235,98 @@ if not os.path.exists(FILE_UPLOAD_MAP_PATH):
     with open(FILE_UPLOAD_MAP_PATH, "w", encoding="utf-8") as f:
         json.dump({}, f, ensure_ascii=False, indent=2)
 
-def load_config() -> Dict:
+# 【E-06】异常去静默第一批：清理类 except 的统一痕迹记录（不改原有处理逻辑与返回值）
+def _exc_trace(tag: str, exc: BaseException) -> None:
+    """清理类 except 的轻量 trace：输出到 stderr，自身绝不抛异常。"""
+    try:
+        sys.stderr.write(f"[E-06][{tag}] {type(exc).__name__}: {exc}\n")
+    except Exception:
+        return
+
+
+# 【CFG-ALIGN-001】已废弃的顶层配置键（代码已移除；validate_config_diff 对齐时清理）
+CONFIG_DEPRECATED_KEYS = (
+    "max_chat_rounds",
+    "model_repo_path", "default_local_model",
+    "model_provider", "api_url", "model_name", "api_key",
+    "timeout", "stream_output", "temperature", "lastCloudProvider",
+)
+
+# 【CFG-CTX-DEAD-001】context 下已废弃子键的清理前缀（只删废弃子键，保留在用键与 compaction 私有对象）
+CONFIG_DEPRECATED_CONTEXT_PREFIXES = ("real_history_", "compact_")
+
+def validate_config_diff(path: str = None) -> Dict:
+    """【CFG-SINGLE-SOURCE-001 / CFG-ALIGN-001】config.json 与 default_config 的键对齐（可回写）。
+
+    ① 缺失键补 _default_config 的默认值；② 废弃键（CONFIG_DEPRECATED_KEYS）清理；
+    ③ 用户已有值一律原样保留、绝不覆盖；④ 未列入废弃的未知键保留并打印提示。
+    返回 {"path", "missing", "extra", "removed", "changed", "ok"}。
+    """
+    _p = path or CONFIG_PATH
+    out = {"path": _p, "missing": [], "extra": [], "removed": [], "changed": False, "ok": True}
+    try:
+        _default = _default_config()
+        if not os.path.exists(_p):
+            out["missing"] = sorted(_default.keys())
+            out["ok"] = False
+            print(f"[Config] 未找到配置文件 {_p}（首次启动将按默认配置生成）")
+            return out
+        with open(_p, "r", encoding="utf-8") as _f:
+            _user = json.load(_f) or {}
+        if not isinstance(_user, dict):
+            out["ok"] = False
+            print(f"[Config] {_p} 顶层不是对象，跳过差异校验")
+            return out
+        _dk, _uk = set(_default.keys()), set(_user.keys())
+        out["missing"] = sorted(_dk - _uk)
+        _changed = False
+        for _k in out["missing"]:
+            _user[_k] = _default[_k]
+            _changed = True
+        for _k in sorted(_uk - _dk):
+            if _k in CONFIG_DEPRECATED_KEYS:
+                _user.pop(_k, None)
+                out["removed"].append(_k)
+                _changed = True
+            else:
+                out["extra"].append(_k)
+        # 【CFG-CTX-DEAD-001】清理 context 下的废弃子键（前缀匹配；保留在用键与 compaction 私有对象）
+        _ctx_u = _user.get("context")
+        if isinstance(_ctx_u, dict):
+            for _ck in list(_ctx_u.keys()):
+                if _ck.startswith(CONFIG_DEPRECATED_CONTEXT_PREFIXES):
+                    _ctx_u.pop(_ck, None)
+                    out["removed"].append("context." + _ck)
+                    _changed = True
+        if out["missing"]:
+            print(f"[Config] config.json 补全缺失默认键({len(out['missing'])}):{', '.join(out['missing'])}")
+        if out["removed"]:
+            print(f"[Config] config.json 清理废弃键({len(out['removed'])}):{', '.join(out['removed'])}")
+        if out["extra"]:
+            print(f"[Config] config.json 存在未知键({len(out['extra'])}):{', '.join(out['extra'])}（保留，不影响运行）")
+        if _changed:
+            _atomic_write_json(_p, _user)
+            out["changed"] = True
+        out["ok"] = (set(_user.keys()) == _dk)
+        if out["ok"]:
+            print("[Config] config.json 与 default_config 顶层键一致")
+        try:
+            _ldir = os.path.join(BASE_DIR, "logs")
+            os.makedirs(_ldir, exist_ok=True)
+            with open(os.path.join(_ldir, "config_check.log"), "a", encoding="utf-8") as _lf:
+                _lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} missing={out['missing']} "
+                          f"extra={out['extra']} removed={out['removed']} changed={out['changed']}\n")
+        except Exception as _e:
+            _exc_trace("config_check_log", _e)
+    except Exception as e:
+        out["ok"] = False
+        print(f"[Config] 配置对齐失败: {e}")
+    return out
+
+
+def _default_config() -> Dict:
+    """【CFG-SINGLE-SOURCE-001】配置单一真源：默认配置只在此处定义一次。
+    load_config() / validate_config_diff() / config.example.json 生成均以此为准。"""
     # 根据操作系统动态生成默认禁止路径，避免跨平台路径混用
     if platform.system() == "Windows":
         _default_forbidden_paths = [
@@ -245,7 +336,7 @@ def load_config() -> Dict:
         _default_forbidden_paths = [
             "/System", "/usr", "/bin", "/sbin", "/etc", "/var", "/root", "/private", "/Library"
         ]
-    default_config = {
+    return {
         # 单模型时代的 model_provider/api_url/model_name/api_key/timeout/stream_output/temperature
         # 已全部迁入 models_config.json 的 9 槽位，此处不再保留（并由下方 deprecated 列表主动清理老配置回写）
         "download_path": os.path.join(os.path.expanduser("~"), "Downloads"),
@@ -293,14 +384,54 @@ def load_config() -> Dict:
             "output_dir_name": "tool_outputs", # 落盘目录名（打包时exe同级）
             "max_saved_files": 50,          # 落盘文件最多保留个数
             "exec_cmd_timeout": 60,          # exec_cmd秒数
-        },
+            # 【CFG-LOG-TRUNC-001】日志类工具（exec_cmd/run_tests/get_project_tree/locate_symbol）截断阈值
+"log_trigger_chars": 15000,       # 超过此字符数才触发截断
+"log_head_chars": 8000,           # 头部保留字符数
+"log_tail_chars": 3000,           # 尾部保留字符数
+# 【CFG-MERGE-FILE-001】file_* 已并入通用 trigger_chars/head_chars/tail_chars，read_file 共用通用阈值
+},
         # 【BG-WAKE-001】后台任务配置（超时转后台 / 结束唤醒主控）
         "bg_task": {
             "enabled": True,            # 超时命令是否自动提升为后台任务
             "wake_on_done": True,       # 后台任务结束时是否唤醒主控
             "wake_min_seconds": 0,      # 运行时长低于此秒数不唤醒（0=不限制）
-        }
+        },
+        # 【CFG-SINGLE-SOURCE-001】以下键程序实际读取、此前未进 default_config，现补为权威默认值
+        "context": {
+            "real_history": True,            # 最近N轮用真实消息（可缓存）
+            "inject_project_files": False,   # 是否注入项目文件清单
+            "ledger": True,                  # 是否启用消息账本（会话隔离）
+            "ledger_max_chars": 400000,
+            "context_window_tokens": 1000000,
+        },
+        "llm": {
+            "stream_stall_sec": 180,         # 流式卡住检测阈值（秒）
+        },
+        "orchestrator": {
+            "inject_order": "new",           # 提示词注入顺序 old/new（默认 new）
+        },
+        "rag_write_debounce_sec": 900,       # RAG 写入防抖秒数
+        "plugin_market": {
+            "enabled": True,
+            # 该常量定义在本文件后段（~9130 行），此处用 globals 兜底，避免早期调用 NameError
+            "manifest_url": (globals().get("DEFAULT_MARKET_MANIFEST_URL")
+                             or "https://gitee.com/chen-bohan3000/ai-gzt-plugins/raw/main/market_manifest.json"),
+        },
+        "screenshot": {
+            "dir": "",                        # 截图落盘目录（空=默认目录）
+            "max_count": 50,                  # 最多保留张数
+        },
+        "web_search": {
+            "provider": "",                   # 搜索提供方（空=默认）
+            "api_key": "",
+            "base_url": "",
+        },
+        "mcp_servers": [],                    # 旧版 MCP 服务存放地（已迁移至 mcp_servers.json）
     }
+
+
+def load_config() -> Dict:
+    default_config = _default_config()
     if os.path.exists(CONFIG_PATH):
         try:
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -316,9 +447,15 @@ def load_config() -> Dict:
                 "model_repo_path", "default_local_model",
                 "model_provider", "api_url", "model_name", "api_key",
                 "timeout", "stream_output", "temperature", "lastCloudProvider",
+                "max_chat_rounds",
             ]:
                 if deprecated_key in user_config:
                     del user_config[deprecated_key]
+            # 【CFG-CTX-DEAD-001】context 下废弃子键（前缀匹配；保留在用键与 compaction 私有对象）
+            if isinstance(user_config.get("context"), dict):
+                for _ck in list(user_config["context"].keys()):
+                    if _ck.startswith(CONFIG_DEPRECATED_CONTEXT_PREFIXES):
+                        user_config["context"].pop(_ck, None)
             # 合并用户配置，缺失字段自动补全默认值
             for key, value in default_config.items():
                 if key not in user_config:
@@ -682,8 +819,8 @@ def _user_queue_fallback(session_id: str, mid: str, query: str) -> None:
             hit = _pending_user_take(session_id, mid)
             if hit:
                 _enqueue_main_wake(str(hit.get("query") or query), "用户补充", "", session_id)
-    except Exception:
-        pass
+    except Exception as _e:
+        _exc_trace("wake_pending_user_enqueue", _e)
 _WAKE_WORKERS: Dict[str, threading.Thread] = {}
 
 # 主控回合锁:同一会话同时只允许一轮 /api/chat 在跑（用户消息与回报唤醒共用）
@@ -718,8 +855,9 @@ def _external_checkpoint(label: str) -> None:
         root = (CURRENT_PROJECT or {}).get("project_root") or REPOSITORY_PATH
         if root and _os.path.isdir(root):
             _bs_cp.git_commit(root, "[AI-GZT] " + str(label)[:120])
-    except Exception:
-        pass
+    except Exception as _e:
+        if not isinstance(_e, ModuleNotFoundError):
+            _exc_trace("opt_import", _e)
 
 
 def _enqueue_scheduled_task(task: dict) -> None:
@@ -776,8 +914,8 @@ def _enqueue_main_wake(text: str, sender: str = "", task_id: str = "",
         try:
             with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "wake_worker.log"), "a", encoding="utf-8") as _wf:
                 _wf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} enqueue task={task_id} len={len(body)}\n")
-        except Exception:
-            pass
+        except Exception as _e:
+            _exc_trace("wake_worker_log_enqueue", _e)
         t = _WAKE_WORKERS.get(key)
         if t is None or not t.is_alive():
             t = threading.Thread(target=_wake_worker, args=(key,), daemon=True, name=f"wake-{key}")
@@ -837,14 +975,14 @@ def _wake_worker(session_id: str) -> None:
                 try:
                     _j = _resp.json()
                     _resp_text = str(_j.get("response") or _resp_text)
-                except Exception:
-                    pass
+                except Exception as _e:
+                    _exc_trace("wake_resp_json_parse", _e)
             try:
                 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "wake_worker.log"), "a", encoding="utf-8") as _wf:
                     _wf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} post status={_resp.status_code} "
                               f"batch={len(batch)} resp={_resp_text[:200]}\n")
-            except Exception:
-                pass
+            except Exception as _e:
+                _exc_trace("wake_worker_log_post", _e)
             print(f"[Wake] 已提交回报汇总 {len(batch)} 条（合并窗口 {_wake_merge_seconds()}s）", flush=True)
         except Exception as e:
             _status = "fail"
@@ -870,8 +1008,8 @@ def _wake_worker(session_id: str) -> None:
                     try:
                         broadcast_scheduler_notice(
                             f"⏰ 定时任务【{_name}】执行{'成功' if _status == 'success' else '失败'}，报告已保存")
-                    except Exception:
-                        pass
+                    except Exception as _e:
+                        _exc_trace("scheduler_notice_broadcast", _e)
             except Exception as e:
                 print(f"[Wake] 写定时任务报告失败: {e}")
 
@@ -931,7 +1069,7 @@ class ChatCompletionRequest(BaseModel):
 app = FastAPI(
     title="智能助手API服务",
     description="兼容OpenAI标准接口的智能助手API服务",
-    version="1.1.0",
+    version="2.0",
     docs_url="/docs",
     redoc_url=None
 )
@@ -1208,8 +1346,8 @@ async def _webapp_no_cache(request, call_next):
         if p.endswith("/webapp/") or p.endswith("/webapp/index.html"):
             response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
             response.headers["Pragma"] = "no-cache"
-    except Exception:
-        pass
+    except Exception as _e:
+        _exc_trace("webapp_no_cache", _e)
     return response
 
 
@@ -1583,8 +1721,8 @@ def _trace_sched(msg: str) -> None:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "a", encoding="utf-8") as f:
             f.write(f"{_t.strftime('%Y-%m-%d %H:%M:%S')}.{int((_t.time()%1)*1000):03d} {msg}\n")
-    except Exception:
-        pass
+    except Exception as _e:
+        _exc_trace("sched_trace_log", _e)
 
 
 _DIAG_LOOP = None
@@ -1612,8 +1750,8 @@ def _diag_stack_sampler():
                 parts.append(f"[{name}] {st}")
             if parts:
                 _DIAG_STACK = "\n".join(parts)[-3000:]
-        except Exception:
-            pass
+        except Exception as _e:
+            _exc_trace("diag_stack_capture", _e)
 
 
 async def _diag_lag_watch():
@@ -1636,8 +1774,8 @@ def _ensure_diag_watch():
         if _DIAG_LOOP is not loop or _DIAG_TASK is None or _DIAG_TASK.done():
             _DIAG_LOOP = loop
             _DIAG_TASK = loop.create_task(_diag_lag_watch())
-    except Exception:
-        pass
+    except Exception as _e:
+        _exc_trace("diag_watch_thread", _e)
 
 
 def push_sse_message(session_id: str, data: dict):
@@ -1708,8 +1846,8 @@ def push_sse_message(session_id: str, data: dict):
         # 订阅池模式:向该会话所有已连接窗口广播（主窗 + 悬浮窗实时同达）
         for queue in list(queues):
             asyncio.run_coroutine_threadsafe(queue.put(data), global_event_loop)
-    except Exception:
-        pass
+    except Exception as _e:
+        _exc_trace("sse_broadcast", _e)
 
 def broadcast_scheduler_notice(text: str):
     """向所有活跃工作台会话广播一条定时任务系统通知（复用push_sse_message，非阻塞；不写历史、不污染推理流）"""
@@ -1737,8 +1875,8 @@ def _bg_done_notify(snap):
         try:
             import system_notice as _sn
             _sn.push(project, f"后台任务 {tid} 已完成（退出码 {rc}）；日志：{log_path}")
-        except Exception:
-            pass
+        except Exception as _e:
+            _exc_trace("bg_done_system_notice", _e)
         try:
             import orchestrator as _orch
             tasks = (_orch.list_tasks("default", project).get("data") or [])
@@ -1749,8 +1887,8 @@ def _bg_done_notify(snap):
                 _bt.task_append(_t, f"后台任务 {tid} 完成（退出码 {rc}）", role="系统")
                 _orch.advance(_t, _orch.STATE_CLOSED, note="后台任务完成，等待用户确认",
                               doc_state="待确认")
-        except Exception:
-            pass
+        except Exception as _e:
+            _exc_trace("bg_done_task_list", _e)
         # 【BG-WAKE-001】后台任务结束→唤醒主控。本函数跑在 bg-task-monitor 守护线程，
         # 只能用 _enqueue_main_wake 入队（自带合并窗口 + daemon 线程），严禁直接调 wake_main。
         try:
@@ -1769,16 +1907,16 @@ def _bg_done_notify(snap):
                     f"后台任务 {tid} 已结束（退出码 {rc}，状态 {snap.get('status')}），"
                     f"请调用 query_background_task(task_id='{tid}') 读取结果后继续。",
                     sender="后台任务", task_id=tid, session_id=_sid)
-        except Exception:
-            pass
-    except Exception:
-        pass
+        except Exception as _e:
+            _exc_trace("bg_done_wake_enqueue", _e)
+    except Exception as _e:
+        _exc_trace("bg_done_notify_guard", _e)
 
 
 try:
     background_task_manager.background_task_manager.set_done_hook(_bg_done_notify)
-except Exception:
-    pass
+except Exception as _e:
+    _exc_trace("bg_done_set_hook", _e)
 
 # P1(阶段4):任务编排器挂接 —— SSE 推送复用同一线程安全函数；启动超时守护线程（硬终止②兜底）
 try:
@@ -1830,8 +1968,8 @@ def broadcast_recall_snapshot(snapshot: dict):
     try:
         import asyncio
         asyncio.run_coroutine_threadsafe(_push(), global_event_loop)
-    except Exception:
-        pass
+    except Exception as _e:
+        _exc_trace("global_event_push", _e)
 
 def record_recall_observation(query: str, project_name: str, triggered: bool,
                               not_triggered_reason: str, memories: list):
@@ -1962,8 +2100,8 @@ def broadcast_file_change():
                 lambda q: asyncio.create_task(q.put({"type": "file_change"})), 
                 queue
             )
-        except Exception:
-            pass
+        except Exception as _e:
+            _exc_trace("file_change_event_post", _e)
 def build_simple_tree(root_path, current_rel_path="", tag="current_project"):
     """生成极简纯树形目录结构，无冗余信息，自动过滤系统目录和隐藏文件，同时返回全量路径映射表"""
     children = []
@@ -2042,8 +2180,8 @@ def _persist_operation_logs():
             # 500 条日志体积下降 30~50%，等量数据序列化耗时同比减少，降低 GIL 占用。
             with open(OPERATION_LOGS_FILE, "w", encoding="utf-8") as f:
                 json.dump(snapshot, f, ensure_ascii=False, separators=(",", ":"))
-    except Exception:
-        pass
+    except Exception as _e:
+        _exc_trace("operation_log_persist", _e)
 
 def _schedule_log_persist(delay: float = 5.0):
     """防抖落盘:日志高频变更时合并为delay秒后一次写盘；delay<=0时立即写盘（清空场景）"""
@@ -2160,28 +2298,69 @@ def _get_tool_output_config() -> Dict:
         "output_dir_name": "tool_outputs", # 落盘目录名（打包时exe同级）
         "max_saved_files": 50,            # 落盘文件最多保留个数
         "exec_cmd_timeout": 60,            # exec_cmd超时秒数
-    }
+        # 【CFG-LOG-TRUNC-001】日志类工具截断阈值
+"log_trigger_chars": 15000,       # 日志类工具触发截断字符数
+"log_head_chars": 8000,           # 日志类工具头部保留字符数
+"log_tail_chars": 3000,           # 日志类工具尾部保留字符数
+# 【CFG-MERGE-FILE-001】file_* 已并入通用阈值，read_file 共用 trigger_chars/head_chars/tail_chars
+}
     try:
         cfg = load_config().get("tool_output") or {}
         defaults.update(cfg)
-    except Exception:
-        pass
+    except Exception as _e:
+        _exc_trace("tool_output_cfg_read", _e)
     return defaults
 
+# 【T-166】bg_tasks 子目录（command_runner 后台任务日志）保留上限:
+#   与 command_runner.LOG_MAX_FILES 同口径（100），再叠加 30 天老化，防止早期临时任务日志长期堆积
+BG_TASK_LOG_MAX_FILES = 100
+BG_TASK_LOG_RETENTION_DAYS = 30
+
 def _cleanup_tool_output_dir(dir_path: str, max_files: int):
-    """落盘文件超量时按修改时间从最早开始删除，只清理.txt，任何异常不外抛"""
+    """落盘文件超量时按修改时间从最早开始删除，只清理 .txt 与 bg_tasks 子目录的 .log，任何异常不外抛。
+
+    【T-166】
+      1) 调用时机由「写前」改到「写后」（见 save_full_tool_output）:
+         写前清理把目录压到 max_files 后再写入 1 个新文件 → 长期停在 max_files + 1（200 上限却看到 201）。
+      2) 新增 bg_tasks 子目录清理: 该子目录由 command_runner 写后台任务日志（.log），
+         原实现只扫 dir_path 根的 .txt，永远扫不到它；现按「30 天老化 + 数量上限 100」各自收敛，只删最旧。
+    """
     try:
         if not os.path.isdir(dir_path):
             return
-        files = [os.path.join(dir_path, f) for f in os.listdir(dir_path) if f.endswith(".txt")]
-        if len(files) <= max_files:
-            return
-        files.sort(key=lambda p: os.path.getmtime(p))
-        for p in files[:len(files) - max_files]:
-            try:
-                os.remove(p)
-            except Exception:
-                pass
+        # ① 根目录 .txt（语义与原实现一致:max_saved_files 只约束根目录 .txt；按 mtime 升序只删最旧）
+        files = [os.path.join(dir_path, f) for f in os.listdir(dir_path)
+                 if f.endswith(".txt") and os.path.isfile(os.path.join(dir_path, f))]
+        if len(files) > max_files:
+            files.sort(key=lambda p: os.path.getmtime(p))
+            for p in files[:len(files) - max_files]:
+                try:
+                    os.remove(p)
+                except Exception as _e:
+                    _exc_trace("tool_output_cleanup", _e)
+
+        # ② bg_tasks 子目录 .log（30 天老化 + 数量上限，均为只删最旧；正在写的任务日志 mtime 最新不会被选中）
+        bg_dir = os.path.join(dir_path, "bg_tasks")
+        if os.path.isdir(bg_dir):
+            bg_files = [os.path.join(bg_dir, f) for f in os.listdir(bg_dir) if f.lower().endswith(".log")]
+            bg_files = [p for p in bg_files if os.path.isfile(p)]
+            bg_files.sort(key=lambda p: os.path.getmtime(p))
+            cutoff = time.time() - BG_TASK_LOG_RETENTION_DAYS * 86400
+            keep = []
+            for p in bg_files:
+                try:
+                    if os.path.getmtime(p) < cutoff:
+                        os.remove(p)
+                        continue
+                except Exception as _e:
+                    _exc_trace("bg_task_log_cleanup_age", _e)
+                keep.append(p)
+            if len(keep) > BG_TASK_LOG_MAX_FILES:
+                for p in keep[:len(keep) - BG_TASK_LOG_MAX_FILES]:
+                    try:
+                        os.remove(p)
+                    except Exception as _e:
+                        _exc_trace("bg_task_log_cleanup_count", _e)
     except Exception as e:
         print(f"⚠️ 清理tool_outputs目录失败:{e}")
 
@@ -2201,10 +2380,91 @@ def _cleanup_upload_dir():
         for p in files[:len(files) - UPLOAD_MAX_FILES]:
             try:
                 os.remove(p)
-            except Exception:
-                pass
+            except Exception as _e:
+                _exc_trace("upload_cleanup", _e)
     except Exception as e:
         print(f"⚠️ 清理上传文件夹失败:{e}")
+
+# ==================== logs 目录保留上限（T-166，启动时清理一次） ====================
+# 三道上限依次执行:天数 → 文件数 → 总体积，均按 mtime 从最旧删起（正在写的日志 mtime 最新不会被选中）
+LOG_RETENTION_DAYS = 30       # 超过 30 天的日志文件删除
+LOG_MAX_FILES = 500           # 日志文件总数上限（logs 根 + logs/tool + logs/tmp 合计）
+LOG_MAX_TOTAL_MB = 200        # 日志总体积上限（MB）
+# 只清理日志类扩展名；.json/.png/.js 等缓存与产物不动
+LOG_CLEAN_EXTS = (".log", ".jsonl", ".txt", ".ps1")
+
+
+def _cleanup_logs_dir(logs_dir: Optional[str] = None):
+    """logs 目录保留上限清理（启动时由 start_api_server 调用一次）:天数 → 文件数 → 体积三道上限，只删最旧。
+
+    - 扫描范围:logs 根目录与 logs/tool、logs/tmp 两个一级子目录（logs/snapshots 等其它子目录不动）
+    - 只删 LOG_CLEAN_EXTS 扩展名的日志类文件；.json/.png/.js 缓存与产物不删
+    - 按 mtime 升序删除，正在写（mtime 最新）的文件不会被选中
+    - 任何异常不外抛，失败只打印
+    """
+    try:
+        base = logs_dir or os.path.join(BASE_DIR, "logs")
+        if not os.path.isdir(base):
+            return {"deleted": 0, "freed_bytes": 0}
+        candidates = []
+        for root, _dirs, files in os.walk(base):
+            rel = os.path.relpath(root, base).replace("\\", "/")
+            if rel not in (".", "tool", "tmp"):
+                continue
+            for f in files:
+                if not f.lower().endswith(LOG_CLEAN_EXTS):
+                    continue
+                p = os.path.join(root, f)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                candidates.append((st.st_mtime, st.st_size, p))
+        now = time.time()
+        deleted = 0
+        freed = 0
+
+        def _rm(p, sz, tag):
+            nonlocal deleted, freed
+            try:
+                os.remove(p)
+                deleted += 1
+                freed += sz
+            except Exception as _e:
+                _exc_trace(tag, _e)
+
+        # ① 按天数:超过 LOG_RETENTION_DAYS 的删除
+        cutoff = now - LOG_RETENTION_DAYS * 86400
+        survivors = []
+        for m, sz, p in candidates:
+            if m < cutoff:
+                _rm(p, sz, "logs_cleanup_age")
+            else:
+                survivors.append((m, sz, p))
+
+        # ② 按文件数:超过 LOG_MAX_FILES 时删最旧
+        survivors.sort(key=lambda x: x[0])
+        if len(survivors) > LOG_MAX_FILES:
+            for m, sz, p in survivors[:len(survivors) - LOG_MAX_FILES]:
+                _rm(p, sz, "logs_cleanup_count")
+            survivors = survivors[len(survivors) - LOG_MAX_FILES:]
+
+        # ③ 按总体积:超过 LOG_MAX_TOTAL_MB 时从最旧删起
+        total = sum(sz for _, sz, _ in survivors)
+        limit = LOG_MAX_TOTAL_MB * 1024 * 1024
+        for m, sz, p in survivors:
+            if total <= limit:
+                break
+            _rm(p, sz, "logs_cleanup_size")
+            total -= sz
+
+        if deleted:
+            print(f"🧹 logs 清理:删除 {deleted} 个文件，释放 {freed / 1048576:.2f} MB")
+        return {"deleted": deleted, "freed_bytes": freed}
+    except Exception as e:
+        print(f"⚠️ 清理 logs 目录失败:{e}")
+        return {"deleted": 0, "freed_bytes": 0}
+
 
 def save_full_tool_output(tool_name: str, index, full_text) -> Optional[str]:
     """完整工具结果落盘，返回绝对路径；任何失败只返回None，绝不抛异常影响主流程。
@@ -2217,7 +2477,6 @@ def save_full_tool_output(tool_name: str, index, full_text) -> Optional[str]:
             base = BASE_DIR
         dir_path = os.path.join(base, str(cfg.get("output_dir_name") or "tool_outputs"))
         os.makedirs(dir_path, exist_ok=True)
-        _cleanup_tool_output_dir(dir_path, int(cfg.get("max_saved_files", 200)))
         safe_name = re.sub(r'[\\/:*?"<>|\s]+', "_", str(tool_name))[:30] or "tool"
         # 加毫秒防止同秒同名覆盖
         ms = int(time.time() * 1000) % 1000
@@ -2225,6 +2484,8 @@ def save_full_tool_output(tool_name: str, index, full_text) -> Optional[str]:
         fpath = os.path.join(dir_path, fname)
         with open(fpath, "w", encoding="utf-8") as f:
             f.write(full_text if isinstance(full_text, str) else str(full_text))
+        # 【T-166】清理放到写入之后:写前清理 + 再写 1 个 → 目录长期停在 max_files+1（201 > 200）
+        _cleanup_tool_output_dir(dir_path, int(cfg.get("max_saved_files", 200)))
         return fpath
     except Exception as e:
         print(f"⚠️ 工具输出落盘失败:{e}")
@@ -2272,17 +2533,14 @@ def truncate_tool_output(tool_name: str, index, full_text) -> str:
         cfg = _get_tool_output_config()
         if not cfg.get("truncate_enabled", True):
             return text
-        # 【阶段一 P0-3】分工具预算：read_file 不按日志预算截断（避免"只读几行就改"）；
-        # 日志型输出（exec_cmd 等）收紧到 6k，减少历史膨胀。
+        # 【阶段一 P0-3】分工具预算：read_file 走通用阈值；日志型输出单独一套。
+        # 【CFG-MERGE-FILE-001】删除 read_file 专属分支，read_file 与通用工具共用 trigger_chars/head_chars/tail_chars
         _LOG_TOOLS = ("exec_cmd", "run_tests", "get_project_tree", "locate_symbol")
-        if tool_name == "read_file":
-            trigger = int(cfg.get("file_trigger_chars", 100000))
-            head_chars = int(cfg.get("file_head_chars", 54000))
-            tail_chars = int(cfg.get("file_tail_chars", 20000))
-        elif tool_name in _LOG_TOOLS:
-            trigger = 6000
-            head_chars = 3000
-            tail_chars = 1000
+        if tool_name in _LOG_TOOLS:
+            # 【CFG-LOG-TRUNC-001】日志类工具阈值改为读配置（当前默认 15000/8000/3000）
+            trigger = int(cfg.get("log_trigger_chars", 15000))
+            head_chars = int(cfg.get("log_head_chars", 8000))
+            tail_chars = int(cfg.get("log_tail_chars", 3000))
         else:
             trigger = int(cfg.get("trigger_chars", 40000))
             head_chars = int(cfg.get("head_chars", 24000))
@@ -2457,8 +2715,8 @@ def _ctx_anchor_get(session_id: str, total: int, rounds_keep: int) -> int:
         v = int(_CTX_ANCHOR.get(str(session_id)))
         if 0 <= v <= total:
             return v
-    except Exception:
-        pass
+    except Exception as _e:
+        _exc_trace("ctx_anchor_read", _e)
     # 首次:锚到"最近 rounds_keep 轮"的起点
     start = max(0, total - int(rounds_keep))
     _ctx_anchor_set(session_id, start)
@@ -2473,8 +2731,8 @@ def _ctx_anchor_set(session_id: str, start: int) -> None:
         import json as _json_b
         with open(_CTX_ANCHOR_FILE, "w", encoding="utf-8") as f:
             _json_b.dump(_CTX_ANCHOR, f, ensure_ascii=False)
-    except Exception:
-        pass
+    except Exception as _e:
+        _exc_trace("ctx_anchor_persist", _e)
 
 
 def _build_history_text(session_history: list, skip_last: int = 0) -> str:
@@ -2601,8 +2859,8 @@ async def chat(req: ChatRequest):
         try:
             threading.Thread(target=_user_queue_fallback, args=(req.session_id, _mid, req.query),
                              daemon=True, name="user-queue-fallback").start()
-        except Exception:
-            pass
+        except Exception as _e:
+            _exc_trace("user_queue_fallback_thread", _e)
         return {"response": "⏳ 你的补充信息已收到，将在当前任务的下一次工具回执时送达主控（若本回合没有工具调用，将在回合结束后送达）。",
                 "queued": True, "queued_id": _mid}
     async with _lk:
@@ -2907,6 +3165,7 @@ async def _chat_impl(req: ChatRequest):
                 _history_text = ""   # 账本已含历史，不再拼摘要文本
                 print(f"[CTX] 账本历史 {len(_lm)} 条 / {sum(len(str(m.get('content') or '')) for m in _lm)} 字符")
                 # 【2026-12-13】token 压力同步压缩：发请求前判断，超阈值才压
+                _compaction_announced = False
                 try:
                     import context_compactor as _cc
                     import context_compactor_tokens as _cct
@@ -2926,9 +3185,27 @@ async def _chat_impl(req: ChatRequest):
                             _cf.write(__import__("json").dumps({"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "event": "enter",
                                                                 "msgs": len(_lm), "win": _win, "ratio": _ratio,
                                                                 "retain": _retain}, ensure_ascii=False) + "\n")
-                    except Exception:
-                        pass
+                    except Exception as _e:
+                        _exc_trace("compaction_event_log", _e)
                     _trace_sched(f"compaction_start session={req.session_id} msgs={len(_lm)}")
+                    try:
+                        _est_now = _cct.estimate_tokens(_lm)
+                        _threshold_now = min(
+                            int(_win * float(_ratio or 0.8)),
+                            int(_win) - int(_cct.OUTPUT_RESERVE_TOKENS) - int(_cct.SAFETY_TOKENS),
+                        )
+                        if _est_now > _threshold_now:
+                            _compaction_announced = True
+                            push_sse_message(req.session_id, {
+                                "type": "context_compacting",
+                                "content": "上下文已达到压缩阈值，正在整理并压缩记忆",
+                                "before_tokens": _est_now,
+                                "threshold": _threshold_now,
+                                "window": _win,
+                                "timestamp": time.time(),
+                            })
+                    except Exception as _e:
+                        _exc_trace("compaction_event_post", _e)
                     _rest = await asyncio.to_thread(
                         _cct.compact_sync, current_project_name, req.session_id,
                         _slot_no, _win, _ratio, _retain,
@@ -2936,18 +3213,48 @@ async def _chat_impl(req: ChatRequest):
                     _trace_sched(f"compaction_done session={req.session_id}")
                     if _rest is not None:
                         _real_msgs = _rest
+                    else:
+                        if _compaction_announced:
+                            push_sse_message(req.session_id, {
+                                "type": "context_compacted",
+                                "ok": False,
+                                "content": "记忆压缩未产生摘要，已保留原上下文",
+                                "before_tokens": locals().get("_est_now", 0),
+                                "timestamp": time.time(),
+                            })
                     _dg = _cc.load_digest(current_project_name, req.session_id)
                     if _dg:
                         _real_msgs = [_cc.digest_message(_dg)] + list(_real_msgs)
+                    if _rest is not None and _compaction_announced:
+                        try:
+                            _after_tokens = _cct.estimate_tokens(_rest)
+                        except Exception:
+                            _after_tokens = 0
+                        push_sse_message(req.session_id, {
+                            "type": "context_compacted",
+                            "ok": True,
+                            "content": "记忆压缩完成，摘要已进入当前上下文",
+                            "before_tokens": locals().get("_est_now", 0),
+                            "after_tokens": _after_tokens,
+                            "summary_chars": len(_dg or ""),
+                            "timestamp": time.time(),
+                        })
                 except Exception as _ce:
                     print(f"⚠️ 主控压缩失败（保留原账本）: {_ce}")
+                    if locals().get("_compaction_announced"):
+                        push_sse_message(req.session_id, {
+                            "type": "context_compacted",
+                            "ok": False,
+                            "content": f"记忆压缩失败，已保留原上下文: {str(_ce)[:160]}",
+                            "timestamp": time.time(),
+                        })
                     try:
                         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "compaction_events.jsonl"), "a", encoding="utf-8") as _cf:
                             _cf.write(__import__("json").dumps({"ts": time.strftime("%Y-%m-%d %H:%M:%S"),
                                                                 "event": "error", "msg": str(_ce)[:300]},
                                                                ensure_ascii=False) + "\n")
-                    except Exception:
-                        pass
+                    except Exception as _e:
+                        _exc_trace("compaction_event_log_write", _e)
         except Exception as _le:
             print(f"⚠️ 账本读取失败（回退重建）: {_le}")
 
@@ -3042,8 +3349,9 @@ async def _chat_impl(req: ChatRequest):
             try:
                 import context_builder as _cb2
                 sys_head += "\n" + _cb2.real_history_marker() + "\n"
-            except Exception:
-                pass
+            except Exception as _e:
+                if not isinstance(_e, ModuleNotFoundError):
+                    _exc_trace("opt_import", _e)
         sys_tail = ""
         if _history_text.strip():
             sys_tail += _history_text + "\n"
@@ -3180,8 +3488,9 @@ async def _chat_impl(req: ChatRequest):
             try:
                 import cache_diag as _cd_main
                 _cd_main.record(getattr(req, "model_slot", 1), req.session_id, messages, tag="main")
-            except Exception:
-                pass
+            except Exception as _e:
+                if not isinstance(_e, ModuleNotFoundError):
+                    _exc_trace("opt_import", _e)
             if current_calls == 0:
                 _trace_sched(f"model_call_start session={req.session_id}")
             _slot_call_kwargs = {
@@ -3213,8 +3522,8 @@ async def _chat_impl(req: ChatRequest):
                         def _consume_cancelled(_t):
                             try:
                                 _t.exception()
-                            except Exception:
-                                pass
+                            except Exception as _e:
+                                _exc_trace("consume_cancelled_exc", _e)
                         _ctask.add_done_callback(_consume_cancelled)
                         return None
                     await asyncio.sleep(0.2)
@@ -3249,8 +3558,8 @@ async def _chat_impl(req: ChatRequest):
                         _mlc.save(current_project_name, req.session_id,
                                   _slot_call_kwargs["messages"],
                                   max_chars=10 ** 9)
-                    except Exception:
-                        pass
+                    except Exception as _e:
+                        _exc_trace("compact_ledger_save", _e)
                     print(f"⚠️ 上下文超窗，已压缩到 {len(_slot_call_kwargs['messages'])} 条后重试:{_emsg[:120]}")
                     output_stream = await _create_stream_with_stop(_slot_call_kwargs)
                 else:
@@ -3410,8 +3719,9 @@ async def _chat_impl(req: ChatRequest):
                         session_id=req.session_id,
                         calls=1,
                     )
-                except Exception:
-                    pass
+                except Exception as _e:
+                    if not isinstance(_e, ModuleNotFoundError):
+                        _exc_trace("opt_import", _e)
 
             if _manual_stop:
                 # 用户主动中断：不继续解析/执行本轮半截工具调用。
@@ -4504,8 +4814,9 @@ async def _chat_impl(req: ChatRequest):
                                     _bid = _bs_w.latest_id(write_abs_path)
                                     if _bid:
                                         exec_result += f"\n🧷 修改前快照:{_bid}（统一备份 .ai_backup）"
-                                except Exception:
-                                    pass
+                                except Exception as _e:
+                                    if not isinstance(_e, ModuleNotFoundError):
+                                        _exc_trace("opt_import", _e)
                                 add_operation_log("文件操作", f"✅ 写入文件成功:{file_name}，绝对路径:{write_abs_path}")
                                 # 异步更新RAG（局部 import asyncio 已删，改用全局 L15）
                                 _rag_queue.enqueue(write_path)
@@ -4517,8 +4828,9 @@ async def _chat_impl(req: ChatRequest):
                                     try:
                                         import auto_sync_monitor
                                         auto_sync_monitor.request_manual_update(CURRENT_PROJECT["manual_path"])
-                                    except Exception:
-                                        pass
+                                    except Exception as _e:
+                                        if not isinstance(_e, ModuleNotFoundError):
+                                            _exc_trace("opt_import", _e)
                                     # 自动将新文件加入清单并更新缓存
                                     rel_file_name = os.path.relpath(write_path, CURRENT_PROJECT["project_root"]).replace("\\", "/")
                                     if rel_file_name not in CURRENT_PROJECT["file_list"]:
@@ -4576,8 +4888,9 @@ async def _chat_impl(req: ChatRequest):
                                             _bid = _bs_c.latest_id(create_abs_path)
                                             if _bid:
                                                 exec_result += f"\n🧷 创建前快照:{_bid}（统一备份 .ai_backup）"
-                                        except Exception:
-                                            pass
+                                        except Exception as _e:
+                                            if not isinstance(_e, ModuleNotFoundError):
+                                                _exc_trace("opt_import", _e)
                                         add_operation_log("文件操作", f"✅ 文件创建+写入成功:{path}，绝对路径:{create_abs_path}")
                                     else:
                                         exec_result = f"✅ 空文件创建成功:{path}（绝对路径:{create_abs_path}）"
@@ -4590,8 +4903,9 @@ async def _chat_impl(req: ChatRequest):
                                     try:
                                         import auto_sync_monitor
                                         auto_sync_monitor.request_manual_update(CURRENT_PROJECT["manual_path"])
-                                    except Exception:
-                                        pass
+                                    except Exception as _e:
+                                        if not isinstance(_e, ModuleNotFoundError):
+                                            _exc_trace("opt_import", _e)
                                     # 自动更新当前项目文件清单缓存
                                     update_current_project_file_list()
                                 # 触发文件变动广播
@@ -4632,8 +4946,9 @@ async def _chat_impl(req: ChatRequest):
                                     _bid = _bs_d.latest_id(delete_abs_path)
                                     if _bid:
                                         exec_result += f"\n🧷 删除前快照:{_bid}（统一备份 .ai_backup）"
-                                except Exception:
-                                    pass
+                                except Exception as _e:
+                                    if not isinstance(_e, ModuleNotFoundError):
+                                        _exc_trace("opt_import", _e)
                                 add_operation_log("文件操作", f"✅ 删除成功:{file_name}，绝对路径:{delete_abs_path}")
                                 # 异步更新RAG索引（局部 import asyncio 已删，改用全局 L15）
                                 asyncio.create_task(_run_rag(rag_manager.delete_file, delete_path))
@@ -4647,8 +4962,9 @@ async def _chat_impl(req: ChatRequest):
                                     try:
                                         import auto_sync_monitor
                                         auto_sync_monitor.request_manual_update(CURRENT_PROJECT["manual_path"])
-                                    except Exception:
-                                        pass
+                                    except Exception as _e:
+                                        if not isinstance(_e, ModuleNotFoundError):
+                                            _exc_trace("opt_import", _e)
                                     # 自动更新当前项目文件清单缓存
                                     update_current_project_file_list()
                                 # 触发文件变动广播
@@ -4698,8 +5014,9 @@ async def _chat_impl(req: ChatRequest):
                                     _bt_rn2.migrate_snapshot(old_abs_path, new_abs_path)
                                     import backup_service as _bs_rn
                                     _bs_rn.rename_path(old_abs_path, new_abs_path)
-                                except Exception:
-                                    pass
+                                except Exception as _e:
+                                    if not isinstance(_e, ModuleNotFoundError):
+                                        _exc_trace("opt_import", _e)
                                 # 自动补全绝对路径返回
                                 new_abs_path_std = get_real_physical_path(new_abs_path)
                                 exec_result = f"✅ 重命名成功:{old_path} → {new_name}（新路径绝对路径:{new_abs_path_std}）"
@@ -4708,8 +5025,9 @@ async def _chat_impl(req: ChatRequest):
                                     _bid = _bs_r.latest_id(new_abs_path)
                                     if _bid:
                                         exec_result += f"\n🧷 重命名前快照:{_bid}（统一备份 .ai_backup）"
-                                except Exception:
-                                    pass
+                                except Exception as _e:
+                                    if not isinstance(_e, ModuleNotFoundError):
+                                        _exc_trace("opt_import", _e)
                                 add_operation_log("文件操作", f"✅ 重命名成功:{old_path} → {new_name}，新路径:{new_abs_path_std}")
                                 # 异步更新RAG索引（删除旧路径，添加新路径，局部 import asyncio 已删，改用全局 L15）
                                 asyncio.create_task(_run_rag(rag_manager.delete_file, old_abs_path))
@@ -4727,8 +5045,9 @@ async def _chat_impl(req: ChatRequest):
                                     try:
                                         import auto_sync_monitor
                                         auto_sync_monitor.request_manual_update(CURRENT_PROJECT["manual_path"])
-                                    except Exception:
-                                        pass
+                                    except Exception as _e:
+                                        if not isinstance(_e, ModuleNotFoundError):
+                                            _exc_trace("opt_import", _e)
                                     # 自动更新当前项目文件清单缓存
                                     update_current_project_file_list()
                                 # 触发文件变动广播
@@ -4760,10 +5079,10 @@ async def _chat_impl(req: ChatRequest):
                                                 "status": "running",
                                                 "timestamp": time.time()
                                             })
-                                        except Exception:
-                                            pass
-                                    except Exception:
-                                        pass
+                                        except Exception as _e:
+                                            _exc_trace("plugin_oplog_running_inner", _e)
+                                    except Exception as _e:
+                                        _exc_trace("plugin_oplog_running_outer", _e)
                                     try:
                                         import plugin_runtime as _pr
                                         # 【FIX-PLUGIN-OKFLAG-001】用 (ok, text)，不按「❌」前缀猜成败
@@ -4782,8 +5101,8 @@ async def _chat_impl(req: ChatRequest):
                                                         "status": "error",
                                                         "timestamp": time.time()
                                                     })
-                                                except Exception:
-                                                    pass
+                                                except Exception as _e:
+                                                    _exc_trace("plugin_oplog_fail", _e)
                                             else:
                                                 _csuc = f"✅ 执行插件【{_pname_c}】成功，返回结果:{str(_cli_out)[:200]}"
                                                 add_operation_log("插件执行", _csuc)
@@ -4795,10 +5114,10 @@ async def _chat_impl(req: ChatRequest):
                                                         "status": "success",
                                                         "timestamp": time.time()
                                                     })
-                                                except Exception:
-                                                    pass
-                                        except Exception:
-                                            pass
+                                                except Exception as _e:
+                                                    _exc_trace("plugin_oplog_success", _e)
+                                        except Exception as _e:
+                                            _exc_trace("plugin_oplog_outer", _e)
                                         all_exec_results.append(f"🔧 插件结果（{current_tool_name}）:\n{_cli_out}")
                                     except Exception as _pre:
                                         try:
@@ -4812,10 +5131,10 @@ async def _chat_impl(req: ChatRequest):
                                                     "status": "error",
                                                     "timestamp": time.time()
                                                 })
-                                            except Exception:
-                                                pass
-                                        except Exception:
-                                            pass
+                                            except Exception as _e:
+                                                _exc_trace("plugin_oplog_po", _e)
+                                        except Exception as _e:
+                                            _exc_trace("plugin_oplog_po_outer", _e)
                                         all_exec_results.append(f"❌ 插件执行失败: {_pre}")
                                     continue
                                 if str(plugin_config.get("runtime") or "python").lower() in (
@@ -4838,10 +5157,10 @@ async def _chat_impl(req: ChatRequest):
                                                     "status": "running",
                                                     "timestamp": time.time()
                                                 })
-                                            except Exception:
-                                                pass
-                                        except Exception:
-                                            pass
+                                            except Exception as _e:
+                                                _exc_trace("plugin_oplog_running2_inner", _e)
+                                        except Exception as _e:
+                                            _exc_trace("plugin_oplog_running2_outer", _e)
                                         _wp = any("write" in str(x).lower()
                                                   for x in (plugin_config.get("permissions") or []))
                                         if _wp:
@@ -4871,8 +5190,8 @@ async def _chat_impl(req: ChatRequest):
                                                         "status": "error",
                                                         "timestamp": time.time()
                                                     })
-                                                except Exception:
-                                                    pass
+                                                except Exception as _e:
+                                                    _exc_trace("plugin_oplog_fail2", _e)
                                             else:
                                                 _psuc = f"✅ 执行插件【{_pname2}】成功，返回结果:{_rs[:200]}{'...' if len(_rs) > 200 else ''}"
                                                 add_operation_log("插件执行", _psuc)
@@ -4884,10 +5203,10 @@ async def _chat_impl(req: ChatRequest):
                                                         "status": "success",
                                                         "timestamp": time.time()
                                                     })
-                                                except Exception:
-                                                    pass
-                                        except Exception:
-                                            pass
+                                                except Exception as _e:
+                                                    _exc_trace("plugin_oplog_success2", _e)
+                                        except Exception as _e:
+                                            _exc_trace("plugin_oplog_outer2", _e)
                                         all_exec_results.append(truncate_tool_output(
                                             current_tool_name, len(all_exec_results) + 1, _nat_res))
                                     except Exception as _prner:
@@ -4904,10 +5223,10 @@ async def _chat_impl(req: ChatRequest):
                                                     "status": "error",
                                                     "timestamp": time.time()
                                                 })
-                                            except Exception:
-                                                pass
-                                        except Exception:
-                                            pass
+                                            except Exception as _e:
+                                                _exc_trace("plugin_oplog_nat_fail", _e)
+                                        except Exception as _e:
+                                            _exc_trace("plugin_oplog_nat_fail_outer", _e)
                                         all_exec_results.append(f"❌ 插件执行失败: {_prner}")
                                     continue
                                 # 权限校验
@@ -5054,8 +5373,8 @@ async def _chat_impl(req: ChatRequest):
                         _ulines = "\n".join(f"- {str(x.get('query') or '')}" for x in _puser)
                         final_result += ("\n\n【用户紧急补充信息（任务执行中追加，请优先处理）】\n" + _ulines)
                         _trace_sched(f"user_injected session={req.session_id} count={len(_puser)}")
-                except Exception:
-                    pass
+                except Exception as _e:
+                    _exc_trace("pending_user_pop", _e)
                 
                 # ✅ 全量追加所有工具执行结果到结构化记忆
                 structured_content += f"工具执行结果:{final_result}\n"
@@ -5434,15 +5753,15 @@ async def _chat_impl(req: ChatRequest):
                             try:
                                 if getattr(_orch, "_MAIN_INJECTOR", None):
                                     _orch._MAIN_INJECTOR(f"【派发失败】{_m2msg}", "系统")
-                            except Exception:
-                                pass
+                            except Exception as _e:
+                                _exc_trace("inject_dispatch_fail", _e)
                     except Exception as _me2:
                         print(f"[Dispatch] 第{_ci}张任务单派发失败: {_me2}")
                 if _multi_done:
                     try:
                         add_operation_log("编排", f"同一轮派发 {len(_seen_slots)} 个任务（多任务单）", "info")
-                    except Exception:
-                        pass
+                    except Exception as _e:
+                        _exc_trace("oplog_multi_dispatch", _e)
             _slot = None if _multi_done else _orch.extract_dispatch_mentions(_payload, _pool)
             if _multi_done:
                 _dispatched = True
@@ -5462,8 +5781,8 @@ async def _chat_impl(req: ChatRequest):
             if _slot is None and not _multi_done and isinstance(_card, dict):
                 try:
                     add_operation_log("编排", "回复含【派发】任务单但未指定执行角色（无行首@角色、无派给字段），未派发", "warn")
-                except Exception:
-                    pass
+                except Exception as _e:
+                    _exc_trace("oplog_no_role_dispatch", _e)
                 print("[Dispatch] 有任务单但无执行角色，未派发（已留痕）")
             print(f"[DISPATCH-DIAG] extract_slot={_slot} resp_head={_resp_txt_clean[:200]!r}")
             if _slot is not None:
@@ -5482,8 +5801,8 @@ async def _chat_impl(req: ChatRequest):
                         _card = _auto_card
                         try:
                             add_operation_log("编排", f"旧链路派发已自动补最小验收：{_auto_card.get('verify')}", "info")
-                        except Exception:
-                            pass
+                        except Exception as _e:
+                            _exc_trace("oplog_autofill_verify", _e)
                         print(f"[Dispatch] 旧链路派发，自动补最小验收: {_auto_card.get('verify')}")
                     else:
                         # ⚠️ 严禁在此调用 push_secondary_to_main / wake_main:
@@ -5491,8 +5810,8 @@ async def _chat_impl(req: ChatRequest):
                         #   （timeout=300），会占住事件循环导致自调用永远排不上 → 整个工作台卡死。
                         try:
                             add_operation_log("编排", f"派发缺少【派发】任务单，已按旧链路执行（slot={_slot}）", "warn")
-                        except Exception:
-                            pass
+                        except Exception as _e:
+                            _exc_trace("oplog_legacy_dispatch", _e)
                         print(f"[Dispatch] 缺少任务单，按旧链路派发 slot={_slot}（仅留痕，不唤醒主控）")
                 # 【B1 修正 2026-12-04】快车道只约束「流程环节」，不禁止「角色身份」:
                 #   排查/小改可以派给审查或文档作为执行者（例:让审查岗回报其任务状态），
@@ -5507,8 +5826,8 @@ async def _chat_impl(req: ChatRequest):
                                 "编排",
                                 f"快车道任务派给「{_persona}」作为执行者，已放行（不转审查/文档环节）",
                                 "info")
-                    except Exception:
-                        pass
+                    except Exception as _e:
+                        _exc_trace("oplog_fastlane_assignee", _e)
                 # 【B2】带走"派发前问了几轮"，用于确认预算度量；取完清零
                 _turns_before = int(_MAIN_TURNS_SINCE_DISPATCH.pop(req.session_id, 0) or 0)
                 # 【2026-12-05】跨项目派发:任务单写了「项目:xxx」就按目标项目归属，否则用当前项目
@@ -5545,16 +5864,16 @@ async def _chat_impl(req: ChatRequest):
                         try:
                             if getattr(_orch, "_MAIN_INJECTOR", None):
                                 _orch._MAIN_INJECTOR(f"【派发提示】{_ref_msg}", "系统")
-                        except Exception:
-                            pass
+                        except Exception as _e:
+                            _exc_trace("inject_dispatch_hint", _e)
                 else:
                     _disp_msg = str((_disp or {}).get("msg") or "未知派发错误")
                     add_operation_log("编排", f"任务派发失败: {_disp_msg}", "error")
                     try:
                         if getattr(_orch, "_MAIN_INJECTOR", None):
                             _orch._MAIN_INJECTOR(f"【派发失败】{_disp_msg}", "系统")
-                    except Exception:
-                        pass
+                    except Exception as _e:
+                        _exc_trace("inject_dispatch_fail2", _e)
                 # 【2026-12-05 B4-lite】依赖等待 / 同文件冲突 → 显式留痕（不唤醒主控，避免事件循环死锁）
                 try:
                     if (_disp or {}).get("waiting"):
@@ -5571,8 +5890,8 @@ async def _chat_impl(req: ChatRequest):
                             "编排",
                             f"⚠️ 任务 #{_disp.get('task_id')} 与运行中任务路径有交集：{_desc}",
                             "warning")
-                except Exception:
-                    pass
+                except Exception as _e:
+                    _exc_trace("oplog_path_conflict", _e)
                 print(f"[DISPATCH-DIAG] submit ok={_disp.get('ok')} msg={_disp.get('msg')} task_id={_disp.get('task_id')}")
                 print(f"[Dispatch] mention派发 slot={_slot} ok={_disp.get('ok')} task_id={_disp.get('task_id')} main_turns={_turns_before}")
         else:
@@ -5590,21 +5909,22 @@ async def _chat_impl(req: ChatRequest):
                 _MAIN_TURNS_SINCE_DISPATCH.clear()
             _sid_key = str(req.session_id or "default")
             _MAIN_TURNS_SINCE_DISPATCH[_sid_key] = _MAIN_TURNS_SINCE_DISPATCH.get(_sid_key, 0) + 1
-        except Exception:
-            pass
+        except Exception as _e:
+            _exc_trace("main_turns_counter", _e)
 
     # 【2026-12-07】对话结束冲刷 RAG 写队列（后台线程执行，不阻塞返回）
     try:
         _rag_queue.flush()
-    except Exception:
-        pass
+    except Exception as _e:
+        _exc_trace("rag_queue_flush", _e)
 
     # 【2026-12-06】交互打点:记录是否派发/是否提问/是否给方案，用于验证"少请示"
     try:
         import interaction_stats as _is
         _is.record(current_project_name, req.session_id, str(response or ""), bool(_dispatched))
-    except Exception:
-        pass
+    except Exception as _e:
+        if not isinstance(_e, ModuleNotFoundError):
+            _exc_trace("opt_import", _e)
 
     # 新增:记录AI回复完成日志
     return {"response": response, "recalled_memory_count": len(recall_result["memory_recall"]), "session_id": req.session_id}
@@ -6096,7 +6416,8 @@ def get_relative_path(abs_path: str) -> str:
         if rel_path.startswith("../"):
             return norm_abs
         return rel_path
-    except:
+    except (ValueError, OSError) as _e:
+        _exc_trace("rel_path_fallback", _e)
         return norm_abs
 
 def load_upload_map() -> Dict:
@@ -6465,8 +6786,9 @@ async def api_task_detail(task_id: str):
                 _parsed = _tc.parse_card(str(meta.get("requirement") or ""))
                 if _parsed:
                     card = _parsed
-            except Exception:
-                pass
+            except Exception as _e:
+                if not isinstance(_e, ModuleNotFoundError):
+                    _exc_trace("opt_import", _e)
         if not (doc.get("ok") and (doc.get("goal") or doc.get("done_when"))):
             # 文档缺失/为空时，回读任务单或需求原文，保证详情不空白
             doc = {
@@ -6505,8 +6827,9 @@ async def api_task_close(payload: dict):
                         "archived": str(_t_dup.get("archived_path") or ""),
                         "already": True,
                         "summary": "该任务已归档，无需重复确认"}
-        except Exception:
-            pass
+        except Exception as _e:
+            if not isinstance(_e, ModuleNotFoundError):
+                _exc_trace("opt_import", _e)
         import base_tools as _bt
         try:
             import mainline_ensure as _me1
@@ -6524,8 +6847,9 @@ async def api_task_close(payload: dict):
                                    doc_state="已完成", archived_path="")
                     return {"ok": True, "task_id": task_id, "archived": "",
                             "summary": "任务文档已不存在，已清理待确认状态"}
-            except Exception:
-                pass
+            except Exception as _e:
+                if not isinstance(_e, ModuleNotFoundError):
+                    _exc_trace("opt_import", _e)
             return {"ok": False, "summary": str(raw)[:200]}
         try:
             import json as _json
@@ -6542,8 +6866,9 @@ async def api_task_close(payload: dict):
                                   doc_state="已完成", archived_path="")
                     return {"ok": True, "task_id": task_id, "archived": "",
                             "summary": "任务文档已不存在，已清理待确认状态"}
-            except Exception:
-                pass
+            except Exception as _e:
+                if not isinstance(_e, ModuleNotFoundError):
+                    _exc_trace("opt_import", _e)
         if res.get("ok"):
             try:
                 import orchestrator as _orch
@@ -6578,10 +6903,12 @@ async def api_task_close(payload: dict):
                             _orch.push_secondary_to_main("default", "系统", _body_tc, task_id, 0)
                     except Exception as _wk_e:
                         print(f"[task_close] 唤醒主控写主线失败: {_wk_e}")
-                except Exception:
-                    pass
-            except Exception:
-                pass
+                except Exception as _e:
+                    if not isinstance(_e, ModuleNotFoundError):
+                        _exc_trace("opt_import", _e)
+            except Exception as _e:
+                if not isinstance(_e, ModuleNotFoundError):
+                    _exc_trace("opt_import", _e)
         if _ml_created:
             res["mainline_created"] = True
         return res
@@ -6678,6 +7005,94 @@ async def orch_metrics_api(limit: int = 0):
         return {"code": 200, "msg": "ok", "data": _om.summary(int(limit or 0))}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"度量聚合失败: {str(e)}")
+
+
+
+# 【HEALTH-001】只读健康检查 / 版本端点：排障不用翻日志
+# 约束：绝不返回任何配置值（config.json 含用户私有数据），只给键数/加载状态；不返回 api_key/token 类字段
+_APP_START_TIME = time.time()
+
+
+def _cfg_summary_readonly() -> dict:
+    """只读统计 config.json 与 _default_config 的键数差异（不写文件、不改内存配置）。"""
+    info = {"exists": False, "loaded": False, "key_count": 0,
+            "default_key_count": 0, "missing_count": 0, "extra_count": 0,
+            "matches_default": False}
+    try:
+        _default_keys = set(_default_config().keys())
+        info["default_key_count"] = len(_default_keys)
+    except Exception as _e:
+        print(f"[Health] 读取 default_config 失败: {_e}")
+        _default_keys = set()
+    if not os.path.exists(CONFIG_PATH):
+        return info
+    info["exists"] = True
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as _f:
+            _user = json.load(_f)
+        if not isinstance(_user, dict):
+            return info
+        _user_keys = set(_user.keys())
+        info["loaded"] = True
+        info["key_count"] = len(_user_keys)
+        info["missing_count"] = len(_default_keys - _user_keys)
+        info["extra_count"] = len(_user_keys - _default_keys)
+        info["matches_default"] = (_user_keys == _default_keys)
+    except Exception as _e:
+        print(f"[Health] 只读统计 config.json 失败: {_e}")
+    return info
+
+
+@app.get("/api/health")
+async def api_health():
+    """【HEALTH-001】只读健康检查：版本、运行时长、配置摘要（仅键数/加载状态）、插件/工具计数。"""
+    data = {
+        "status": "ok",
+        "version": str(getattr(app, "version", "") or ""),
+        "uptime_seconds": int(max(0.0, time.time() - _APP_START_TIME)),
+        "started_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(_APP_START_TIME)),
+        "config": _cfg_summary_readonly(),
+        "plugins": {"installed": 0, "enabled": 0},
+        "tools": {"builtin": 0, "merged": 0},
+        "runtime": {"python": sys.version.split()[0], "platform": sys.platform,
+                    "frozen": bool(getattr(sys, "frozen", False))},
+        "threads": threading.active_count(),
+    }
+    try:
+        import tool_template_manager as _ttm_mod
+        _tm = getattr(_ttm_mod, "tool_template_manager", None)
+        if _tm is not None:
+            data["plugins"] = {
+                "installed": len(getattr(_tm, "_plugin_templates", {}) or {}),
+                "enabled": len(getattr(_tm, "_enabled_plugins", set()) or set()),
+            }
+    except Exception as _e:
+        print(f"[Health] 统计插件数失败: {_e}")
+    try:
+        import tool_registry as _trh
+        data["tools"]["builtin"] = len(getattr(_trh, "TOOLS", {}) or {})
+    except Exception as _e:
+        print(f"[Health] 统计内置工具数失败: {_e}")
+    try:
+        import tool_template_manager as _ttm2
+        data["tools"]["merged"] = len(_ttm2.tool_template_manager.get_merged_tool_list() or [])
+    except Exception as _e:
+        print(f"[Health] 统计合并工具数失败: {_e}")
+    return {"code": 200, "msg": "ok", "data": data}
+
+
+@app.get("/api/version")
+async def api_version():
+    """【HEALTH-001】只读版本信息。
+    版本号统一取 FastAPI 实例的 version（app = FastAPI(version=...)），与 /docs 同源，
+    避免再维护一份常量导致两处版本号漂移。"""
+    return {"code": 200, "msg": "ok", "data": {
+        "version": str(getattr(app, "version", "") or ""),
+        "python_version": sys.version.split()[0],
+        "platform": sys.platform,
+        "frozen": bool(getattr(sys, "frozen", False)),
+        "uptime_seconds": int(max(0.0, time.time() - _APP_START_TIME)),
+    }}
 
 
 @app.get("/api/diag/threads")
@@ -7501,8 +7916,9 @@ async def rename_file(request: FileRenameRequest):
             _bt_rn.migrate_snapshot(old_path, new_path)
             import backup_service as _bs_rn2
             _bs_rn2.rename_path(old_path, new_path)
-        except Exception:
-            pass
+        except Exception as _e:
+            if not isinstance(_e, ModuleNotFoundError):
+                _exc_trace("opt_import", _e)
         # 异步更新RAG索引
         import asyncio
         asyncio.create_task(_run_rag(rag_manager.delete_file, old_path))
@@ -7849,8 +8265,9 @@ def _tool_status_one(name: str, item: Dict[str, Any]) -> Dict[str, Any]:
                 installed = True
                 target_dir = _found_dir
                 targets = [os.path.join(_found_dir, os.path.basename(x)) for x in targets]
-        except Exception:
-            pass
+        except Exception as _e:
+            if not isinstance(_e, ModuleNotFoundError):
+                _exc_trace("opt_import", _e)
 
     downloaded = 0
     if installed:
@@ -7866,8 +8283,8 @@ def _tool_status_one(name: str, item: Dict[str, Any]) -> Dict[str, Any]:
             try:
                 if os.path.isfile(pp):
                     downloaded = max(downloaded, os.path.getsize(pp))
-            except Exception:
-                pass
+            except Exception as _e:
+                _exc_trace("tool_status_filesize", _e)
 
     total_bytes = expected if expected > 0 else 0
     if total_bytes > 0:
@@ -8915,8 +9332,8 @@ async def build_rag_index_for_project(request: Request):
     def run_project_build():
         try:
             rag_manager.build_full_index(root_dir=norm_dir)
-        except Exception:
-            pass
+        except Exception as _e:
+            _exc_trace("rag_build_index", _e)
 
     import threading
     threading.Thread(target=run_project_build, daemon=True).start()
@@ -9519,13 +9936,13 @@ def _install_market_plugin(plugin_id: str) -> dict:
         if tmp_zip and os.path.exists(tmp_zip):
             try:
                 os.remove(tmp_zip)
-            except Exception:
-                pass
+            except Exception as _e:
+                _exc_trace("plugin_tmp_zip_cleanup", _e)
         if tmp_extract_dir and os.path.exists(tmp_extract_dir):
             try:
                 shutil.rmtree(tmp_extract_dir)
-            except Exception:
-                pass
+            except Exception as _e:
+                _exc_trace("plugin_tmp_dir_cleanup", _e)
 
 @app.post("/api/plugin/market/install")
 async def install_market_plugin(req: MarketInstallRequest):
@@ -9537,8 +9954,8 @@ async def install_market_plugin(req: MarketInstallRequest):
             if (result or {}).get("code") == 200:
                 import plugin_audit
                 plugin_audit.run_audit(req.plugin_id, True)
-        except Exception:
-            pass
+        except Exception as _e:
+            _exc_trace("market_plugin_audit", _e)
         return result
     except Exception as e:
         return {"code": 500, "msg": f"安装失败:{str(e)}"}
@@ -9589,21 +10006,22 @@ async def install_local_plugin(plugin_file: UploadFile = File(...)):
             try:
                 import plugin_audit
                 plugin_audit.run_audit(plugin_name, True)
-            except Exception:
-                pass
+            except Exception as _e:
+                if not isinstance(_e, ModuleNotFoundError):
+                    _exc_trace("opt_import", _e)
             return {"code": 200, "msg": "插件安装成功"}
         finally:
             # 6.无条件清理临时文件
             if os.path.exists(temp_zip):
                 try:
                     os.remove(temp_zip)
-                except Exception:
-                    pass
+                except Exception as _e:
+                    _exc_trace("folder_tmp_zip_cleanup", _e)
             if temp_extract_dir and os.path.exists(temp_extract_dir):
                 try:
                     shutil.rmtree(temp_extract_dir)
-                except Exception:
-                    pass
+                except Exception as _e:
+                    _exc_trace("folder_tmp_dir_cleanup", _e)
     except Exception as e:
         return {"code": 500, "msg": f"安装失败:{str(e)}"}
 @app.post("/api/plugin/install/folder")
@@ -9634,8 +10052,9 @@ async def install_plugin_folder(request: Request, plugin_name: str = Form(...), 
         try:
             import plugin_audit
             plugin_audit.run_audit(plugin_name, True)
-        except Exception:
-            pass
+        except Exception as _e:
+            if not isinstance(_e, ModuleNotFoundError):
+                _exc_trace("opt_import", _e)
         return {"code": 200, "msg": "插件安装成功"}
     except Exception as e:
         return {"code": 500, "msg": f"安装失败:{str(e)}"}
@@ -9704,8 +10123,8 @@ async def get_plugin_config(plugin_id: str):
         try:
             with open(user_config_path, "r", encoding="utf-8") as f:
                 user_config = json.load(f)
-        except:
-            pass
+        except (OSError, ValueError) as _e:
+            _exc_trace("plugin_user_config_read", _e)
     # 实时合并默认配置+用户最新配置，确保返回的是磁盘最新内容
     default_config = {}
     for config_item in plugin_config.get("config", []):
@@ -10310,6 +10729,81 @@ async def backup2_git_status():
         raise HTTPException(status_code=500, detail=f"读取 Git 状态失败: {e}")
 
 
+# ---------------- 备份管理 v2：项目卡片 + 标签版本（T-167） ----------------
+@app.get("/api/backup2/overview")
+async def backup2_overview():
+    """第一层：按项目汇总（条数/体积/最近时间/标签数/影子提交）。"""
+    try:
+        import backup_service as _bs
+        return {"code": 200, "data": _bs.project_overview()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取项目汇总失败: {e}")
+
+
+@app.post("/api/backup2/tag")
+async def backup2_tag(payload: dict = None):
+    """给整个项目打标签版本（影子 git commit + 附注 tag）。
+    入参: {project: 项目名, note: 标签说明}
+    返回: {code, data: {ok, commit, tag}, msg}"""
+    try:
+        import backup_service as _bs
+        p = payload or {}
+        proj = str(p.get("project") or "").strip()
+        root = _bs.project_root_of(proj) if proj else (CURRENT_PROJECT.get("project_root") or REPOSITORY_PATH)
+        res = _bs.tag_project(root, str(p.get("note") or p.get("message") or ""))
+        return {"code": 200, "data": res, "msg": res.get("msg", "")}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"打标签失败: {e}")
+
+
+@app.get("/api/backup2/tags")
+async def backup2_tags(project: str = ""):
+    """列出项目标签（影子 git 附注 tag），新的在前。"""
+    try:
+        import backup_service as _bs
+        root = _bs.project_root_of(project) if project else (CURRENT_PROJECT.get("project_root") or REPOSITORY_PATH)
+        return {"code": 200, "data": _bs.list_tags(root)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取标签失败: {e}")
+
+
+@app.post("/api/backup2/tag_delete")
+async def backup2_tag_delete(payload: dict = None):
+    try:
+        import backup_service as _bs
+        p = payload or {}
+        proj = str(p.get("project") or "").strip()
+        root = _bs.project_root_of(proj) if proj else (CURRENT_PROJECT.get("project_root") or REPOSITORY_PATH)
+        return {"code": 200, "msg": _bs.delete_tag(root, str(p.get("tag") or ""))}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"删除标签失败: {e}")
+
+
+@app.post("/api/backup2/restore_project")
+async def backup2_restore_project(payload: dict = None):
+    """还原整个项目到指定提交（还原前自动提交当前状态）。入参: {project, commit}"""
+    try:
+        import backup_service as _bs
+        p = payload or {}
+        proj = str(p.get("project") or "").strip()
+        root = _bs.project_root_of(proj) if proj else (CURRENT_PROJECT.get("project_root") or REPOSITORY_PATH)
+        res = _bs.restore_project(root, str(p.get("commit") or p.get("tag") or ""))
+        return {"code": 200, "data": res, "msg": res.get("msg", "")}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"还原项目失败: {e}")
+
+
+@app.post("/api/backup2/clean_project")
+async def backup2_clean_project(payload: dict = None):
+    """清理某项目的全部文件级快照（不碰其它项目；标签条目保留）。"""
+    try:
+        import backup_service as _bs
+        p = payload or {}
+        return {"code": 200, "msg": _bs.clean_project(str(p.get("project") or ""))}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"清理项目失败: {e}")
+
+
 @app.get("/api/log/list")
 async def get_operation_log(keyword: str = "", page: int = 1, page_size: int = 50, last_id: int = 0):
     """分页获取操作日志列表，支持关键词搜索、增量拉取"""
@@ -10407,9 +10901,9 @@ async def delete_memory(data: dict):
                     # 写回上下文缓存
                     with open(history_file, 'w', encoding='utf-8') as f:
                         json.dump(chat_history, f, ensure_ascii=False, indent=2)
-            except Exception as e:
+            except Exception as _e:
                 # 文件不存在/读取/写入失败直接跳过，不影响主删除逻辑
-                pass
+                _exc_trace("del_memory_history_cleanup", _e)
     
     # 【正确重建记忆向量索引】彻底对齐最新记忆库，无任何残留
     import asyncio
@@ -10456,8 +10950,8 @@ def select_path_dialog(select_dir: bool = False) -> str:
         ole32 = ctypes.windll.ole32
         try:
             ole32.OleInitialize(None)
-        except Exception:
-            pass
+        except Exception as _e:
+            _exc_trace("ole_init", _e)
 
         class BROWSEINFOW(ctypes.Structure):
             _fields_ = [
@@ -10497,8 +10991,8 @@ def select_path_dialog(select_dir: bool = False) -> str:
             ctypes.windll.shell32.SHGetPathFromIDListW(ctypes.c_void_p(pidl), out_buf)
             try:
                 ctypes.windll.ole32.CoTaskMemFree(ctypes.c_void_p(pidl))
-            except Exception:
-                pass
+            except Exception as _e:
+                _exc_trace("com_mem_free", _e)
             path = out_buf.value
         else:
             buf = ctypes.create_unicode_buffer(1024)
@@ -10567,6 +11061,22 @@ async def digest_status(project: str = ""):
 def start_api_server(port=8000):
     """子线程启动API服务，支持外部指定端口，未指定则默认8000"""
     _init_rag_queue()
+    # 【T-166】启动时清理:logs 按「天数/文件数/体积」三道上限收敛；tool_outputs 补齐历史溢出（201）与 bg_tasks 子目录
+    try:
+        _cleanup_logs_dir()
+    except Exception as _lc_e:
+        print(f"⚠️ 启动清理 logs 目录失败: {_lc_e}")
+    try:
+        _to_cfg = _get_tool_output_config()
+        _to_base = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else BASE_DIR
+        _cleanup_tool_output_dir(os.path.join(_to_base, str(_to_cfg.get("output_dir_name") or "tool_outputs")), int(_to_cfg.get("max_saved_files", 200)))
+    except Exception as _lt_e:
+        print(f"⚠️ 启动清理 tool_outputs 目录失败: {_lt_e}")
+    # 【CFG-SINGLE-SOURCE-001】启动时只读校验配置差异（只提示/写日志，绝不回写 config.json）
+    try:
+        validate_config_diff()
+    except Exception as _cfg_e:
+        print(f"[Config] 启动校验异常（忽略）: {_cfg_e}")
     # 提前校验端口可用性，被占用则自动顺延，避免子线程内nonlocal变量兼容问题
     if is_port_used(port):
         port = get_available_port()

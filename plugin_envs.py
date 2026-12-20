@@ -21,6 +21,9 @@ import subprocess
 import sys
 import time
 
+# 【CFG-NO-CONSOLE-001】Windows 下子进程不创建控制台窗口（非 Windows 传 0）
+CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+
 
 def _ttm_cls():
     from tool_template_manager import ToolTemplateManager
@@ -145,7 +148,8 @@ def _create_env(env_dir: str, reqs) -> tuple:
         return False, ("未找到可用的基础 Python:打包态无内嵌解释器，"
                        "请安装系统 Python 或设置环境变量 AIGZT_PLUGIN_PYTHON 指向 python.exe")
     r = subprocess.run([base, "-m", "venv", env_dir], capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=300)
+                       encoding="utf-8", errors="replace", timeout=300,
+                       creationflags=CREATE_NO_WINDOW)
     if r.returncode != 0:
         return False, f"创建 venv 失败: {((r.stderr or r.stdout) or '')[-400:]}"
     py = env_python(env_dir)
@@ -154,7 +158,8 @@ def _create_env(env_dir: str, reqs) -> tuple:
     if reqs:
         r2 = subprocess.run([py, "-m", "pip", "install", "--disable-pip-version-check", *reqs],
                             capture_output=True, text=True, encoding="utf-8",
-                            errors="replace", timeout=600)
+                            errors="replace", timeout=600,
+                            creationflags=CREATE_NO_WINDOW)
         if r2.returncode != 0:
             return False, f"安装依赖失败: {((r2.stderr or r2.stdout) or '')[-400:]}"
     return True, ""

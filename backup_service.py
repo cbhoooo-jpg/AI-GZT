@@ -8,6 +8,9 @@ import shutil
 import subprocess
 import threading
 import time
+
+# 【CFG-NO-CONSOLE-001】Windows 下子进程不创建控制台窗口（非 Windows 传 0）
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 import uuid
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -315,20 +318,121 @@ def delete_entry(entry_id: str) -> str:
         return f"❌ 删除失败: {e}"
 
 
-def cleanup(days: int = 30) -> str:
-    cutoff = datetime.now() - timedelta(days=int(days or 30))
+# ---------------- 清理上限（模块常量，按用户裁定不进配置中心） ----------------
+CLEANUP_RETENTION_DAYS = 30        # 默认按天数保留
+CLEANUP_MAX_ENTRIES = 5000         # 条数上限（标签不计入删除）
+CLEANUP_MAX_SIZE_MB = 200          # 总体积上限（MB）
+
+
+def is_tagged(entry: Dict[str, Any]) -> bool:
+    """「标签」保护条目：manifest 行带 tag 字段，或来源以 [TAG] 开头；cleanup 永不删除。"""
+    try:
+        if entry.get("tag"):
+            return True
+        return str(entry.get("source") or "").startswith("[TAG]")
+    except Exception:
+        return False
+
+
+def mark_tag(entry_id: str, note: str = "") -> str:
+    """把一条文件快照标记为「标签」（清理跳过，只删普通快照）。"""
     rows = _read_manifest()
-    keep = []
-    removed = 0
+    hit = False
+    for x in rows:
+        if x.get("id") == entry_id:
+            x["tag"] = str(note or "标签")
+            hit = True
+            break
+    if not hit:
+        return f"❌ 记录不存在: {entry_id}"
+    try:
+        tmp = manifest_path() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            for x in rows:
+                f.write(json.dumps(x, ensure_ascii=False) + "\n")
+        os.replace(tmp, manifest_path())
+        return f"✅ 已标记为标签: {entry_id}"
+    except Exception as e:
+        return f"❌ 标记失败: {e}"
+
+
+def _gc_objects(keep: List[Dict[str, Any]]) -> None:
+    """删除 manifest 不再引用的对象文件（影子 git 的 .git 目录在 git/ 下，不受影响）。"""
+    try:
+        used = {x.get("hash") for x in keep}
+        od = objects_dir()
+        if not os.path.isdir(od):
+            return
+        for sub in os.listdir(od):
+            sd = os.path.join(od, sub)
+            if not os.path.isdir(sd):
+                continue
+            for fn in os.listdir(sd):
+                if fn not in used:
+                    try:
+                        os.remove(os.path.join(sd, fn))
+                    except Exception as e:
+                        print(f"[Backup] GC 对象删除失败: {e}")
+    except Exception as e:
+        print(f"[Backup] GC 异常: {e}")
+
+
+def cleanup(days: int = CLEANUP_RETENTION_DAYS, max_entries: int = CLEANUP_MAX_ENTRIES,
+            max_size_mb: int = CLEANUP_MAX_SIZE_MB) -> str:
+    """按「天数 → 条数 → 体积」三道上限清理旧备份；标签条目（is_tagged）跳过、永不删除。
+
+    - days: 早于该天数的普通快照删除
+    - max_entries: 快照总条数超过该值时，从最旧的普通快照删起
+    - max_size_mb: 快照总大小超过该值时，从最旧的普通快照删起
+    """
+    rows = _read_manifest()
+    cutoff = datetime.now() - timedelta(days=int(days or CLEANUP_RETENTION_DAYS))
+    removed_days = 0
+    keep: List[Dict[str, Any]] = []
     for x in rows:
         try:
             t = datetime.strptime(str(x.get("time")), "%Y-%m-%d %H:%M:%S")
-            if t < cutoff:
-                removed += 1
+            if t < cutoff and not is_tagged(x):
+                removed_days += 1
                 continue
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[Backup] 解析快照时间失败: {e}")
         keep.append(x)
+    # 条数上限：从最旧删起，跳过标签
+    removed_count = 0
+    if max_entries and int(max_entries) > 0:
+        idx = 0
+        while len(keep) > int(max_entries) and idx < len(keep):
+            if is_tagged(keep[idx]):
+                idx += 1
+                continue
+            keep.pop(idx)
+            removed_count += 1
+    # 体积上限：从最旧删起，跳过标签
+    removed_size = 0
+    if max_size_mb and int(max_size_mb) > 0:
+        cap = int(max_size_mb) * 1024 * 1024
+        cur = sum(int(i.get("size") or 0) for i in keep)
+        idx = 0
+        while cur > cap and idx < len(keep):
+            if is_tagged(keep[idx]):
+                idx += 1
+                continue
+            cur -= int(keep[idx].get("size") or 0)
+            keep.pop(idx)
+            removed_size += 1
+    try:
+        tmp = manifest_path() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            for x in keep:
+                f.write(json.dumps(x, ensure_ascii=False) + "\n")
+        os.replace(tmp, manifest_path())
+        _gc_objects(keep)
+        total_removed = removed_days + removed_count + removed_size
+        return (f"✅ 已清理 {total_removed} 条旧备份（超{days}天 {removed_days} 条 / "
+                f"超{max_entries}条 {removed_count} 条 / 超{max_size_mb}MB {removed_size} 条）")
+    except Exception as e:
+        return f"❌ 清理失败: {e}"
     try:
         tmp = manifest_path() + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -369,7 +473,8 @@ def _run_git(args: List[str], git_dir: str, work_tree: str, timeout: int = 30):
         env["GIT_WORK_TREE"] = work_tree
     env["GIT_TERMINAL_PROMPT"] = "0"
     return subprocess.run(["git"] + args, capture_output=True, text=True,
-                          timeout=timeout, env=env, encoding="utf-8", errors="ignore")
+                          timeout=timeout, env=env, encoding="utf-8", errors="ignore",
+                          creationflags=CREATE_NO_WINDOW)
 
 
 def _excludes_file() -> str:
@@ -449,3 +554,172 @@ def git_status(project_root: str) -> str:
         return r.stdout.strip() or "（无提交）"
     except Exception as e:
         return f"❌ {e}"
+
+
+# ---------------- 项目汇总 / 标签版本（T-167） ----------------
+TAG_PREFIX = "[AI-GZT][TAG] "
+TAG_NAMESPACE = "ai-gzt-"
+
+
+def project_root_of(project: str) -> str:
+    """项目名 → 项目根目录（项目位于仓库根下一级；找不到返回空串）。"""
+    try:
+        name = str(project or "").strip()
+        if not name:
+            return ""
+        p = os.path.join(repo_root(), name)
+        return p if os.path.isdir(p) else ""
+    except Exception as e:
+        print(f"[Backup] 解析项目根失败: {e}")
+        return ""
+
+
+def project_overview() -> List[Dict[str, Any]]:
+    """两层页第一层数据：每个项目的快照条数 / 体积 / 最近时间 / 标签数与最近影子提交。"""
+    agg: Dict[str, Dict[str, Any]] = {}
+    try:
+        for x in _read_manifest():
+            proj = str(x.get("project") or "未知")
+            it = agg.setdefault(proj, {"project": proj, "count": 0, "size": 0,
+                                       "last_time": "", "tags": 0, "git_last": "",
+                                       "project_root": ""})
+            it["count"] += 1
+            try:
+                it["size"] += int(x.get("size") or 0)
+            except Exception as e:
+                print(f"[Backup] 快照大小解析失败: {e}")
+            t = str(x.get("time") or "")
+            if t > str(it["last_time"]):
+                it["last_time"] = t
+        for proj, it in agg.items():
+            root = project_root_of(proj)
+            it["project_root"] = root
+            if root:
+                it["tags"] = len(list_tags(root))
+                it["git_last"] = git_status(root)
+        return sorted(agg.values(), key=lambda i: (-i["count"], i["project"]))
+    except Exception as e:
+        print(f"[Backup] 项目汇总失败: {e}")
+        return []
+
+
+def clean_project(project: str) -> str:
+    """清理某项目的全部文件级快照（不碰其它项目；已打标签的条目保留）。"""
+    try:
+        name = str(project or "").strip()
+        if not name:
+            return "❌ 项目名为空"
+        rows = _read_manifest()
+        keep = []
+        removed = 0
+        kept_tag = 0
+        for x in rows:
+            if str(x.get("project") or "未知") != name:
+                keep.append(x)
+                continue
+            if is_tagged(x):
+                kept_tag += 1
+                keep.append(x)
+                continue
+            removed += 1
+        tmp = manifest_path() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            for x in keep:
+                f.write(json.dumps(x, ensure_ascii=False) + "\n")
+        os.replace(tmp, manifest_path())
+        _gc_objects(keep)
+        tip = f"（保留 {kept_tag} 条标签快照）" if kept_tag else ""
+        return f"✅ 已清理项目「{name}」的 {removed} 条快照{tip}"
+    except Exception as e:
+        return f"❌ 清理项目失败: {e}"
+
+
+def tag_project(project_root: str, note: str = "") -> Dict[str, Any]:
+    """给整个项目打标签：影子 git 提交「[AI-GZT][TAG] 说明」并建附注 tag 指向该提交。"""
+    try:
+        if not project_root or not os.path.isdir(project_root):
+            return {"ok": False, "msg": "❌ 项目目录不存在"}
+        note_txt = str(note or "").strip() or "手动标签"
+        gd = _ensure_repo(project_root)
+        if not gd:
+            return {"ok": False, "msg": "❌ 影子仓库初始化失败"}
+        _run_git(["add", "-A"], gd, project_root, timeout=60)
+        r = _run_git(["commit", "--allow-empty", "-m", TAG_PREFIX + note_txt, "--no-verify"],
+                     gd, project_root, timeout=60)
+        if r.returncode != 0:
+            return {"ok": False, "msg": f"❌ 标签提交失败: {(r.stderr or r.stdout)[:200]}"}
+        commit = _run_git(["rev-parse", "HEAD"], gd, project_root).stdout.strip()[:40]
+        tag_name = TAG_NAMESPACE + datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
+        rt = _run_git(["tag", "-a", tag_name, "-m", note_txt, commit], gd, project_root)
+        if rt.returncode != 0:
+            return {"ok": False, "commit": commit,
+                    "msg": f"❌ 创建标签失败: {(rt.stderr or rt.stdout)[:200]}"}
+        return {"ok": True, "commit": commit, "tag": tag_name,
+                "msg": f"✅ 已打标签「{note_txt}」（{tag_name}，{commit[:7]}）"}
+    except Exception as e:
+        return {"ok": False, "msg": f"❌ 打标签异常: {e}"}
+
+
+def list_tags(project_root: str) -> List[Dict[str, Any]]:
+    """列出项目标签（影子 git 附注 tag），新的在前：name/commit/time/note。"""
+    out: List[Dict[str, Any]] = []
+    try:
+        gd = _git_dir(project_root)
+        if not os.path.isdir(gd):
+            return out
+        # 【T-167】分隔符用 "|||"（git for Windows 不解释 %x1f，会原样输出）
+        sep = "|||"
+        fmt = sep.join(["%(refname:short)", "%(*objectname)", "%(objectname)",
+                        "%(creatordate:iso8601)", "%(subject)"])
+        r = _run_git(["for-each-ref", "refs/tags", "--format=" + fmt], gd, project_root)
+        for ln in (r.stdout or "").splitlines():
+            parts = ln.split(sep)
+            if len(parts) < 5:
+                continue
+            name, peeled, obj, when, subject = parts[0], parts[1], parts[2], parts[3], sep.join(parts[4:])
+            out.append({"name": name, "commit": peeled or obj,
+                        "time": when[:19].replace("T", " "), "note": subject})
+        out.sort(key=lambda t: t["time"], reverse=True)
+    except Exception as e:
+        print(f"[Backup] 列出标签失败: {e}")
+    return out
+
+
+def delete_tag(project_root: str, tag_name: str) -> str:
+    try:
+        gd = _git_dir(project_root)
+        if not os.path.isdir(gd):
+            return "❌ 影子仓库不存在"
+        r = _run_git(["tag", "-d", str(tag_name or "")], gd, project_root)
+        if r.returncode != 0:
+            return f"❌ 删除标签失败: {(r.stderr or r.stdout)[:200]}"
+        return f"✅ 已删除标签 {tag_name}"
+    except Exception as e:
+        return f"❌ 删除标签异常: {e}"
+
+
+def restore_project(project_root: str, commit: str) -> Dict[str, Any]:
+    """还原整个项目到指定提交：先自动提交当前状态（还原前快照），再 reset --hard 到目标提交。"""
+    try:
+        if not project_root or not os.path.isdir(project_root):
+            return {"ok": False, "msg": "❌ 项目目录不存在"}
+        target = str(commit or "").strip()
+        if not target:
+            return {"ok": False, "msg": "❌ 缺少提交号"}
+        gd = _git_dir(project_root)
+        if not os.path.isdir(gd):
+            return {"ok": False, "msg": "❌ 影子仓库不存在"}
+        if _run_git(["cat-file", "-e", target + "^{commit}"], gd, project_root).returncode != 0:
+            return {"ok": False, "msg": f"❌ 提交不存在: {target}"}
+        _run_git(["add", "-A"], gd, project_root, timeout=60)
+        _run_git(["commit", "--allow-empty", "-m", "[AI-GZT] 还原前自动快照", "--no-verify"],
+                 gd, project_root, timeout=60)
+        pre = _run_git(["rev-parse", "HEAD"], gd, project_root).stdout.strip()[:40]
+        rr = _run_git(["reset", "--hard", target], gd, project_root, timeout=120)
+        if rr.returncode != 0:
+            return {"ok": False, "pre_snapshot": pre,
+                    "msg": f"❌ 还原失败: {(rr.stderr or rr.stdout)[:200]}"}
+        return {"ok": True, "pre_snapshot": pre,
+                "msg": f"✅ 已还原整个项目到 {target[:7]}（还原前状态已快照 {pre[:7]}，可据此还原回来）"}
+    except Exception as e:
+        return {"ok": False, "msg": f"❌ 还原项目异常: {e}"}

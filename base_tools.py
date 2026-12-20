@@ -28,6 +28,9 @@ import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+# 【CFG-NO-CONSOLE-001】Windows 下子进程不创建控制台窗口（非 Windows 传 0，避免 ValueError）
+CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+
 if getattr(sys, "frozen", False):
     _BASE = os.path.dirname(sys.executable)
 else:
@@ -265,11 +268,13 @@ def verify_edit(path: str, grep: str = "") -> str:
             _pyc = _py_exe(os.path.dirname(ap)) or sys.executable
             r = subprocess.run([_pyc, "-m", "py_compile", ap],
                                capture_output=True, text=True, timeout=60,
-                               encoding="utf-8", errors="ignore")
+                               encoding="utf-8", errors="ignore",
+                               creationflags=CREATE_NO_WINDOW)
             syntax = "ok" if r.returncode == 0 else f"失败: {(r.stderr or '')[-300:]}"
         elif ext in (".js", ".ts"):
             r = subprocess.run(["node", "--check", ap], capture_output=True,
-                               text=True, timeout=60, encoding="utf-8", errors="ignore")
+                               text=True, timeout=60, encoding="utf-8", errors="ignore",
+                               creationflags=CREATE_NO_WINDOW)
             syntax = "ok" if r.returncode == 0 else f"失败: {(r.stderr or '')[-300:]}"
     except Exception as e:
         syntax = f"检查失败: {str(e)[:100]}"
@@ -323,7 +328,8 @@ def run_tests(root: str = ".", args: str = "", timeout: str = "300") -> str:
         cmd += args.split()
     try:
         r = subprocess.run(cmd, cwd=ap, capture_output=True, text=True,
-                           timeout=int(timeout or 300), encoding="utf-8", errors="ignore")
+                           timeout=int(timeout or 300), encoding="utf-8", errors="ignore",
+                           creationflags=CREATE_NO_WINDOW)
         out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
         _pytest_compat = ""
         if 'lineno" missing from alias' in out or "lineno' missing from alias" in out:
@@ -333,7 +339,7 @@ def run_tests(root: str = ".", args: str = "", timeout: str = "300") -> str:
             _env2["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
             r = subprocess.run(cmd2, cwd=ap, capture_output=True, text=True,
                                timeout=int(timeout or 300), encoding="utf-8", errors="ignore",
-                               env=_env2)
+                               env=_env2, creationflags=CREATE_NO_WINDOW)
             out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
             _pytest_compat = "旧版 pytest 与 Python 3.11 不兼容，已自动用 --assert=plain 并禁用第三方插件重试；建议升级 pytest>=7。"
         tail = out[-1500:]

@@ -52,9 +52,11 @@ Type: filesandordirs; Name: "{app}\_internal\AI-GZT-v2\dist\assets"
 Source: "dist\AI_GZT\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; 【FIX-PLUGIN-ISSDIR-001】内置插件同时装到 exe 同级 {app}\plugins（程序读取的用户插件目录）
 ;   目的:升级时新版内置插件直接覆盖旧版，无需靠程序内迁移比较版本。
-;   与上面 dist\AI_GZT\* 规则不冲突:那条落 {app}\_internal\plugins，这条落 {app}\plugins。
+;   与中间 dist\AI_GZT\* 规则不冲突:那条已不再落 _internal\plugins（打包已移除 plugins），本条是唯一的内置插件来源，落 {app}\plugins。
+;   【FIX-PLUGIN-SINGLE-001】打包已不再把 plugins 放进 _internal（build.py/build_nodeps.py 的 data_dirs 移除），
+;   本规则改为直接从项目根 plugins 铺到 {app}\plugins（Source 相对路径以本 iss 所在目录为基准）。
 ;   代价（已知并接受）:同名用户插件会被内置版覆盖；用户手改的内置插件文件升级后还原（配置在 user_config.json，不受影响）。
-Source: "dist\AI_GZT\_internal\plugins\*"; DestDir: "{app}\plugins"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "plugins\*"; DestDir: "{app}\plugins"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; 第三方开源许可证文件（强制打包到程序根目录，合规要求）
 Source: "THIRD_PARTY_LICENSES.md"; DestDir: "{app}"; Flags: ignoreversion
 ; 项目自身 Apache 2.0 许可证（二次分发须保留版权声明与 LICENSE，合规要求）

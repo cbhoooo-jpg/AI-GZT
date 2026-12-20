@@ -12,6 +12,9 @@ import subprocess
 import sys
 from typing import Any, Dict
 
+# 【CFG-NO-CONSOLE-001】Windows 下子进程不创建控制台窗口（非 Windows 传 0）
+CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+
 # 子进程入口 bootstrap：从 stdin 读一份 JSON 请求，按 entry 加载插件、注入 config、调 run(params)，
 # 最后把结果以一行 JSON 写到「原始 stdout」。插件自己的 print 会被重定向到 stderr，
 # 保证 stdout 只有协议数据（主进程只解析它）。
@@ -96,6 +99,7 @@ def execute_cli_ex(plugin_id: str, params: Dict[str, Any]) -> tuple:
             text=True, encoding="utf-8", errors="replace",
             capture_output=True, cwd=cwd if os.path.isdir(cwd) else None,
             env=env, timeout=timeout, shell=False,
+            creationflags=CREATE_NO_WINDOW,
         )
     except Exception as e:
         return False, f"❌ CLI 插件执行失败:{e}"
@@ -191,6 +195,7 @@ def execute_native_ex(plugin_id: str, params: Dict[str, Any]) -> tuple:
             text=True, encoding="utf-8", errors="replace",
             capture_output=True, cwd=_plugin_dir(plugin_id),
             env=env, timeout=timeout, shell=False,
+            creationflags=CREATE_NO_WINDOW,
         )
     except subprocess.TimeoutExpired:
         return False, f"❌ 插件执行超时（{timeout}s，子进程已终止）:{plugin_id}"

@@ -176,6 +176,58 @@
           <p class="box-p-x6fww">组件提示</p>
           <p class="box-p-hqhlb" :style="{ color: toolErr ? '#f53f3f' : '#00b42a' }">{{ toolMsg }}</p>
         </div>
+
+        <!-- ==================== 工具输出配置（10 字段:截断阈值/超时/落盘） ==================== -->
+        <div style="display: flex; align-items: center; gap: 12px; margin-top: 8px; flex-wrap: wrap;">
+          <h2 class="box-h2-3af74" style="margin: 0;">工具输出配置</h2>
+          <button class="box-button-pv1yq" type="button" :disabled="toolOutputSaving || !toolOutputLoaded" @click="saveToolOutputConfig">{{ toolOutputSaving ? '保存中…' : '保存配置' }}</button>
+          <span v-if="!toolOutputLoaded && !toolOutputLoading" style="font-size: 12px; color: #f53f3f;">配置加载失败，禁止保存</span>
+          <span v-if="toolOutputMsg" :style="{ fontSize: '13px', color: toolOutputErr ? '#f53f3f' : '#00b42a' }">{{ toolOutputMsg }}</span>
+        </div>
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">输出截断</p>
+          <label style="display: flex; align-items: center; gap: 6px; font-size: 14px; color: #4e5969;">
+            <input type="checkbox" v-model="toolOutputCfg.truncate_enabled" /> 启用截断（关闭后输出全文进历史，历史会膨胀）
+          </label>
+        </div>
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">通用触发阈值</p>
+          <input type="number" min="0" v-model.number="toolOutputCfg.trigger_chars" />
+        </div>
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">通用头保留</p>
+          <input type="number" min="0" v-model.number="toolOutputCfg.head_chars" />
+        </div>
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">通用尾保留</p>
+          <input type="number" min="0" v-model.number="toolOutputCfg.tail_chars" />
+        </div>
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">日志类触发阈值</p>
+          <input type="number" min="0" v-model.number="toolOutputCfg.log_trigger_chars" />
+        </div>
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">日志类头保留</p>
+          <input type="number" min="0" v-model.number="toolOutputCfg.log_head_chars" />
+        </div>
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">日志类尾保留</p>
+          <input type="number" min="0" v-model.number="toolOutputCfg.log_tail_chars" />
+        </div>
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">命令超时(秒)</p>
+          <input type="number" min="1" v-model.number="toolOutputCfg.exec_cmd_timeout" />
+        </div>
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">落盘保留个数</p>
+          <input type="number" min="1" v-model.number="toolOutputCfg.max_saved_files" />
+        </div>
+        <div class="box-div-9xxtb">
+          <p class="box-p-x6fww">完整结果落盘</p>
+          <label style="display: flex; align-items: center; gap: 6px; font-size: 14px; color: #4e5969;">
+            <input type="checkbox" v-model="toolOutputCfg.save_to_disk" /> 开启（关闭后截断内容无法取回）
+          </label>
+        </div>
       </div>
     </div>
   </div>
@@ -188,81 +240,6 @@ import { ref, onMounted, onUnmounted } from 'vue'
 import { get, post } from '@/api/request'
 import LayoutPageO0x2f from '@/layouts/LayoutPageO0x2f.vue'
 import Layout4 from '@/layouts/Layout4.vue'
-
-// 工具输出与任务防中断配置（与后端 config.json 的 tool_output 子对象一一对应）
-const config = ref<{ tool_output: Record<string, any> }>({
-  tool_output: {
-    truncate_enabled: true,
-    trigger_chars: 40000,
-    head_chars: 24000,
-    tail_chars: 8000,
-    save_to_disk: true,
-    output_dir_name: 'tool_outputs',
-    max_saved_files: 200,
-    exec_cmd_timeout: 60,
-    // 音频读取（AUDIO-READ-001 阶段 3A）:默认值与 media_reader.MEDIA_DEFAULTS 保持一致，
-    // 保存时随完整 tool_output 子对象一并落盘，后端 get_media_config() 直接读取。
-    audio_enabled: true,
-    audio_sample_rate: 16000,
-    audio_channels: 1,
-    audio_silence_threshold: -30,
-    audio_silence_min_duration: 0.5,
-    audio_keep_temp: false,
-    audio_static_frame_interval: 2.0,
-  },
-})
-
-// 配置是否已从后端成功加载（AUDIO-READ-001 阶段3A 加固）:
-// 加载失败时本地仅有初始默认键，若此时保存会把后端已有的 media/video 等键整体覆盖丢失，
-// 因此加载未成功前禁止保存（saveConfig 内拦截）。
-const configLoaded = ref(false)
-
-// 加载工具输出配置（后端返回完整 config，取 tool_output 子对象并按默认值兜底）
-async function loadConfig() {
-  try {
-    const data = await get<Record<string, any>>('/api/config/get')
-    const raw = data && data.tool_output ? data.tool_output : {}
-    // 合并而非替换:保留后端已存在但本地初始结构未声明的键（media/video/static 等），
-    // 确保下次保存提交的是完整子对象，不会被后端顶层浅合并整体覆盖。
-    config.value.tool_output = { ...config.value.tool_output, ...raw }
-    configLoaded.value = true
-  } catch (e) {
-    console.error('加载工具输出配置失败:', e)
-  }
-}
-
-// 保存结果页内提示状态（AUDIO-READ-001 阶段3A 收尾）:
-// 项目无 ElMessage/toast 组件（全库 MSG_HITS 0），按派单要求改用页内状态文字，非阻塞、2 秒自动消失。
-//   saveMsg:提示文案；saveErr:true=失败（红），false=成功（绿）
-const saveMsg = ref('')
-const saveErr = ref(false)
-let saveMsgTimer: ReturnType<typeof setTimeout> | null = null
-
-/** 显示保存结果提示；同一时刻只保留最新一条，避免连续点击造成提示叠加 */
-function showSaveMsg(text: string, isErr: boolean) {
-  saveMsg.value = text
-  saveErr.value = isErr
-  if (saveMsgTimer) clearTimeout(saveMsgTimer)
-  saveMsgTimer = setTimeout(() => { saveMsg.value = '' }, 2000)
-}
-
-// 保存工具输出配置:提交完整 tool_output 子对象，避免后端浅合并丢失未提交的子键
-async function saveConfig() {
-  // 加载未成功时禁止保存，防止用初始默认键覆盖后端已有配置（丢键）
-  if (!configLoaded.value) {
-    showSaveMsg('配置尚未加载成功，已取消本次保存，请刷新后重试', true)
-    return
-  }
-  try {
-    await post('/api/config/set', { config: { tool_output: config.value.tool_output } })
-    console.log('工具输出配置保存成功')
-    showSaveMsg('已保存', false)
-  } catch (e) {
-    console.error('保存工具输出配置失败:', e)
-    const msg = e instanceof Error ? e.message : String(e)
-    showSaveMsg(`保存失败:${msg}`, true)
-  }
-}
 
 // ==================== 语音识别模型管理（AUDIO-READ-001 阶段 3B） ====================
 // 后端接口 POST /api/asr/model，action = status（查状态）/ download（下载）/ remove（删除）
@@ -896,14 +873,106 @@ async function handleGteDownload() {
 }
 
 
+
+// ==================== 工具输出配置（10 字段，对应后端 config.json 的 tool_output） ====================
+// 加载:GET /api/config/get 取整份 config（保留 media_* 等界面不展示的键）；
+// 保存:POST /api/config/set 提交整份 config（仅覆盖 tool_output 的这 10 个键，其余原样带回，
+//       因为后端 set 是浅合并 old_config.update(request.config)，只发 tool_output 会冲掉其它子键）。
+interface ToolOutputCfg {
+  truncate_enabled: boolean
+  trigger_chars: number
+  head_chars: number
+  tail_chars: number
+  log_trigger_chars: number
+  log_head_chars: number
+  log_tail_chars: number
+  exec_cmd_timeout: number
+  max_saved_files: number
+  save_to_disk: boolean
+}
+
+// 默认值与后端 _default_config() 的 tool_output 对齐（前端不再另写一套 24000/200）
+const TOOL_OUTPUT_DEFAULTS: ToolOutputCfg = {
+  truncate_enabled: true,
+  trigger_chars: 100000,
+  head_chars: 54000,
+  tail_chars: 20000,
+  log_trigger_chars: 15000,
+  log_head_chars: 8000,
+  log_tail_chars: 3000,
+  exec_cmd_timeout: 60,
+  max_saved_files: 50,
+  save_to_disk: true,
+}
+
+const toolOutputCfg = ref<ToolOutputCfg>({ ...TOOL_OUTPUT_DEFAULTS })
+/** 整份 config（GET 原样保存，提交时合并回去） */
+const fullConfig = ref<Record<string, any> | null>(null)
+/** 是否成功加载过配置；为 false 时禁止保存，避免用默认值覆盖用户真实配置 */
+const toolOutputLoaded = ref(false)
+const toolOutputLoading = ref(false)
+const toolOutputSaving = ref(false)
+const toolOutputMsg = ref('')
+const toolOutputErr = ref(false)
+
+function showToolOutputMsg(text: string, isErr: boolean) {
+  toolOutputMsg.value = text
+  toolOutputErr.value = isErr
+}
+
+async function loadToolOutputConfig() {
+  toolOutputLoading.value = true
+  try {
+    const data = await get<Record<string, any>>('/api/config/get')
+    if (!data || typeof data !== 'object') throw new Error('配置返回为空')
+    fullConfig.value = data
+    const to = (data.tool_output || {}) as Record<string, any>
+    const merged: Record<string, any> = { ...TOOL_OUTPUT_DEFAULTS }
+    Object.keys(TOOL_OUTPUT_DEFAULTS).forEach((k) => {
+      if (to[k] !== undefined && to[k] !== null) merged[k] = to[k]
+    })
+    toolOutputCfg.value = merged as ToolOutputCfg
+    toolOutputLoaded.value = true
+  } catch (e) {
+    toolOutputLoaded.value = false
+    const msg = e instanceof Error ? e.message : String(e)
+    showToolOutputMsg(`加载工具输出配置失败:${msg}`, true)
+  } finally {
+    toolOutputLoading.value = false
+  }
+}
+
+async function saveToolOutputConfig() {
+  if (!toolOutputLoaded.value || !fullConfig.value) {
+    showToolOutputMsg('配置未加载成功，禁止保存（请刷新重试）', true)
+    return
+  }
+  toolOutputSaving.value = true
+  try {
+    const nextCfg = {
+      ...(fullConfig.value.tool_output || {}),
+      ...toolOutputCfg.value,
+    }
+    const payload = { ...fullConfig.value, tool_output: nextCfg }
+    await post('/api/config/set', { config: payload })
+    fullConfig.value = payload
+    showToolOutputMsg('工具输出配置已保存，即时生效', false)
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e)
+    showToolOutputMsg(`保存失败:${msg}`, true)
+  } finally {
+    toolOutputSaving.value = false
+  }
+}
 onMounted(() => {
-  loadConfig()
   // 页面加载时先查一次模型状态，把卡片初始化成真实状态（未下载 / 已下载 / 下载中）
   loadAsrStatus()
   // 阶段 D:按需下载组件同样在挂载时拉一次，避免首屏出现空卡片
   loadToolsStatus()
   checkVectorEnv()
   loadGteStatus()
+// 工具输出配置（10 字段）
+loadToolOutputConfig()
 })
 
 onUnmounted(() => {
@@ -913,7 +982,6 @@ onUnmounted(() => {
   stopGtePolling()
   if (gteMsgTimer) clearTimeout(gteMsgTimer)
   if (asrMsgTimer) clearTimeout(asrMsgTimer)
-  if (saveMsgTimer) clearTimeout(saveMsgTimer)
   if (toolMsgTimer) clearTimeout(toolMsgTimer)
 })
 </script>
@@ -991,14 +1059,6 @@ onUnmounted(() => {
   border-bottom-left-radius: 6px;
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
   font-size: 14px;
-}
-
-/* 保存结果提示文字（页内状态，非阻塞；颜色由模板 :style 动态控制） */
-.box-p-savemsg {
-  font-size: 13px;
-  margin-top: 0;
-  margin-bottom: 0;
-  white-space: nowrap;
 }
 
 .box-h2-3af74 {
@@ -1803,5 +1863,18 @@ onUnmounted(() => {
   border-bottom-left-radius: 4px;
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
   gap: 8px;
+}
+
+/* 工具输出配置区块输入框：规格对齐本页既有输入控件 .box-input-kth0x（宽146/高32/圆角4/边框#c9cdd4/内边距6） */
+.box-div-9xxtb input[type="number"] {
+  width: 146px;
+  height: 32px;
+  padding: 6px;
+  font-size: 14px;
+  color: #1f2329;
+  background-color: #ffffff;
+  border: 1px solid #c9cdd4;
+  border-radius: 4px;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 </style>

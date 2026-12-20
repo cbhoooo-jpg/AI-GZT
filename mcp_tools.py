@@ -1,10 +1,14 @@
 # -*- coding: utf-8 -*-
 """MCP 管理工具（供模型调用）：环境检查、预设安装、测试、启用、配置读写。"""
 import json
+import os
 import shutil
 import subprocess
 import time
 from typing import Any, Dict, List
+
+# 【CFG-NO-CONSOLE-001】Windows 下子进程不创建控制台窗口（非 Windows 传 0）
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 import mcp_store
 import mcp_client
@@ -31,7 +35,8 @@ def _run(cmd: List[str], timeout: int = 180) -> tuple:
             return -1, "", f"未找到可执行文件: {cmd[0] if cmd else ''}"
         cmd = [_exe] + list(cmd[1:])
         r = subprocess.run(cmd, capture_output=True, text=True,
-                           encoding="utf-8", errors="ignore", timeout=timeout)
+                           encoding="utf-8", errors="ignore", timeout=timeout,
+                           creationflags=CREATE_NO_WINDOW)
         return r.returncode, (r.stdout or "")[-1500:], (r.stderr or "")[-1500:]
     except Exception as e:
         return -1, "", str(e)

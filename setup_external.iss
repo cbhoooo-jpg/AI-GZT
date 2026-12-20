@@ -51,8 +51,9 @@ Type: filesandordirs; Name: "{app}\_internal\AI-GZT-v2\dist\assets"
 ; 打包全外置依赖版绿色包所有文件
 Source: "dist\AI_GZT_NoDeps\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; 【FIX-PLUGIN-ISSDIR-001】内置插件同时装到 exe 同级 {app}\plugins（与 setup.iss 同一规则）
-;   升级时新版内置插件直接覆盖旧版；与 dist\AI_GZT_NoDeps\* 不冲突（那条落 _internal\plugins）。
-Source: "dist\AI_GZT_NoDeps\_internal\plugins\*"; DestDir: "{app}\plugins"; Flags: ignoreversion recursesubdirs createallsubdirs
+;   升级时新版内置插件直接覆盖旧版；dist\AI_GZT_NoDeps\* 那条已不再落 _internal\plugins，本条是唯一的内置插件来源。
+;   【FIX-PLUGIN-SINGLE-001】打包已不再把 plugins 放进 _internal，改为直接从项目根 plugins 铺到 {app}\plugins。
+Source: "plugins\*"; DestDir: "{app}\plugins"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; 第三方开源许可证文件（强制打包到程序根目录，合规要求）
 Source: "THIRD_PARTY_LICENSES.md"; DestDir: "{app}"; Flags: ignoreversion
 ; 项目自身 Apache 2.0 许可证（二次分发须保留版权声明与 LICENSE，合规要求）

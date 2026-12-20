@@ -19,6 +19,9 @@ import os
 import json
 import timeit
 
+# 【CFG-NO-CONSOLE-001】Windows 下子进程不创建控制台窗口（非 Windows 传 0）
+CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+
 # ------------------------------
 # 单实例互斥校验:防止重复启动多个程序
 # ------------------------------
@@ -510,7 +513,7 @@ def get_system_python_cmd():
         try:
             check = subprocess.run(
                 cmd_parts + ["--version"],
-                capture_output=True, text=True, timeout=5
+                capture_output=True, text=True, timeout=5, creationflags=CREATE_NO_WINDOW
             )
             if check.returncode != 0:
                 continue
@@ -534,7 +537,7 @@ def get_system_python_cmd():
         try:
             check = subprocess.run(
                 cmd_parts + ["--version"],
-                capture_output=True, text=True, timeout=5
+                capture_output=True, text=True, timeout=5, creationflags=CREATE_NO_WINDOW
             )
             if check.returncode == 0:
                 # 统一返回命令列表格式
@@ -572,7 +575,7 @@ def inject_external_dependencies():
         # 2. 检测系统Python版本
         version_check = subprocess.run(
             python_cmd + ["--version"],
-            capture_output=True, text=True, timeout=5
+            capture_output=True, text=True, timeout=5, creationflags=CREATE_NO_WINDOW
         )
         if version_check.returncode != 0:
             print("⚠️ 未检测到系统Python环境，向量检索功能将降级运行（仅元数据记忆）")
@@ -597,7 +600,7 @@ def inject_external_dependencies():
         # 4.1 获取Python安装根目录，定位核心路径
         prefix_check = subprocess.run(
             python_cmd + ["-c", "import sys; print(sys.prefix)"],
-            capture_output=True, text=True, timeout=5
+            capture_output=True, text=True, timeout=5, creationflags=CREATE_NO_WINDOW
         )
         lib_path = None
         dlls_path = None
@@ -623,7 +626,7 @@ def inject_external_dependencies():
         # 4.2 获取第三方库site-packages路径
         site_packages_check = subprocess.run(
             python_cmd + ["-c", "import site; print('\\n'.join(site.getsitepackages()))"],
-            capture_output=True, text=True, timeout=5
+            capture_output=True, text=True, timeout=5, creationflags=CREATE_NO_WINDOW
         )
         
         if site_packages_check.returncode != 0 and not lib_path:
@@ -815,7 +818,7 @@ if __name__ == "__main__":
                 # 获取系统Python安装根目录
                 prefix_check = subprocess.run(
                     python_cmd + ["-c", "import sys; print(sys.prefix)"],
-                    capture_output=True, text=True, timeout=5
+                    capture_output=True, text=True, timeout=5, creationflags=CREATE_NO_WINDOW
                 )
                 if prefix_check.returncode == 0:
                     py_prefix = prefix_check.stdout.strip()

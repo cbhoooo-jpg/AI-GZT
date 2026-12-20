@@ -38,6 +38,9 @@ _ALLOWED_CMDS = {
 # 说明:括号不放进来 —— `python -c "print(1)"` 是合法验收写法，cmd 下括号本身不构成链式。
 _SHELL_META_RE = re.compile(r"[&|<>;\n\r^]")
 _CMD_TIMEOUT = 120
+# 【CFG-NO-CONSOLE-001】Windows 下子进程不创建控制台窗口（非 Windows 传 0）：
+# 父进程是无控制台的 GUI 时，shell=True 的 cmd.exe 会弹出黑框
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 _TAG_MAP = {
     "文件": "file", "file": "file",
@@ -236,7 +239,8 @@ def _run_cmd(cmd: str, cwd: str, timeout: int = 0) -> Dict[str, Any]:
     try:
         r = subprocess.run(cmd, shell=True, cwd=cwd,
                            timeout=(timeout or _CMD_TIMEOUT),
-                           capture_output=True, text=True, encoding="utf-8", errors="ignore")
+                           capture_output=True, text=True, encoding="utf-8", errors="ignore",
+                           creationflags=CREATE_NO_WINDOW)
         out = ((r.stdout or "") + (r.stderr or "")).strip()
         tail = out[-600:] if out else ""
         return {"ok": r.returncode == 0, "rc": r.returncode, "out": out[:20000],

@@ -280,7 +280,9 @@ data_dirs = [
     # 阶段 E（PACK-SLIM-001）:'bin'（ffmpeg 314MB）不再打包，改由前端按需下载到 EXE 同级 bin/；
     # 'gte-small-zh' 目录保留（config.json / tokenizer.json / vocab.txt 约 2MB 必须进包），
     # 仅权重 pytorch_model.bin 由下方「阶段 E 权重清理」段从 dist 中删除（--add-data 无法按文件名排除）。
-    'static', 'plugins', 'plugin_templates', 'tools', 'gte-small-zh',
+    # 【FIX-PLUGIN-SINGLE-001】'plugins' 不再打进 _internal（否则安装后 _internal\plugins 与 {app}\plugins 各一份）；
+    # 内置插件只由 setup.iss / setup_external.iss 从项目根 plugins 铺到 {app}\plugins。
+    'static', 'plugin_templates', 'tools', 'gte-small-zh',
     'AI-GZT-v2/dist'  # 新前端构建产物（打包后落点: _internal/AI-GZT-v2/dist，与 api_server.py 的 _WEBAPP_DIST_DIR 一致，否则安装版 /webapp 挂载失败导致白屏）
 ]
 

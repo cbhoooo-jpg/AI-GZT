@@ -12,6 +12,9 @@ import subprocess
 import tempfile
 from typing import Any, Dict, List
 
+# 【CFG-NO-CONSOLE-001】Windows 下子进程不创建控制台窗口（非 Windows 传 0）
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
 
 def _load_audit(pid: str) -> Dict[str, Any]:
     try:
@@ -137,7 +140,8 @@ def install_git(url: str, ref: str = "", subdir: str = "") -> str:
             cmd += ["--branch", str(ref).strip()]
         cmd += [u, tmp]
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=180, stdin=subprocess.DEVNULL)
+                           errors="replace", timeout=180, stdin=subprocess.DEVNULL,
+                           creationflags=CREATE_NO_WINDOW)
         if r.returncode != 0:
             return f"❌ git clone 失败: {(r.stderr or r.stdout or '')[-1500:]}"
         root = os.path.join(tmp, str(subdir).strip()) if str(subdir or "").strip() else tmp

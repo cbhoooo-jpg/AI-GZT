@@ -20,7 +20,6 @@
       <button class="box-button-wr90q" type="button" @click="goPage11()" :class="{ 'lc-nav-active': route.path === '/11' }">统计看板</button>
         <button class="box-button-0ihym" type="button" @click="goPage7()" :class="{ 'lc-nav-active': route.path === '/7' }">任务</button>
         <button class="box-button-zjopk" type="button" @click="goPage8()" :class="{ 'lc-nav-active': route.path === '/8' }">插件</button>
-        <button class="box-button-e327z" type="button" @click="goPage9()" :class="{ 'lc-nav-active': route.path === '/9' }">记忆</button>
         <button class="box-button-71sid" type="button" @click="goPage10()" :class="{ 'lc-nav-active': route.path === '/10' }">关于</button>
         <div class="box-div-2uaow">
           <p class="box-p-4xtqa">版本V2.0</p>
@@ -141,6 +140,23 @@
                     <span v-else class="box-attach-name">📄 {{ a.original_name || '文件' }}</span>
                     <button class="box-attach-del" type="button" @click="attachments.splice(i, 1)">×</button>
                   </div>
+                </div>
+                <!-- 记忆压缩状态卡：非模态、固定在输入区上方，压缩期间持续显示 -->
+                <div v-if="compactionBanner.visible"
+                     class="context-compaction-card"
+                     :class="'is-' + compactionBanner.phase">
+                  <span v-if="compactionBanner.phase === 'running'" class="context-compaction-spinner"></span>
+                  <span v-else class="context-compaction-mark">{{ compactionBanner.phase === 'done' ? '✓' : '⚠' }}</span>
+                  <div class="context-compaction-body">
+                    <div class="context-compaction-title">
+                      {{ compactionBanner.title }}
+                      <span v-if="compactionBanner.phase === 'running'">（已等待 {{ compactionBanner.elapsed }} 秒）</span>
+                    </div>
+                    <div class="context-compaction-detail">{{ compactionBanner.detail }}</div>
+                  </div>
+                  <button v-if="compactionBanner.phase !== 'running'"
+                          class="context-compaction-close" type="button"
+                          title="关闭提示" @click="hideCompactionBanner">×</button>
                 </div>
                 <div class="box-div-1qfcv">
                   <button class="box-button-3h58p" type="button" @click="handleScreenshot">截图</button>
@@ -355,6 +371,62 @@ async function loadPersonaName() {
 const taskActive = ref<boolean>(false)
 /** 中断请求进行中，防止重复点击；与发送按钮无关 */
 const stopping = ref<boolean>(false)
+/** 记忆压缩提示卡（非模态，位于输入区上方） */
+const compactionBanner = ref<{
+  visible: boolean
+  phase: 'running' | 'done' | 'failed'
+  title: string
+  detail: string
+  elapsed: number
+}>({ visible: false, phase: 'running', title: '', detail: '', elapsed: 0 })
+let compactionTimer: any = null
+let compactionHideTimer: any = null
+
+function _fmtCompactTokens(v: any): string {
+  const n = Number(v || 0)
+  return n > 0 ? n.toLocaleString('en-US') : '?'
+}
+
+function hideCompactionBanner() {
+  if (compactionTimer) { clearInterval(compactionTimer); compactionTimer = null }
+  if (compactionHideTimer) { clearTimeout(compactionHideTimer); compactionHideTimer = null }
+  compactionBanner.value.visible = false
+}
+
+function showCompactionRunning(msg: any) {
+  if (compactionHideTimer) { clearTimeout(compactionHideTimer); compactionHideTimer = null }
+  if (compactionTimer) clearInterval(compactionTimer)
+  compactionBanner.value = {
+    visible: true,
+    phase: 'running',
+    title: '正在压缩记忆',
+    detail: `上下文已达到压缩阈值：${_fmtCompactTokens(msg.before_tokens)} / ${_fmtCompactTokens(msg.threshold || msg.window)} tokens；压缩期间新消息会排队，请稍候。`,
+    elapsed: 0,
+  }
+  compactionTimer = setInterval(() => {
+    if (compactionBanner.value.phase === 'running') {
+      compactionBanner.value = { ...compactionBanner.value, elapsed: compactionBanner.value.elapsed + 1 }
+    }
+  }, 1000)
+}
+
+function showCompactionDone(msg: any) {
+  if (compactionTimer) { clearInterval(compactionTimer); compactionTimer = null }
+  if (compactionHideTimer) { clearTimeout(compactionHideTimer); compactionHideTimer = null }
+  const ok = msg.ok !== false
+  compactionBanner.value = {
+    visible: true,
+    phase: ok ? 'done' : 'failed',
+    title: ok ? '记忆压缩完成' : '记忆压缩失败',
+    detail: ok
+      ? `${_fmtCompactTokens(msg.before_tokens)} → ${_fmtCompactTokens(msg.after_tokens)} tokens，摘要已进入当前上下文，继续生成回复…`
+      : String(msg.content || '已保留原上下文，继续当前任务'),
+    elapsed: compactionBanner.value.elapsed,
+  }
+  if (ok) {
+    compactionHideTimer = setTimeout(() => { hideCompactionBanner() }, 5000)
+  }
+}
 
 /** 当前会话ID（同时作为消息持久化键:chat_<session_id>） */
 const sessionId = ref<string>('default')
@@ -677,6 +749,7 @@ async function handleChatSend() {
   const text = String(chatInput.value || '').trim()
   if (!text) return
   stopping.value = false
+  hideCompactionBanner()
   // 【T-1391·B】生成用户消息唯一键:随消息一起落盘，跨窗广播时作为幂等去重键。
   //  仅前端生成（后端不造 id）:自己发出的广播回来必命中同 id → 接收端直接跳过，不产生重复气泡。
   // 【批4·C1】全文件唯一生成点（静态核验 S8）:doSend 与中继事件分支一律只接收不生成。
@@ -754,6 +827,8 @@ function rollbackPending(clientMsgId: string, reason: string) {
 /** 共用执行体（批4·C1 抽出）:悬浮窗直发与「悬浮窗接中继事件」两条路径共用同一套逻辑。
  *  红线:clientMsgId 由调用方传入，本函数只接收不生成 —— 否则 C4 的同 id 替换会断链。 */
 async function doSend(text: string, attach: any[], clientMsgId: string, clearInput = true) {
+  // 新回合开始时清掉上一回合残留的压缩提示，避免旧提示盖住新状态。
+  hideCompactionBanner()
   // 【批4·C3】clearInput 区分两条调用路径:
   //  ① 悬浮窗用户自己发消息 → true（默认）:清空输入框与待发附件，与改前逐行等价；
   //  ② 悬浮窗收到主窗中继 → false:主窗投递的内容不得清掉本窗用户正在输入的草稿与已备附件。
@@ -866,10 +941,6 @@ function goPage7() {
 
 function goPage8() {
   router.push('/8')
-}
-
-function goPage9() {
-  router.push('/9')
 }
 
 function goPage10() {
@@ -1454,6 +1525,12 @@ function connectStatusSSE() {
         } else if (msg.type === 'task_state_changed') {
           // 任务状态变化：只刷新待确认入口，不再向消息流插卡
           refreshPendingTasks()
+        } else if (msg.type === 'context_compacting') {
+          showCompactionRunning(msg)
+          return
+        } else if (msg.type === 'context_compacted') {
+          showCompactionDone(msg)
+          return
         } else if (msg.type === 'ai_loop_detected') {
           // 后端检测到思考/回复退化重复：清掉本轮已流出的异常内容，避免把成千上万个重复字符留在气泡里。
           pendingThink = ''
@@ -1768,6 +1845,7 @@ onUnmounted(() => {
   // 清理 SSE 连接 + 看门狗 / 重连定时器 + 事件监听，避免内存泄漏
   stopWatchdog()
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
+  hideCompactionBanner()
   document.removeEventListener('visibilitychange', onVisibilityChange)
   window.removeEventListener('online', onNetworkOnline)
   // 【T-1389·A】移除窗口聚焦监听（与 onMounted 注册严格配对，防内存泄漏）
@@ -2926,6 +3004,89 @@ onUnmounted(() => {
   border-bottom-left-radius: 6px;
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
   font-size: 14px;
+}
+
+.context-compaction-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: auto;
+  margin: 0 0 8px;
+  padding: 9px 12px;
+  border: 1px solid #b9d3ff;
+  border-radius: 6px;
+  background-color: #f2f7ff;
+  color: #1f3a68;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.context-compaction-card.is-done {
+  border-color: #a7dfb4;
+  background-color: #f0fbf3;
+  color: #1d6b35;
+}
+
+.context-compaction-card.is-failed {
+  border-color: #f0b5b5;
+  background-color: #fff4f4;
+  color: #8a1f1f;
+}
+
+.context-compaction-spinner {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  border: 2px solid #c5d8ff;
+  border-top-color: #1668ff;
+  border-radius: 50%;
+  animation: context-compaction-spin 0.9s linear infinite;
+}
+
+.context-compaction-mark {
+  flex: 0 0 auto;
+  width: 16px;
+  margin-top: 1px;
+  text-align: center;
+  font-weight: 700;
+}
+
+.context-compaction-body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.context-compaction-title {
+  font-weight: 600;
+}
+
+.context-compaction-detail {
+  margin-top: 2px;
+  color: inherit;
+  opacity: 0.9;
+  word-break: break-word;
+}
+
+.context-compaction-close {
+  flex: 0 0 auto;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 18px;
+  line-height: 1;
+  padding: 0 2px;
+  opacity: 0.65;
+}
+
+.context-compaction-close:hover {
+  opacity: 1;
+}
+
+@keyframes context-compaction-spin {
+  to { transform: rotate(360deg); }
 }
 
 .box-button-3h58p {
