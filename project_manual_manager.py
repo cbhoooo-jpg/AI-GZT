@@ -244,7 +244,8 @@ def mask_js_comments_strings(code: str) -> str:
 class ProjectManualManager:
     def __init__(self):
         # 表格匹配正则（终极健壮版：完整匹配整个明细块+整行表格，100%无残留+无多余文件生成）
-        self.detail_table_pattern = re.compile(r"## 二、全项目文件明细清单(.*?)(?=\s*## |\Z)", re.DOTALL)
+        # T-176 修复：手册“二章”标题已改为「核心文件清单」，此处兼容新旧两种标题（与 :899 写法一致）
+        self.detail_table_pattern = re.compile(r"## 二、(?:核心文件清单|全项目文件明细清单)(.*?)(?=\s*## |\Z)", re.DOTALL)
         self.table_row_pattern = re.compile(r"^\|.*\|$", re.MULTILINE)
         # 新增：第一章节和第三章节匹配正则
         self.first_chapter_pattern = re.compile(r"## 一、项目核心信息(.*?)(?=\s*## |\Z)", re.DOTALL)
@@ -706,11 +707,11 @@ class ProjectManualManager:
                 ):
                     file_list.append(file_path)
             
-            print(f"✅ 解析到手册总文件列表：{file_list}")
+            print(f"[OK] 解析到手册总文件列表：{file_list}")
             return list(set(file_list))
         except Exception as e:
-            print(f"❌ 解析明细表格失败：{str(e)}")
-            return []            
+            print(f"[ERR] 解析明细表格失败：{str(e)}")
+            return []
     
     # 【2026-12-09】手册只详列重要文件，其余按目录汇总
     _MANUAL_BLOCK_DIRS = {"归档区", "任务过程文档", "node_modules", "dist", "build",

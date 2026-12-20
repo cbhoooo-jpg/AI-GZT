@@ -2692,13 +2692,14 @@ def _tool_parse_blocks(text: str) -> List[Dict[str, Any]]:
     if not blocks and "DSML" in str(text or ""):
         try:
             # 兼容真实输出里的空格:<｜｜DSML｜｜ invoke name="...">（实测 T-3538）
+            # 同时兼容当前 DeepSeek 输出的单竖线形式:<｜DSML｜ invoke name="...">。
             _inv = re.compile(
-                r'<\s*[｜|]{2}\s*DSML\s*[｜|]{2}\s*invoke\b[^>]*?name="([^"]+)"[^>]*>(.*?)'
-                r'</\s*[｜|]{2}\s*DSML\s*[｜|]{2}\s*invoke\s*>',
+                r'<\s*[｜|]+\s*DSML\s*[｜|]+\s*invoke\b[^>]*?name="([^"]+)"[^>]*>(.*?)'
+                r'</\s*[｜|]+\s*DSML\s*[｜|]+\s*invoke\s*>',
                 re.S | re.I)
             _par = re.compile(
-                r'<\s*[｜|]{2}\s*DSML\s*[｜|]{2}\s*parameter\b[^>]*?name="([^"]+)"[^>]*>(.*?)'
-                r'</\s*[｜|]{2}\s*DSML\s*[｜|]{2}\s*parameter\s*>',
+                r'<\s*[｜|]+\s*DSML\s*[｜|]+\s*parameter\b[^>]*?name="([^"]+)"[^>]*>(.*?)'
+                r'</\s*[｜|]+\s*DSML\s*[｜|]+\s*parameter\s*>',
                 re.S | re.I)
             for _m in _inv.finditer(str(text or "")):
                 _name = _m.group(1).strip()
@@ -2733,6 +2734,7 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
                            max_tokens: Optional[int] = None,
                            task_id: str = "", kind: str = "dev",
                            history_out: Optional[List[str]] = None,
+                           messages_out: Optional[List[dict]] = None,
                            project: str = "",
                            interrupt_out: Optional[List[str]] = None) -> str:
     """A1:次级工具执行循环（与主控 api_server /api/chat 同源同口径）
@@ -2765,6 +2767,8 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
     _head_txt = ""
     if conv and conv[0].get("role") == "system":
         _head_txt = str(conv.pop(0).get("content") or "")
+    # 只记录本次任务新增的真实消息；conv 中的历史来自账本，不能再次落盘造成翻倍。
+    _new_start = max(0, len(conv) - 1)
     _empty_rounds = 0  # 【2026-12-09】空正文轮次计数（只有思考、没有正文）
     _task_progress = False  # 【阶段二 P2】本轮是否通过 task_* 提交了进展
     for round_no in range(1, total + 1):
@@ -3089,6 +3093,25 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
                 "🛑【系统强制提示】工具调用轮次即将用完，仅剩1次回复机会。"
                 "下一轮禁止再出现任何工具调用标记，必须立即停止调用工具并直接输出当前任务的阶段性总结:"
                 "①已完成的内容与执行结果；②未完成的事项明确告知，顺延到下一轮任务中执行。")})
+    if messages_out is not None:
+        try:
+            _captured = [dict(m) for m in conv[_new_start:]]
+            _final_txt = (accumulated[-1] if accumulated else "").strip()
+            if _final_txt:
+                _last_ok = bool(
+                    _captured
+                    and _captured[-1].get("role") == "assistant"
+                    and str(_captured[-1].get("content") or "") == _final_txt
+                )
+                if not _last_ok and not (
+                    _captured
+                    and _captured[-1].get("role") == "assistant"
+                    and str(_captured[-1].get("content") or "") == str(cur or "")
+                ):
+                    _captured.append({"role": "assistant", "content": _final_txt})
+            messages_out.extend(_captured)
+        except Exception:
+            pass
     return (accumulated[-1] if accumulated else "").strip()
 
 
@@ -4168,15 +4191,16 @@ def _run_task_impl(task_id: str, forced_slot: Optional[int] = None) -> None:
         except Exception:
             pass
         dev_messages = _build_secondary_messages(dev_slot, _proj, dev_prompt)
-        # 记忆文件 1 轮 = 1 条（与主模型 latest_chat_history_{项目}.json 同构）:
-        #   content = f"用户问:主控输出（{人设名}）:{dev_prompt}\n回答:{累积正文+工具结果}"
-        #   累积片段由 _call_model_with_tools 通过 history_out 按轮填充（每轮 AI 正文 + "工具执行结果:…" 段）,
-        #   调用结束在这里一次性落盘;不再拆成 user/assistant 两条,也不再写 header 字段（重复根因一并切除）。
+        # 次级账本与主控 msg_ledger 同构：落盘真实 user/assistant/工具结果消息序列。
+        # messages_out 由 _call_model_with_tools 按本次任务新增消息填充；
+        # history_out 仅保留给旧格式回退使用。
         _history_parts: List[str] = []
         # 🔴【2026-10-24 中断检测】收集「次级模型任务中断」原因串（无工具且无@主控）。
         #   非空 → 收尾标记「已中止」，且不重复推送报警（_on_secondary_interrupt 已推送）。
         #   不传（旧调用）路径不受影响:默认 None，中断仍会被检测处置，只是不向外回报。
         _interrupts: List[str] = []
+        # 记录本次任务真实新增的消息序列（与 msg_ledger 主控口径一致）
+        _history_msgs: List[dict] = []
         # 【B3】验收 + 任务内自愈:验收失败带证据重试（最多 2 次），不惊动主控
         _verify_res: Dict[str, Any] = {}
         _max_rework = 2
@@ -4187,6 +4211,7 @@ def _run_task_impl(task_id: str, forced_slot: Optional[int] = None) -> None:
                                                     max_rounds=_slot_max_rounds(dev_slot),
                                                     task_id=task_id, kind="dev",
                                                     history_out=_history_parts,
+                                                    messages_out=_history_msgs,
                                                     # 【方案C·串台修复】透传项目名 → 内部 5 处推送通道键带项目维度
                                                     project=_proj,
                                                     # 🔴【2026-10-24】中断原因回传（空列表 = 未中断）
@@ -4262,13 +4287,21 @@ def _run_task_impl(task_id: str, forced_slot: Optional[int] = None) -> None:
         #   只作用于「本次落盘的 content」——剥离工具调用原文块 + 长内容(读文件/编辑/RAG/命令)压成摘要;
         #   当轮流式(ai_output_stream / ai_reasoning)不经过本函数 → 前端实时显示原样不受影响。
         #   当轮不剥离、只落盘剥离 → 完全符合用户口径。
-        _answer_text = "\n".join(
-            [_purify_secondary_text(_p) for _p in _history_parts if _p]
-        ) or _purify_secondary_text(str(dev_report or ""))
-        _append_secondary_msg(
-            dev_slot, _proj,
-            f"用户问:主控输出（{_mp}）:{dev_prompt}\n回答:{_answer_text}",
-        )
+        # 与主控一致：落盘真实消息序列，而不是把多轮 AI/工具结果拼成一条“回答”。
+        # 只有这样，下一位开发模型看到的历史才是 user/assistant/工具结果消息流，
+        # 不会再把历史中的工具调用骨架当作可模仿的回答格式。
+        if _history_msgs:
+            try:
+                _prev_msgs = _load_secondary_history(dev_slot, _proj)
+                _prev_digest = _load_secondary_digest(dev_slot, _proj)
+                _save_secondary_state(dev_slot, _proj, list(_prev_msgs) + list(_history_msgs), _prev_digest)
+            except Exception as _hist_e:
+                print(f"[Orchestrator] 次级真实消息历史保存失败，回退旧格式: {_hist_e}")
+                _answer_text = "\n".join([_purify_secondary_text(_p) for _p in _history_parts if _p]) or _purify_secondary_text(str(dev_report or ""))
+                _append_secondary_msg(dev_slot, _proj, f"用户问:主控输出（{_mp}）:{dev_prompt}\n回答:{_answer_text}")
+        else:
+            _answer_text = "\n".join([_purify_secondary_text(_p) for _p in _history_parts if _p]) or _purify_secondary_text(str(dev_report or ""))
+            _append_secondary_msg(dev_slot, _proj, f"用户问:主控输出（{_mp}）:{dev_prompt}\n回答:{_answer_text}")
         push_secondary_summary(meta.get("session_id", "default"),
                                f"#{task_id} 开发回报完成:{str(dev_report)[:120]}")
         # 开发回报原样推给开发自己的窗口（不加 [开发回报|任务 #x] 包装）

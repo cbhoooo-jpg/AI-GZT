@@ -74,7 +74,7 @@ data_dirs = [
 # 定义隐藏导入（项目本地模块 + 被exclude的第三方库依赖的标准库模块，不依赖PyInstaller自动扫描）
 hidden_imports = [
     # 项目本地模块，确保所有本地代码被正确打包
-    'memory_cache', 'rag_manager', 'api_server', 'llm_client',
+    'rag_manager', 'api_server', 'llm_client',
     'tool_template_manager', 'auto_sync_monitor', 'ai_browser',
     'screenshot_tool', 'qt_screenshot', 'project_manual_manager', 'scheduler_manager',
     'file_filter_config',   # 文件扫描噪音过滤统一配置模块（任务12新增，6处扫盘链路复用，显式声明确保打包收集）

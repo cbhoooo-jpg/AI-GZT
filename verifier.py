@@ -218,6 +218,18 @@ def _resolve(base_dir: str, rel: str) -> Optional[str]:
         return None
 
 
+def _kill_tree(pid: int) -> None:
+    """杀掉整个进程树（超时兜底）：Windows 用 taskkill /F /T /PID，其他平台 killpg。"""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                           capture_output=True, timeout=10,
+                           creationflags=CREATE_NO_WINDOW)
+        else:
+            import signal
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+    except Exception as e:
+        print(f"[verifier] 杀进程树失败 pid={pid}: {e}")
 def _run_cmd(cmd: str, cwd: str, timeout: int = 0) -> Dict[str, Any]:
     """执行一条验收命令（白名单 + 禁链式 + 超时）。
 
@@ -237,16 +249,25 @@ def _run_cmd(cmd: str, cwd: str, timeout: int = 0) -> Dict[str, Any]:
         return {"ok": None,
                 "detail": f"命令 `{first}` 不在验收白名单内（仅允许 python/pytest/git/node/npm/dir/type/findstr 等），未执行，记待人工"}
     try:
-        r = subprocess.run(cmd, shell=True, cwd=cwd,
-                           timeout=(timeout or _CMD_TIMEOUT),
-                           capture_output=True, text=True, encoding="utf-8", errors="ignore",
-                           creationflags=CREATE_NO_WINDOW)
-        out = ((r.stdout or "") + (r.stderr or "")).strip()
+        p = subprocess.Popen(cmd, shell=True, cwd=cwd,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, encoding="utf-8", errors="ignore",
+                             creationflags=CREATE_NO_WINDOW)
+        try:
+            out, err = p.communicate(timeout=(timeout or _CMD_TIMEOUT))
+        except subprocess.TimeoutExpired:
+            # 超时必须杀整棵进程树：subprocess.run 只杀直接子进程（.venv 启动器），
+            # 真 python 孙进程仍握着管道写端 → communicate() 等 EOF 等不到，超时形同虚设。
+            _kill_tree(p.pid)
+            try:
+                out, err = p.communicate(timeout=5)
+            except Exception:
+                out, err = "", ""
+            return {"ok": None, "detail": f"超时（>{timeout or _CMD_TIMEOUT}s），记待人工"}
+        out = ((out or "") + (err or "")).strip()
         tail = out[-600:] if out else ""
-        return {"ok": r.returncode == 0, "rc": r.returncode, "out": out[:20000],
-                "detail": (f"退出码 {r.returncode}" + (f"：{tail}" if tail else ""))}
-    except subprocess.TimeoutExpired:
-        return {"ok": None, "detail": f"超时（>{timeout or _CMD_TIMEOUT}s），记待人工"}
+        return {"ok": p.returncode == 0, "rc": p.returncode, "out": out[:20000],
+                "detail": (f"退出码 {p.returncode}" + (f"：{tail}" if tail else ""))}
     except Exception as e:
         return {"ok": False, "detail": f"执行异常:{str(e)[:200]}"}
 

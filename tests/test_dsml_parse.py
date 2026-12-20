@@ -58,6 +58,15 @@ def main():
               '</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>')
     sb = om._tool_parse_blocks(spaced)
     check("带空格的真实格式可解析", len(sb) == 1 and sb[0]["name"] == "safe_file_editor", sb)
+
+    # 当前线上格式：单竖线 <｜DSML｜ invoke ...>
+    single = ('<｜DSML｜ calls>\n<｜DSML｜ invoke name="run_checks">\n'
+              '<｜DSML｜ parameter name="expr" string="true">true</｜DSML｜ parameter>\n'
+              '</｜DSML｜ invoke>\n</｜DSML｜ calls>')
+    nb2 = om._tool_parse_blocks(single)
+    check("单竖线原生格式可解析", len(nb2) == 1 and nb2[0]["name"] == "run_checks", nb2)
+    import tool_protocol_guard as tpg
+    check("单竖线原生格式可被协议守卫识别", bool(tpg.detect_native_tool_call(single)))
     print(f"\n合计 PASS={ok} FAIL={fail}")
     return 0 if fail == 0 else 1
 

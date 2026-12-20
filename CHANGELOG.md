@@ -18,6 +18,13 @@
 - **logs/tool_outputs 上限**:`logs/` 与 `tool_outputs/` 目录增加容量上限与自动清理，防止无限增长
 - **版本号 2.0**:版本号统一升级为 2.0，标签版本与安装包保持一致
 
+### 模块拆解与稳定性修复（2026-12-20）
+
+- **模块拆解**:`api_server.py` 按 10 个模块拆分（api_core / api_chat / api_orch / api_models / api_tools / api_plugins / api_files / api_memory / api_scheduling / api_backup），拆解时 161 条路由全量归位，基线见 `tests/route_baseline.json`（现基线 145 条）
+- **memory_cache 下线**:删除 `memory_cache.py` 源文件，全仓无 `import memory_cache` 残留
+- **派单窗拖动**:卡死根因是 `startSystemMove()` 在 Windows 上进入系统模态循环、阻塞 Qt 主线程，已删掉该路径；另在隐藏路径统一补 `_dw_drag_ungrab()`，防止窗口隐藏时鼠标抓取未释放
+- **EOFError 保护**:`main.py` 的 `input()` 补 `try/except EOFError`，`verifier._run_cmd` 超时改为杀进程树，避免子进程挂死
+
 ### 插件体系第一阶段（2026-12-16）
 
 - 插件清单 v2：支持 `api_version` / `runtime` / `capabilities` / `compatibility` / `source`，旧清单兼容
@@ -44,6 +51,9 @@
 - **模型上下文窗口**: 9 个模型槽位新增 `context_window_tokens`，主控/次级/压缩器优先读取槽位窗口，缺省回退全局窗口；模型配置页增加上下文窗口输入。
 - **前缀诊断**: `cache_prefix_diag` 增加第一条和第二条消息独立 hash；主控 token 压缩事件增加明确 event 标记。
 - **记忆压缩进度提示**: 主控压缩前后推送 SSE 状态事件；输入区上方显示非模态卡片，包含阈值、压缩前后 token、等待秒数和排队提示，压缩完成后自动收起。
+- **基础工具不再阻塞事件循环**: 主控基础工具分发改为 `asyncio.to_thread`，避免 `run_checks` / verifier 等同步命令长时间占用事件循环导致整个工作台卡死；子进程数量正常时优先检查工具同步执行路径。
+- **次级历史对齐主控**: 开发任务历史改为保存真实 user/assistant/工具结果消息序列（`messages_out`），不再把多轮 AI 与工具调用骨架拼成一条 `用户问/回答`；开发账本按真实消息流参与压缩，降低模拟工具结果与超长单条历史问题。
+- **DSML 单竖线协议识别**: `tool_protocol_guard` 与次级 DSML 兜底解析兼容 `<｜DSML｜ invoke ...>` 单竖线格式；主控/次级原生工具调用都会触发重发提醒，避免原始 DSML 直接留在聊天中。
 - **主控用量采集修复**: 不再在 `finish_reason=stop` 时提前结束流读取，等待提供方在尾部补发的 usage chunk；修复主控槽位在统计看板中完全消失、缓存命中无法显示的问题。
 - **统一备份**:`.ai_backup/` 内容寻址快照 + 操作记录 + 默认开启的影子 Git；备份页支持恢复、删除、清理 30 天前、立即 Git 快照；旧 `/api/backup/*` 接口与旧备份列表/恢复逻辑退役
 - **定时任务**:到点任务进入主控当前会话队列，多个任务合并执行；结果写入 `定时任务报告/`，执行报告页支持今天/本周/本月/指定日期筛选、删除与清理 30 天前；程序关闭期间不执行

@@ -1,0 +1,930 @@
+{
+ "meta": {
+  "source": "api_server.py",
+  "source_lines": 11216,
+  "source_sha1_12": "18947ff301c7",
+  "generated_at": "2026-12-20",
+  "total": 145,
+  "by_method": {
+   "DELETE": 2,
+   "GET": 68,
+   "POST": 74,
+   "PUT": 1
+  },
+  "domains": {
+   "plugin": 23,
+   "memory": 1,
+   "backup2": 13,
+   "file": 13,
+   "orch": 11,
+   "scheduler": 9,
+   "chat": 8,
+   "config": 7,
+   "models": 5,
+   "mcp": 4,
+   "project": 4,
+   "task": 4,
+   "bg_task": 3,
+   "isolation": 3,
+   "project-manual": 3,
+   "rag": 3,
+   "recipes": 3,
+   "tools": 3,
+   "(non-api)docs": 2,
+   "(non-api)v1": 2,
+   "ctx": 2,
+   "log": 2,
+   "prompt": 2,
+   "utils": 2,
+   "(non-api)": 1,
+   "(non-api)chat": 1,
+   "(non-api)logo.png": 1,
+   "asr": 1,
+   "browser": 1,
+   "diag": 1,
+   "digest": 1,
+   "health": 1,
+   "local_models": 1,
+   "repo": 1,
+   "screenshot": 1,
+   "v1": 1,
+   "version": 1
+  },
+  "duplicates": [
+   "GET /api/plugin/external"
+  ],
+  "note": "FastAPI @app.<method> 装饰器静态解析；重复注册按现状保留（后注册者不生效）"
+ },
+ "routes": [
+  {
+   "method": "GET",
+   "path": "/logo.png",
+   "handler": "get_logo",
+   "line": 1386
+  },
+  {
+   "method": "GET",
+   "path": "/",
+   "handler": "root_redirect",
+   "line": 1391
+  },
+  {
+   "method": "GET",
+   "path": "/chat",
+   "handler": "redirect_chat",
+   "line": 1395
+  },
+  {
+   "method": "GET",
+   "path": "/v1/models",
+   "handler": "get_models",
+   "line": 1424
+  },
+  {
+   "method": "POST",
+   "path": "/api/chat",
+   "handler": "chat",
+   "line": 2843
+  },
+  {
+   "method": "GET",
+   "path": "/api/chat/stream/{session_id}",
+   "handler": "chat_stream",
+   "line": 5932
+  },
+  {
+   "method": "GET",
+   "path": "/api/chat/last_output/{session_id}",
+   "handler": "get_last_output",
+   "line": 6102
+  },
+  {
+   "method": "POST",
+   "path": "/api/chat/relay_input",
+   "handler": "relay_chat_input",
+   "line": 6219
+  },
+  {
+   "method": "POST",
+   "path": "/api/chat/history/save",
+   "handler": "save_chat_history",
+   "line": 6237
+  },
+  {
+   "method": "GET",
+   "path": "/api/chat/history/load",
+   "handler": "load_chat_history",
+   "line": 6294
+  },
+  {
+   "method": "POST",
+   "path": "/api/chat/stop",
+   "handler": "stop_chat",
+   "line": 6311
+  },
+  {
+   "method": "POST",
+   "path": "/api/chat/upload_file",
+   "handler": "upload_chat_file",
+   "line": 6317
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/common/upload",
+   "handler": "common_upload",
+   "line": 6467
+  },
+  {
+   "method": "GET",
+   "path": "/api/file/change/sse",
+   "handler": "file_change_sse",
+   "line": 6550
+  },
+  {
+   "method": "POST",
+   "path": "/api/task/submit",
+   "handler": "submit_task",
+   "line": 6593
+  },
+  {
+   "method": "GET",
+   "path": "/api/task/detail",
+   "handler": "api_task_detail",
+   "line": 6765
+  },
+  {
+   "method": "POST",
+   "path": "/api/task/close",
+   "handler": "api_task_close",
+   "line": 6814
+  },
+  {
+   "method": "GET",
+   "path": "/api/task/status",
+   "handler": "get_task_status",
+   "line": 6919
+  },
+  {
+   "method": "POST",
+   "path": "/api/orch/submit",
+   "handler": "orch_submit",
+   "line": 6935
+  },
+  {
+   "method": "GET",
+   "path": "/api/orch/query",
+   "handler": "orch_query",
+   "line": 6951
+  },
+  {
+   "method": "GET",
+   "path": "/api/orch/list",
+   "handler": "orch_list",
+   "line": 6966
+  },
+  {
+   "method": "POST",
+   "path": "/api/orch/abort",
+   "handler": "orch_abort",
+   "line": 6977
+  },
+  {
+   "method": "GET",
+   "path": "/api/orch/metrics",
+   "handler": "orch_metrics_api",
+   "line": 6997
+  },
+  {
+   "method": "GET",
+   "path": "/api/health",
+   "handler": "api_health",
+   "line": 7046
+  },
+  {
+   "method": "GET",
+   "path": "/api/version",
+   "handler": "api_version",
+   "line": 7084
+  },
+  {
+   "method": "GET",
+   "path": "/api/diag/threads",
+   "handler": "diag_threads",
+   "line": 7098
+  },
+  {
+   "method": "POST",
+   "path": "/api/orch/stats/reset",
+   "handler": "reset_orch_stats",
+   "line": 7115
+  },
+  {
+   "method": "POST",
+   "path": "/api/ctx/compact",
+   "handler": "manual_compact",
+   "line": 7127
+  },
+  {
+   "method": "POST",
+   "path": "/api/ctx/compact_sub",
+   "handler": "manual_compact_sub",
+   "line": 7154
+  },
+  {
+   "method": "GET",
+   "path": "/api/orch/interactions",
+   "handler": "get_interactions",
+   "line": 7185
+  },
+  {
+   "method": "GET",
+   "path": "/api/orch/usage",
+   "handler": "orch_usage",
+   "line": 7195
+  },
+  {
+   "method": "GET",
+   "path": "/api/orch/running",
+   "handler": "orch_running",
+   "line": 7218
+  },
+  {
+   "method": "GET",
+   "path": "/api/orch/roles",
+   "handler": "orch_roles",
+   "line": 7229
+  },
+  {
+   "method": "GET",
+   "path": "/api/orch/secondary_history",
+   "handler": "orch_secondary_history",
+   "line": 7239
+  },
+  {
+   "method": "GET",
+   "path": "/api/bg_task/list",
+   "handler": "bg_task_list",
+   "line": 7253
+  },
+  {
+   "method": "POST",
+   "path": "/api/bg_task/cancel",
+   "handler": "bg_task_cancel",
+   "line": 7260
+  },
+  {
+   "method": "GET",
+   "path": "/api/bg_task/logs",
+   "handler": "bg_task_logs",
+   "line": 7275
+  },
+  {
+   "method": "POST",
+   "path": "/v1/chat/completions",
+   "handler": "chat_completions",
+   "line": 7285
+  },
+  {
+   "method": "GET",
+   "path": "/api/file/list",
+   "handler": "get_file_list",
+   "line": 7303
+  },
+  {
+   "method": "GET",
+   "path": "/api/isolation/list",
+   "handler": "get_isolation_list",
+   "line": 7394
+  },
+  {
+   "method": "POST",
+   "path": "/api/isolation/add",
+   "handler": "add_isolation",
+   "line": 7402
+  },
+  {
+   "method": "POST",
+   "path": "/api/isolation/remove",
+   "handler": "remove_isolation",
+   "line": 7425
+  },
+  {
+   "method": "GET",
+   "path": "/api/file/read",
+   "handler": "read_file",
+   "line": 7439
+  },
+  {
+   "method": "GET",
+   "path": "/api/file/preview",
+   "handler": "preview_file",
+   "line": 7472
+  },
+  {
+   "method": "GET",
+   "path": "/api/file/open_external",
+   "handler": "open_file_external",
+   "line": 7499
+  },
+  {
+   "method": "GET",
+   "path": "/api/file/open_repository",
+   "handler": "open_repository_folder",
+   "line": 7555
+  },
+  {
+   "method": "GET",
+   "path": "/docs/user_guide",
+   "handler": "view_user_guide",
+   "line": 7576
+  },
+  {
+   "method": "GET",
+   "path": "/docs/third_party_licenses",
+   "handler": "view_third_party_licenses",
+   "line": 7628
+  },
+  {
+   "method": "GET",
+   "path": "/api/file/hex_read",
+   "handler": "read_file_hex",
+   "line": 7680
+  },
+  {
+   "method": "POST",
+   "path": "/api/file/write",
+   "handler": "write_file",
+   "line": 7732
+  },
+  {
+   "method": "POST",
+   "path": "/api/file/create",
+   "handler": "create_file",
+   "line": 7787
+  },
+  {
+   "method": "POST",
+   "path": "/api/file/delete",
+   "handler": "delete_file",
+   "line": 7843
+  },
+  {
+   "method": "POST",
+   "path": "/api/file/rename",
+   "handler": "rename_file",
+   "line": 7896
+  },
+  {
+   "method": "POST",
+   "path": "/api/file/copy",
+   "handler": "copy_file",
+   "line": 7965
+  },
+  {
+   "method": "POST",
+   "path": "/api/file/edit",
+   "handler": "edit_file",
+   "line": 8036
+  },
+  {
+   "method": "GET",
+   "path": "/api/config/get",
+   "handler": "get_config",
+   "line": 8069
+  },
+  {
+   "method": "GET",
+   "path": "/api/local_models/status",
+   "handler": "get_model_status",
+   "line": 8079
+  },
+  {
+   "method": "POST",
+   "path": "/api/config/set",
+   "handler": "set_config",
+   "line": 8096
+  },
+  {
+   "method": "POST",
+   "path": "/api/asr/model",
+   "handler": "asr_model_action",
+   "line": 8157
+  },
+  {
+   "method": "GET",
+   "path": "/api/tools/status",
+   "handler": "tools_status",
+   "line": 8316
+  },
+  {
+   "method": "POST",
+   "path": "/api/tools/download",
+   "handler": "tools_download",
+   "line": 8354
+  },
+  {
+   "method": "POST",
+   "path": "/api/config/repository/set",
+   "handler": "set_repository_path",
+   "line": 8399
+  },
+  {
+   "method": "POST",
+   "path": "/api/config/forbidden/add",
+   "handler": "add_forbidden_path",
+   "line": 8449
+  },
+  {
+   "method": "POST",
+   "path": "/api/config/forbidden/delete",
+   "handler": "delete_forbidden_path",
+   "line": 8476
+  },
+  {
+   "method": "GET",
+   "path": "/api/models/list",
+   "handler": "list_models",
+   "line": 8526
+  },
+  {
+   "method": "GET",
+   "path": "/api/models/get",
+   "handler": "get_model",
+   "line": 8542
+  },
+  {
+   "method": "POST",
+   "path": "/api/models/save",
+   "handler": "save_model",
+   "line": 8558
+  },
+  {
+   "method": "GET",
+   "path": "/api/mcp/servers",
+   "handler": "mcp_servers_get",
+   "line": 8617
+  },
+  {
+   "method": "POST",
+   "path": "/api/mcp/servers",
+   "handler": "mcp_servers_save",
+   "line": 8626
+  },
+  {
+   "method": "GET",
+   "path": "/api/mcp/servers_detail",
+   "handler": "mcp_servers_detail",
+   "line": 8638
+  },
+  {
+   "method": "POST",
+   "path": "/api/mcp/test",
+   "handler": "mcp_test",
+   "line": 8667
+  },
+  {
+   "method": "GET",
+   "path": "/api/recipes/list",
+   "handler": "recipes_list",
+   "line": 8677
+  },
+  {
+   "method": "POST",
+   "path": "/api/recipes/enable",
+   "handler": "recipes_enable",
+   "line": 8686
+  },
+  {
+   "method": "POST",
+   "path": "/api/recipes/delete",
+   "handler": "recipes_delete",
+   "line": 8696
+  },
+  {
+   "method": "GET",
+   "path": "/api/tools/list",
+   "handler": "list_tools",
+   "line": 8708
+  },
+  {
+   "method": "GET",
+   "path": "/api/models/roles",
+   "handler": "list_model_roles",
+   "line": 8720
+  },
+  {
+   "method": "POST",
+   "path": "/api/models/verify",
+   "handler": "verify_model",
+   "line": 8737
+  },
+  {
+   "method": "GET",
+   "path": "/api/memory/env_check",
+   "handler": "check_vector_env",
+   "line": 8827
+  },
+  {
+   "method": "GET",
+   "path": "/api/rag/build",
+   "handler": "build_rag_index",
+   "line": 9272
+  },
+  {
+   "method": "GET",
+   "path": "/api/rag/build/status",
+   "handler": "get_rag_build_status",
+   "line": 9297
+  },
+  {
+   "method": "POST",
+   "path": "/api/rag/build/project",
+   "handler": "build_rag_index_for_project",
+   "line": 9307
+  },
+  {
+   "method": "GET",
+   "path": "/api/repo/backup",
+   "handler": "repo_backup",
+   "line": 9342
+  },
+  {
+   "method": "GET",
+   "path": "/api/config/system_prompt",
+   "handler": "get_system_prompt",
+   "line": 9348
+  },
+  {
+   "method": "POST",
+   "path": "/api/config/system_prompt",
+   "handler": "update_system_prompt",
+   "line": 9355
+  },
+  {
+   "method": "GET",
+   "path": "/api/prompt/templates",
+   "handler": "get_prompt_templates",
+   "line": 9422
+  },
+  {
+   "method": "POST",
+   "path": "/api/prompt/save",
+   "handler": "save_prompt_template",
+   "line": 9428
+  },
+  {
+   "method": "POST",
+   "path": "/api/plugin/install_git",
+   "handler": "install_git_plugin",
+   "line": 9557
+  },
+  {
+   "method": "POST",
+   "path": "/api/plugin/audit",
+   "handler": "audit_plugin",
+   "line": 9569
+  },
+  {
+   "method": "POST",
+   "path": "/api/plugin/inspect",
+   "handler": "inspect_plugin",
+   "line": 9586
+  },
+  {
+   "method": "GET",
+   "path": "/api/plugin/list",
+   "handler": "get_plugin_list",
+   "line": 9596
+  },
+  {
+   "method": "GET",
+   "path": "/api/plugin/envs",
+   "handler": "get_plugin_envs",
+   "line": 9642
+  },
+  {
+   "method": "GET",
+   "path": "/api/plugin/external",
+   "handler": "get_external_manager",
+   "line": 9653
+  },
+  {
+   "method": "GET",
+   "path": "/api/plugin/external",
+   "handler": "get_external_manager",
+   "line": 9656
+  },
+  {
+   "method": "POST",
+   "path": "/api/plugin/external/register",
+   "handler": "register_external_manager",
+   "line": 9666
+  },
+  {
+   "method": "POST",
+   "path": "/api/plugin/install",
+   "handler": "install_plugin",
+   "line": 9677
+  },
+  {
+   "method": "GET",
+   "path": "/api/plugin/market/list",
+   "handler": "get_market_plugin_list",
+   "line": 9730
+  },
+  {
+   "method": "POST",
+   "path": "/api/plugin/market/install",
+   "handler": "install_market_plugin",
+   "line": 9947
+  },
+  {
+   "method": "POST",
+   "path": "/api/plugin/install/local",
+   "handler": "install_local_plugin",
+   "line": 9963
+  },
+  {
+   "method": "POST",
+   "path": "/api/plugin/install/folder",
+   "handler": "install_plugin_folder",
+   "line": 10027
+  },
+  {
+   "method": "POST",
+   "path": "/api/plugin/uninstall",
+   "handler": "uninstall_plugin",
+   "line": 10062
+  },
+  {
+   "method": "POST",
+   "path": "/api/plugin/enable",
+   "handler": "enable_plugin",
+   "line": 10085
+  },
+  {
+   "method": "POST",
+   "path": "/api/plugin/disable",
+   "handler": "disable_plugin",
+   "line": 10106
+  },
+  {
+   "method": "GET",
+   "path": "/api/plugin/config",
+   "handler": "get_plugin_config",
+   "line": 10113
+  },
+  {
+   "method": "POST",
+   "path": "/api/plugin/config/save",
+   "handler": "save_plugin_config",
+   "line": 10146
+  },
+  {
+   "method": "POST",
+   "path": "/api/plugin/test",
+   "handler": "test_plugin_connection",
+   "line": 10178
+  },
+  {
+   "method": "POST",
+   "path": "/api/plugin/action",
+   "handler": "execute_plugin_action",
+   "line": 10220
+  },
+  {
+   "method": "GET",
+   "path": "/api/plugin/templates",
+   "handler": "get_plugin_templates",
+   "line": 10271
+  },
+  {
+   "method": "POST",
+   "path": "/api/plugin/preview",
+   "handler": "preview_plugin",
+   "line": 10289
+  },
+  {
+   "method": "POST",
+   "path": "/api/plugin/generate",
+   "handler": "generate_plugin",
+   "line": 10315
+  },
+  {
+   "method": "POST",
+   "path": "/api/browser/open",
+   "handler": "open_browser",
+   "line": 10338
+  },
+  {
+   "method": "GET",
+   "path": "/api/scheduler/reports",
+   "handler": "scheduler_reports",
+   "line": 10346
+  },
+  {
+   "method": "POST",
+   "path": "/api/scheduler/reports/cleanup",
+   "handler": "scheduler_reports_cleanup",
+   "line": 10355
+  },
+  {
+   "method": "GET",
+   "path": "/api/scheduler/reports/{filename}",
+   "handler": "scheduler_report_detail",
+   "line": 10365
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/scheduler/reports/{filename}",
+   "handler": "scheduler_report_delete",
+   "line": 10374
+  },
+  {
+   "method": "GET",
+   "path": "/api/scheduler/tasks",
+   "handler": "get_scheduler_tasks",
+   "line": 10384
+  },
+  {
+   "method": "POST",
+   "path": "/api/scheduler/tasks",
+   "handler": "create_scheduler_task",
+   "line": 10389
+  },
+  {
+   "method": "PUT",
+   "path": "/api/scheduler/tasks/{task_id}",
+   "handler": "update_scheduler_task",
+   "line": 10397
+  },
+  {
+   "method": "POST",
+   "path": "/api/scheduler/tasks/{task_id}/cancel",
+   "handler": "cancel_scheduler_task",
+   "line": 10407
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/scheduler/tasks/{task_id}",
+   "handler": "delete_scheduler_task",
+   "line": 10416
+  },
+  {
+   "method": "GET",
+   "path": "/api/project/list",
+   "handler": "get_project_list",
+   "line": 10426
+  },
+  {
+   "method": "GET",
+   "path": "/api/project/current",
+   "handler": "get_current_project",
+   "line": 10449
+  },
+  {
+   "method": "POST",
+   "path": "/api/project/switch",
+   "handler": "switch_project",
+   "line": 10465
+  },
+  {
+   "method": "POST",
+   "path": "/api/project/delete",
+   "handler": "delete_project",
+   "line": 10505
+  },
+  {
+   "method": "POST",
+   "path": "/api/project-manual/create",
+   "handler": "create_project_manual",
+   "line": 10568
+  },
+  {
+   "method": "POST",
+   "path": "/api/project-manual/sync-detail",
+   "handler": "sync_manual_detail",
+   "line": 10584
+  },
+  {
+   "method": "GET",
+   "path": "/api/project-manual/backup-list",
+   "handler": "get_manual_backup_list",
+   "line": 10607
+  },
+  {
+   "method": "POST",
+   "path": "/api/screenshot/trigger",
+   "handler": "trigger_screenshot",
+   "line": 10612
+  },
+  {
+   "method": "GET",
+   "path": "/api/backup2/projects",
+   "handler": "backup2_projects",
+   "line": 10665
+  },
+  {
+   "method": "GET",
+   "path": "/api/backup2/list",
+   "handler": "backup2_list",
+   "line": 10674
+  },
+  {
+   "method": "POST",
+   "path": "/api/backup2/restore",
+   "handler": "backup2_restore",
+   "line": 10683
+  },
+  {
+   "method": "POST",
+   "path": "/api/backup2/delete",
+   "handler": "backup2_delete",
+   "line": 10692
+  },
+  {
+   "method": "POST",
+   "path": "/api/backup2/cleanup",
+   "handler": "backup2_cleanup",
+   "line": 10701
+  },
+  {
+   "method": "POST",
+   "path": "/api/backup2/git_commit",
+   "handler": "backup2_git_commit",
+   "line": 10711
+  },
+  {
+   "method": "GET",
+   "path": "/api/backup2/git_status",
+   "handler": "backup2_git_status",
+   "line": 10722
+  },
+  {
+   "method": "GET",
+   "path": "/api/backup2/overview",
+   "handler": "backup2_overview",
+   "line": 10733
+  },
+  {
+   "method": "POST",
+   "path": "/api/backup2/tag",
+   "handler": "backup2_tag",
+   "line": 10743
+  },
+  {
+   "method": "GET",
+   "path": "/api/backup2/tags",
+   "handler": "backup2_tags",
+   "line": 10759
+  },
+  {
+   "method": "POST",
+   "path": "/api/backup2/tag_delete",
+   "handler": "backup2_tag_delete",
+   "line": 10770
+  },
+  {
+   "method": "POST",
+   "path": "/api/backup2/restore_project",
+   "handler": "backup2_restore_project",
+   "line": 10782
+  },
+  {
+   "method": "POST",
+   "path": "/api/backup2/clean_project",
+   "handler": "backup2_clean_project",
+   "line": 10796
+  },
+  {
+   "method": "GET",
+   "path": "/api/log/list",
+   "handler": "get_operation_log",
+   "line": 10807
+  },
+  {
+   "method": "POST",
+   "path": "/api/log/clear",
+   "handler": "clear_operation_log",
+   "line": 10915
+  },
+  {
+   "method": "POST",
+   "path": "/api/utils/chinese_to_pinyin",
+   "handler": "chinese_to_pinyin",
+   "line": 10930
+  },
+  {
+   "method": "POST",
+   "path": "/api/utils/select_path",
+   "handler": "select_path",
+   "line": 11017
+  },
+  {
+   "method": "GET",
+   "path": "/api/digest/status",
+   "handler": "digest_status",
+   "line": 11029
+  }
+ ]
+}

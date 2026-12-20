@@ -56,7 +56,9 @@
         "inject_project_files": false,
         "ledger": true,
         "ledger_max_chars": 400000,
-        "context_window_tokens": 1000000
+        "context_window_tokens": 1000000,
+        "show_timestamp_in_context": true,
+        "recall_trigger_rounds": 2
     },
     "llm": {
         "stream_stall_sec": 180

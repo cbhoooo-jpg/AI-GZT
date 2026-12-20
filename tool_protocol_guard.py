@@ -27,7 +27,9 @@ def _strip_code(text: str) -> str:
 
 
 _PATTERNS = [
-    ("dsml", re.compile(r"<\s*[｜|]{2}\s*DSML\s*[｜|]{2}\s*invoke\b", re.I)),
+    # 兼容两种真实输出：<｜DSML｜ invoke ...>（单竖线）和
+    # <｜｜DSML｜｜ invoke ...>（双竖线/旧格式）；两者都是同一原生协议。
+    ("dsml", re.compile(r"<\s*[｜|]+\s*DSML\s*[｜|]+\s*invoke\b", re.I)),
     ("openai_tool_calls", re.compile(r'"tool_calls"\s*:\s*\[', re.I)),
     ("openai_function_call", re.compile(r'"function_call"\s*:\s*\{', re.I)),
     ("qwen_tool_call", re.compile(r"<\s*tool_call\s*>", re.I)),

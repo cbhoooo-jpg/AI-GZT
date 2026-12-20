@@ -361,7 +361,10 @@ def handle_exception(exc_type, exc_value, exc_traceback):
         print(f"✅ 错误日志已保存到: {log_path}")
     except:
         pass
-    input("按回车键退出...")
+    try:
+        input("按回车键退出...")
+    except EOFError:
+        pass
 
 sys.excepthook = handle_exception
 
@@ -483,7 +486,6 @@ TRAIN_SAMPLE_FILE = os.path.join(_BASE_DIR, "train_data.txt")
 
 # 提前声明全局导出变量，解决api_server导入失败问题
 llm = None
-memory_cache = None
 rag_manager = None
 download_manager = None
 browser_window = None
@@ -964,9 +966,6 @@ if __name__ == "__main__":
         from sentence_transformers import evaluation
         print("🔍 sentence_transformers.evaluation导入成功，开始导入主SentenceTransformer类...")
         import sentence_transformers
-        print("🔍 sentence_transformers导入成功，开始导入memory_cache...")
-        import memory_cache
-        memory_cache.SentenceTransformer = sentence_transformers.SentenceTransformer
         
         print("🔍 开始导入rag_manager...")
         import rag_manager
@@ -979,13 +978,8 @@ if __name__ == "__main__":
         import traceback
         traceback.print_exc()
     
-    # 延迟导入MemoryCache，确保依赖注入在导入前完成
-    from memory_cache import MemoryCache
-    
-    print("✅ [调试5/8] 开始初始化向量记忆缓存")
-    # 初始化记忆缓存和LoRA更新器
-    memory_cache = MemoryCache()
-    print("✅ [调试6/8] 向量记忆缓存初始化完成")
+    print("✅ [调试5/8] 向量记忆缓存已下线（上下文改用账本模式），跳过初始化")
+    print("✅ [调试6/8] 向量记忆缓存已下线")
     # 加载所有已安装插件
     from tool_template_manager import ToolTemplateManager
     ToolTemplateManager.load_plugins()
@@ -1325,18 +1319,44 @@ if __name__ == "__main__":
                 _dw_drag_origin = None
                 _dw_drag_active = False
                 _DW_DRAG_THRESHOLD = 6   # 起拖像素阈值（防点击误触）
-                _dw_system_move = False
+                # 【T-189】拖动体验加固：grabMouse 防事件中断 + 16ms 节流防重绘过载
+                _dw_mouse_grabbed = False
+                _dw_last_move_ts = 0.0
+                _dw_last_dx = 0
+                _dw_last_dy = 0
 
-                def _dw_try_system_move(self):
-                    """优先使用 Qt 原生系统拖动，避免在 WebEngine 事件里频繁 move 造成重入。"""
+                def _dw_drag_grab(self):
+                    """【T-189】进入拖动后抓住鼠标：窗口 move 滞后时鼠标跑到窗外也不丢事件。"""
                     try:
-                        _wh = dispatch_window.windowHandle()
-                        if _wh is not None and _wh.startSystemMove():
-                            self._dw_system_move = True
-                            return True
+                        if not self._dw_mouse_grabbed:
+                            self.grabMouse()
+                            self._dw_mouse_grabbed = True
                     except Exception:
                         pass
-                    return False
+
+                def _dw_drag_ungrab(self):
+                    """【T-189】松手释放鼠标抓取（未抓过则无动作）。"""
+                    try:
+                        if self._dw_mouse_grabbed:
+                            self.releaseMouse()
+                    except Exception:
+                        pass
+                    self._dw_mouse_grabbed = False
+
+                def _dw_move_window(self, dx, dy, force=False):
+                    """【T-189】节流移动窗口（16ms 一帧）；force=True 用于松手补最后一帧。"""
+                    self._dw_last_dx = dx
+                    self._dw_last_dy = dy
+                    try:
+                        import time as _t_dw
+                        _now = _t_dw.monotonic()
+                        if not force and (self._dw_last_move_ts > 0) and (_now - self._dw_last_move_ts) < 0.016:
+                            return
+                        self._dw_last_move_ts = _now
+                        dispatch_window.move(self._dw_drag_origin.x() + dx,
+                                             self._dw_drag_origin.y() + dy)
+                    except Exception:
+                        pass
 
                 def mousePressEvent(self, event):
                     """【FLOAT-012】左键按下:记录起点，不拦截（仍转 renderer 保证网页可正常点击）。"""
@@ -1346,7 +1366,6 @@ if __name__ == "__main__":
                             self._dw_drag_start = event.globalPosition().toPoint()
                             self._dw_drag_origin = dispatch_window.pos()
                             self._dw_drag_active = False
-                            self._dw_system_move = False
                     except Exception:
                         pass
                     super().mousePressEvent(event)
@@ -1362,16 +1381,9 @@ if __name__ == "__main__":
                             if not self._dw_drag_active and (abs(_dx) > self._DW_DRAG_THRESHOLD or abs(_dy) > self._DW_DRAG_THRESHOLD):
                                 self._dw_drag_active = True
                             if self._dw_drag_active:
-                                if not self._dw_system_move:
-                                    try:
-                                        if not self._dw_try_system_move():
-                                            dispatch_window.move(self._dw_drag_origin.x() + _dx,
-                                                                 self._dw_drag_origin.y() + _dy)
-                                    except Exception:
-                                        pass
-                                if self._dw_system_move:
-                                    event.accept()
-                                    return True
+                                # 【T-188】只走 dispatch_window.move()；【T-189】加 grabMouse + 16ms 节流
+                                self._dw_drag_grab()
+                                self._dw_move_window(_dx, _dy)
                                 event.accept()
                                 return   # 拖动中不转 renderer
                     except Exception:
@@ -1384,10 +1396,15 @@ if __name__ == "__main__":
                         from PySide6.QtCore import Qt as _Qt
                         if event.button() == _Qt.LeftButton:
                             _was_drag = self._dw_drag_active
+                            if _was_drag and self._dw_drag_origin is not None:
+                                # 【T-189】松手补最后一帧，避免节流丢尾；再释放鼠标抓取
+                                self._dw_move_window(self._dw_last_dx, self._dw_last_dy, force=True)
+                            if _was_drag:
+                                self._dw_drag_ungrab()
                             self._dw_drag_start = None
                             self._dw_drag_origin = None
                             self._dw_drag_active = False
-                            self._dw_system_move = False
+                            self._dw_last_move_ts = 0.0
                             if _was_drag:
                                 event.accept()
                                 return
@@ -1423,7 +1440,6 @@ if __name__ == "__main__":
                                 self._dw_drag_start = event.globalPosition().toPoint()
                                 self._dw_drag_origin = dispatch_window.pos()
                                 self._dw_drag_active = False
-                                self._dw_system_move = False
                         elif _et == _QEv.MouseMove:
                             if (event.buttons() & _Qt.LeftButton) and self._dw_drag_start is not None and self._dw_drag_origin is not None:
                                 _cur = event.globalPosition().toPoint()
@@ -1432,23 +1448,21 @@ if __name__ == "__main__":
                                 if not self._dw_drag_active and (abs(_dx) > self._DW_DRAG_THRESHOLD or abs(_dy) > self._DW_DRAG_THRESHOLD):
                                     self._dw_drag_active = True
                                 if self._dw_drag_active:
-                                    if not self._dw_system_move:
-                                        try:
-                                            if not self._dw_try_system_move():
-                                                dispatch_window.move(self._dw_drag_origin.x() + _dx,
-                                                                     self._dw_drag_origin.y() + _dy)
-                                        except Exception:
-                                            pass
-                                    if self._dw_system_move:
-                                        return True
+                                    # 【T-189】grabMouse + 节流；只在首次进入拖动时抓鼠标
+                                    self._dw_drag_grab()
+                                    self._dw_move_window(_dx, _dy)
                                     return True   # 拖动中吞掉事件，render widget 不再处理（避免选中网页文本）
                         elif _et == _QEv.MouseButtonRelease:
                             if event.button() == _Qt.LeftButton:
                                 _was_drag = self._dw_drag_active
+                                if _was_drag and self._dw_drag_origin is not None:
+                                    self._dw_move_window(self._dw_last_dx, self._dw_last_dy, force=True)
+                                if _was_drag:
+                                    self._dw_drag_ungrab()
                                 self._dw_drag_start = None
                                 self._dw_drag_origin = None
                                 self._dw_drag_active = False
-                                self._dw_system_move = False
+                                self._dw_last_move_ts = 0.0
                                 if _was_drag:
                                     return True
                     except Exception:
@@ -1653,6 +1667,11 @@ if __name__ == "__main__":
             dispatch_web_view.loadFinished.connect(_on_dispatch_load_finished)
             _load_dispatch_page()
             _dispatch_layout.addWidget(dispatch_web_view)
+            # 【T-190】初始隐藏同样释放鼠标抓取（幂等兜底，此时未抓过则为无操作）
+            try:
+                dispatch_web_view._dw_drag_ungrab()
+            except Exception:
+                pass
             dispatch_window.hide()   # 初始隐藏:等前端派单信号唤起
             print("✅ 派单独立窗口已就绪（等派单信号唤起）")
             # 3.6 【FLOAT-008】Python 端派单信号直连订阅（兜底方案，绕开浏览器协议拦截链路）
@@ -1731,6 +1750,11 @@ if __name__ == "__main__":
                         修法:改为 hide_requested 信号触发本槽 —— 跨线程 emit 时 Qt 自动 QueuedConnection 回主线程。
                         """
                         try:
+                            # 【T-190】隐藏前先释放拖动期间的鼠标抓取，防止拖动中被隐藏导致 grabMouse 未释放
+                            try:
+                                dispatch_web_view._dw_drag_ungrab()
+                            except Exception:
+                                pass
                             if callable(self._hide_fn):
                                 self._hide_fn()
                             else:
@@ -1757,6 +1781,11 @@ if __name__ == "__main__":
                     【FLOAT-014】本函数只允许在主线程被调用；后台线程请走 _dispatch_bridge.hide_requested.emit()。
                     """
                     try:
+                        # 【T-190】隐藏前释放鼠标抓取（拖动中被隐藏的兜底；幂等）
+                        try:
+                            dispatch_web_view._dw_drag_ungrab()
+                        except Exception:
+                            pass
                         dispatch_window.hide()
                         print("[FLOAT-DISPATCH] 🔻 [Python] 派单结束，窗口已隐藏（保留实例，下次秒弹）", flush=True)
                     except Exception as _e_h:
@@ -1800,6 +1829,10 @@ if __name__ == "__main__":
                                 try:
                                     _dispatch_bridge._on_hide()
                                 except Exception:
+                                    try:
+                                        dispatch_web_view._dw_drag_ungrab()
+                                    except Exception:
+                                        pass
                                     dispatch_window.hide()
                                 _dw_idle_state["visible"] = False
                                 _dw_idle_state["empty_ticks"] = 0
