@@ -344,10 +344,38 @@ class ToolTemplateManager:
                 run_mode = config.get("run_mode", "lazy")
                 if run_mode == "daemon" and bool(_enabled) and str(config.get("runtime") or "python").lower() == "python":
                     try:
-                        # 动态导入插件模块
-                        module_name = f"plugins.{plugin_dir}.main"
-                        import importlib
-                        plugin_module = importlib.import_module(module_name)
+                        # 【T-199】按文件路径导入插件模块，不再用包名 `plugins.<id>.main`:
+                        #   frozen 态 USER_DATA_DIR(=exe 安装目录) 不在 sys.path，且 plugins 下无 __init__.py，
+                        #   包名导入必然 ModuleNotFoundError: No module named 'plugins'（源码态根目录在 sys.path，所以测不出来）。
+                        #   改用 spec_from_file_location 直读入口文件，不依赖也不修改 sys.path。
+                        import importlib.util
+                        _entry_rel = str(config.get("entry") or "main.py")
+                        _entry_path = os.path.join(plugin_path, _entry_rel)
+                        if not os.path.isfile(_entry_path):
+                            raise FileNotFoundError(f"插件入口文件不存在:{_entry_path}")
+                        module_name = f"aigzt_plugin_{plugin_dir}"
+                        # 已加载过且入口文件未变则复用缓存模块（等价于原 importlib.import_module 命中 sys.modules
+                        # 的语义）:否则每次 load_plugins() 都会重新 exec 入口文件、重建 plugin 实例、重复 on_load。
+                        _cached_mod = sys.modules.get(module_name)
+                        if _cached_mod is not None and getattr(_cached_mod, "__file__", None) == _entry_path:
+                            plugin_module = _cached_mod
+                        else:
+                            _spec = importlib.util.spec_from_file_location(module_name, _entry_path)
+                            if _spec is None or _spec.loader is None:
+                                raise ImportError(f"无法为插件模块创建加载器:{_entry_path}")
+                            plugin_module = importlib.util.module_from_spec(_spec)
+                            # 先注册再执行:dataclass/pickle/相对导入等要求模块已在 sys.modules 中
+                            _prev_mod = sys.modules.get(module_name)
+                            sys.modules[module_name] = plugin_module
+                            try:
+                                _spec.loader.exec_module(plugin_module)
+                            except Exception:
+                                # 执行失败回滚 sys.modules，避免留下半初始化模块
+                                if _prev_mod is None:
+                                    sys.modules.pop(module_name, None)
+                                else:
+                                    sys.modules[module_name] = _prev_mod
+                                raise
                         # 获取插件实例（所有插件默认导出plugin全局实例）
                         if hasattr(plugin_module, "plugin"):
                             plugin_instance = getattr(plugin_module, "plugin")

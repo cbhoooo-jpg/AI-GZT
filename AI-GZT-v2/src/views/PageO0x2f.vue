@@ -33,7 +33,9 @@
               <div class="box-div-j3t1o">
                 <div class="box-div-7d3d1">
                   <!-- 选择项目下拉框:对齐 web 版 chat_ui.html 的 projectSelector，插在「开启新对话」之后 -->
-                  <select class="box-select-644z5" v-model="curProject" @focus="loadProjects" @change="switchProject">
+                  <!-- 【T-198】@focus 改为内联调用：原 `@focus="loadProjects"` 会把 FocusEvent 当作
+                       retryLeft 传入（签名 retryLeft = 2），导致 vue-tsc 报 TS2345。此处显式无参调用。 -->
+                  <select class="box-select-644z5" v-model="curProject" @focus="loadProjects()" @change="switchProject">
                     <option value="">（全局）请选择项目</option>
                     <option v-for="p in projects" :key="p.project_id || p.project_name" :value="JSON.stringify(p)">{{ p.project_name }}</option>
                   </select>
@@ -952,17 +954,25 @@ function goPage11() {
 }
 
 /** ===== 选择项目:加载列表（照搬 chat_ui.html 的 loadProjectList） ===== */
-async function loadProjects() {
+async function loadProjects(retryLeft = 2) {
   try {
     const res = await fetch('/api/project/list')
+    if (!res.ok) throw new Error('HTTP ' + res.status)
     const data = await res.json()
     if (data.code === 200) {
       const selected = curProject.value
       projects.value = data.data || []
       if (selected) curProject.value = selected
+      return
     }
+    throw new Error('code=' + (data && data.code))
   } catch (e) {
     console.error('[project] 列表加载失败:', e)
+    // 【T-195】启动期后端可能正忙（手册批量重扫/全仓扫描），退避重试 2 次
+    if (retryLeft > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, retryLeft === 2 ? 600 : 1500))
+      await loadProjects(retryLeft - 1)
+    }
   }
 }
 
@@ -1783,6 +1793,9 @@ onMounted(async () => {
   //  后端已切、本地未切时补不回来（跨窗同步缺口①的真因）。
   //  现改为无条件对账；「空串 / 'default' 一律跳过不写状态」与「同值跳过」两条判据
   //  统一收进 syncCurrentProjectFromServer() 内部，本处只负责触发。
+  // 【T-195】项目列表提到 await 链最前（下拉框启动即可用），失败退避重试 2 次；
+  //   仍排在 syncCurrentProjectFromServer() / loadProjectMessages() 之前，项目归属对账顺序不变。
+  await loadProjects()
   await syncCurrentProjectFromServer()
   // 恢复当前项目的持久化消息（切页 / 刷新不丢）
   loadProjectMessages()
@@ -1802,7 +1815,7 @@ onMounted(async () => {
   window.addEventListener('focus', onWindowFocus)
   // 跨窗口项目同步:监听其他窗口切换项目（本窗口不触发，天然无死循环）
   window.addEventListener('storage', onStorageChange)
-  await loadProjects()
+  // 【T-195】loadProjects() 已提到 await 链最前（syncCurrentProjectFromServer 之前），此处不再重复拉取
   // 【强绑定·F2b】项目字段回填:启动兜底（F2a）只拿到 project_name / project_root，
   //  只读端点 /api/project/current 不返回 manual_path → 下拉框回显会缺该字段。
   //  这里按当前项目名从已加载 projects 列表反查，补全缺失字段。

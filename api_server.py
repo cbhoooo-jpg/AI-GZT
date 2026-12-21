@@ -2302,6 +2302,10 @@ def _cleanup_logs_dir(logs_dir: Optional[str] = None):
             for f in files:
                 if not f.lower().endswith(LOG_CLEAN_EXTS):
                     continue
+                # 【T-204】crash_fatal.log 由 main.py 的 faulthandler 在进程全程持有句柄，
+                # 启动清理时删除必然 PermissionError（WinError 32）刷红字；仅排除这一个文件，其它清理行为不变
+                if f.lower() == "crash_fatal.log":
+                    continue
                 p = os.path.join(root, f)
                 try:
                     st = os.stat(p)
@@ -3220,7 +3224,9 @@ def start_api_server(port=8000):
     
     # 新增：启动后后台异步更新所有项目手册，不阻塞启动
     def update_all_manuals_async():
-        time.sleep(3) # 延迟3秒启动，等服务完全就绪
+        # 【T-195】延迟 3s → 30s:启动初期前端要拉 /api/project/list 等接口，
+        #   此前 27 本手册全量重扫（约 6s CPU）与启动态抢事件循环/GIL，导致下拉框只有「（全局）」。
+        time.sleep(30) # 延迟30秒启动，等服务与首屏完全就绪
         try:
             print("🔄 后台开始更新所有项目手册...")
             # 遍历所有项目手册
@@ -3240,6 +3246,8 @@ def start_api_server(port=8000):
                         except Exception as e:
                             print(f"⚠️ 更新手册{file}失败：{str(e)}")
                             continue
+                        # 【T-195】每本手册之间让出时间片，避免连续重扫饿死事件循环
+                        time.sleep(0)
             print("✅ 所有项目手册更新完成")
         except Exception as e:
             print(f"❌ 批量更新手册异常：{str(e)}")

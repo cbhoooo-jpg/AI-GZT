@@ -384,6 +384,9 @@ def start_monitor():
     
     # 【初始化2】缓存所有现有手册的表格内容
     for root, dirs, files in os.walk(REPOSITORY_PATH):
+        # 【T-195】剪枝:与其它扫盘链路同口径，排除 .venv/node_modules/models 等噪音目录
+        #   （此前漏剪枝，启动时要空扫一遍数万文件，实测冻结版多花 18s）
+        file_filter_config.prune_walk_dirs(dirs, root)
         for file in files:
             if file.endswith(CONFIG["manual_suffix"]):
                 manual_path = os.path.join(root, file)

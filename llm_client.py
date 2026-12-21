@@ -9,6 +9,7 @@ import re
 import hashlib
 import base64
 import io
+import threading
 from typing import Optional, List
 from PIL import Image
 
@@ -666,12 +667,45 @@ def chat_with(
                 raise Exception(f"❌ slot={slot} 模型调用失败:{error_msg}")
 
 
-# 全局统一LLM实例，延迟初始化（必须在外部依赖路径注入完成后调用init_llm()初始化）
-llm = None
+# 【T-203】全局统一 LLM 实例改为「惰性代理」：模块导入期 llm 就存在（永不为 None），
+#   真正的 UnifiedLLM（会导入 openai/httpx 并建客户端，frozen 实测 ~3.76s）推迟到首次使用时创建。
+#   为什么用代理：api_server.py:1412 与 api_models.py:8 都是模块级 `from llm_client import llm`
+#   （值快照），若 llm 初始为 None，延迟初始化后那两处仍然只拿到 None
+#   （api_chat.py:3700 `_api.llm.create_chat_completion(...)` 会 AttributeError）。
+_llm_instance = None
+# 【T-203】init_llm 幂等锁：并发调用只初始化一次
+_llm_init_lock = threading.Lock()
+
+
+class _LazyLLM:
+    """惰性代理：状态属性在未初始化时直接返回安全默认值（不触发加载），其它属性转发到真实例。"""
+
+    _PASSIVE_DEFAULTS = {
+        "is_loaded": False,
+        "current_model_name": "",
+        "current_model_path": "",
+        "vram_usage": "不适用",
+        "is_gguf_model": False,
+    }
+
+    def __getattr__(self, name):
+        if name in _LazyLLM._PASSIVE_DEFAULTS and _llm_instance is None:
+            return _LazyLLM._PASSIVE_DEFAULTS[name]
+        return getattr(init_llm(), name)
+
+    def __repr__(self):
+        return "<LazyLLM lazy>" if _llm_instance is None else "<LazyLLM initialized>"
+
+
+llm = _LazyLLM()
+
 
 def init_llm():
-    """初始化全局LLM实例，必须在依赖路径注入完成后调用，避免提前导入依赖失败"""
-    global llm
-    if llm is None:
-        llm = UnifiedLLM()
-    return llm
+    """初始化全局LLM实例（幂等 + 线程安全；首次调用才导入 openai/httpx 并建客户端）"""
+    global _llm_instance
+    if _llm_instance is not None:
+        return _llm_instance
+    with _llm_init_lock:
+        if _llm_instance is None:
+            _llm_instance = UnifiedLLM()
+    return _llm_instance

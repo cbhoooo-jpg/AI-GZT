@@ -12,17 +12,48 @@ from typing import List, Dict
 # 文件扫描噪音过滤统一配置（虚拟环境/打包产物/.git/缓存目录等），所有扫盘链路复用同一黑名单
 import file_filter_config
 
-# 容错导入:打包后可能缺少torch/sentence_transformers/faiss等RAG大体积依赖，降级运行避免启动崩溃
-try:
-    import faiss
-    import torch
-    from sentence_transformers import SentenceTransformer
-    HAS_RAG_DEPENDENCIES = True
-except ImportError:
-    HAS_RAG_DEPENDENCIES = False
-    faiss = None
-    torch = None
-    SentenceTransformer = None
+# 【T-196】延迟导入:torch/sentence_transformers/faiss 首次使用（或预热）时再加载，避免启动卡 19s
+faiss = None
+torch = None
+SentenceTransformer = None
+HAS_RAG_DEPENDENCIES = False
+_RAG_DEPS_LOCK = threading.Lock()
+
+
+def _ensure_rag_deps():
+    """幂等导入向量依赖。优先走 main.preload_rag_dependencies()（含 numpy 垫片与线程数设置）。"""
+    global faiss, torch, SentenceTransformer, HAS_RAG_DEPENDENCIES
+    if HAS_RAG_DEPENDENCIES and faiss is not None:
+        return True
+    with _RAG_DEPS_LOCK:
+        if HAS_RAG_DEPENDENCIES and faiss is not None:
+            return True
+        try:
+            _main_mod = sys.modules.get("main")
+            if _main_mod is not None and hasattr(_main_mod, "preload_rag_dependencies"):
+                _main_mod.preload_rag_dependencies()
+        except Exception as _e:
+            print(f"[RAG] 调用 main.preload_rag_dependencies 失败: {_e}")
+        if faiss is None:
+            try:
+                import faiss as _faiss
+                faiss = _faiss
+            except Exception as _e:
+                print(f"[RAG] faiss 导入失败: {_e}")
+        if torch is None:
+            try:
+                import torch as _torch
+                torch = _torch
+            except Exception as _e:
+                print(f"[RAG] torch 导入失败: {_e}")
+        if SentenceTransformer is None:
+            try:
+                from sentence_transformers import SentenceTransformer as _ST
+                SentenceTransformer = _ST
+            except Exception as _e:
+                print(f"[RAG] sentence_transformers 导入失败: {_e}")
+        HAS_RAG_DEPENDENCIES = bool(faiss is not None and torch is not None and SentenceTransformer is not None)
+    return HAS_RAG_DEPENDENCIES
 
 # 全局文件更新缓存:key=文件绝对路径，value=最后修改时间戳，用于增量校验
 LAST_UPDATE_CACHE = {}
@@ -211,7 +242,30 @@ class CodeRAGManager:
         os.makedirs(RAG_DIR, exist_ok=True)
         # 加载持久化的文件更新时间缓存，使增量更新跨进程重启依然有效（避免每次重启全量重算）
         _load_update_cache()
-        
+        # 【T-196】轻量构造:依赖导入与 embedding 模型加载推迟到首次使用（_ensure_ready）
+        self._ready_lock = threading.RLock()
+        self._ready = False
+        self.emb_model = None
+        self.emb_dim = 0
+        self.index = None
+        self.meta = {}
+        self.next_id = 0
+
+    def _ensure_ready(self):
+        """【T-196】首次使用前完成重活（导入向量依赖 + 加载 embedding 模型与索引），幂等且线程安全。"""
+        if self._ready:
+            return
+        with self._ready_lock:
+            if self._ready:
+                return
+            try:
+                self._init_heavy()
+            finally:
+                self._ready = True
+
+    def _init_heavy(self):
+        """【T-196】原 __init__ 的重活部分（导入向量依赖并加载模型/索引）。"""
+        _ensure_rag_deps()
         # 降级模式:无外部依赖时不初始化模型，直接返回空壳
         # 【PACK-SLIM-001 阶段A返修】不再清空 self.meta、不再提前 return:
         # 原写法 self.meta={} + return 会让 search() 首行 `if not self.meta: return []` 直接短路，
@@ -293,7 +347,7 @@ class CodeRAGManager:
             self.index = None
             self.meta = {}
             self.next_id = 0
-    
+
     @staticmethod
     def _load_meta_only():
         """仅加载磁盘 meta 切片（不碰 faiss 索引）
@@ -490,6 +544,7 @@ class CodeRAGManager:
     
     def add_file(self, file_path: str):
         """添加单个文件到RAG库，自动提取项目归属标签"""
+        self._ensure_ready()
         # 降级模式:无依赖 / 权重缺失时直接返回False，不执行向量操作（不会走到 _encode，无 AttributeError 风险）
         # 【PACK-SLIM-001 阶段A返修】补明确提示，禁止静默失败。
         # 刻意不采用"只存 meta 不写向量"的方案:那会造成 meta 有 id 而 faiss 无对应向量，
@@ -544,6 +599,7 @@ class CodeRAGManager:
     @_with_write_lock
     def delete_file(self, file_path: str):
         """删除单个文件的索引"""
+        self._ensure_ready()
         # 降级模式:无依赖时直接返回，不执行向量操作
         if not HAS_RAG_DEPENDENCIES or self.emb_model is None:
             return
@@ -563,6 +619,7 @@ class CodeRAGManager:
     @_with_write_lock
     def delete_project(self, project_name: str):
         """删除指定项目的所有RAG索引"""
+        self._ensure_ready()
         # 降级模式:无依赖时直接返回，不执行向量操作
         if not HAS_RAG_DEPENDENCIES or self.emb_model is None:
             return
@@ -584,6 +641,7 @@ class CodeRAGManager:
 
         关键:必须同时清掉 LAST_UPDATE_CACHE，否则重建时build_full_index会误判"所有文件均未修改"而跳过全部文件，得到空索引。
         """
+        self._ensure_ready()
         if not HAS_RAG_DEPENDENCIES or self.emb_model is None:
             return False
         with self._write_lock:
@@ -597,6 +655,7 @@ class CodeRAGManager:
 
     def build_full_index(self, root_dir: str = None) -> Dict:
         """公开入口:标记 RAG 忙，供流式卡住检测避让。"""
+        self._ensure_ready()
         _busy_enter()
         try:
             return self._build_full_index_impl(root_dir)
@@ -606,6 +665,7 @@ class CodeRAGManager:
     @_with_write_lock
     def _build_full_index_impl(self, root_dir: str = None) -> Dict:
         """全量扫描项目目录构建索引，返回统计结果（优化版:增量校验+多线程预处理+批量生成向量）"""
+        self._ensure_ready()
         # 降级模式:无依赖时直接返回空结果，不执行向量操作
         if not HAS_RAG_DEPENDENCIES or self.emb_model is None:
             return {
@@ -756,6 +816,7 @@ class CodeRAGManager:
         3) RRF 融合:两路结果按排名倒数融合，量纲无关，兼顾语义与字面命中；
         4) score:统一输出 0~1 的余弦相似度，纯词面命中按 0.5 保底，便于前端设阈值。
         """
+        self._ensure_ready()
         if not self.meta:
             return []
 

@@ -19,6 +19,38 @@ import os
 import json
 import timeit
 
+import time as _boot_time
+
+# 【T-194】启动分段计时:_boot_ts() 返回「相对进程创建时刻」的秒数,供 调试X/8 打印点读各段耗时
+_BOOT_PC0 = _boot_time.perf_counter()
+
+
+def _boot_ts():
+    """进程启动至今的秒数(Windows 用 GetProcessTimes 取真实创建时刻;失败回退到模块加载时刻)。"""
+    try:
+        if sys.platform == 'win32':
+            import ctypes
+            from ctypes import wintypes
+            _k32 = ctypes.windll.kernel32
+            _k32.GetCurrentProcess.restype = wintypes.HANDLE
+            _k32.GetProcessTimes.argtypes = [wintypes.HANDLE, ctypes.c_void_p,
+                                             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+            _k32.GetProcessTimes.restype = wintypes.BOOL
+            _creation = wintypes.FILETIME()
+            _exit = wintypes.FILETIME()
+            _kernel = wintypes.FILETIME()
+            _user = wintypes.FILETIME()
+            if _k32.GetProcessTimes(_k32.GetCurrentProcess(), ctypes.byref(_creation),
+                                    ctypes.byref(_exit), ctypes.byref(_kernel), ctypes.byref(_user)):
+                _raw = (_creation.dwHighDateTime << 32) | _creation.dwLowDateTime
+                _start_unix = (_raw - 116444736000000000) / 10000000.0
+                _delta = _boot_time.time() - _start_unix
+                if _delta >= 0:
+                    return _delta
+    except Exception:
+        pass
+    return _boot_time.perf_counter() - _BOOT_PC0
+
 # 【CFG-NO-CONSOLE-001】Windows 下子进程不创建控制台窗口（非 Windows 传 0）
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
@@ -373,7 +405,7 @@ sys.excepthook = handle_exception
 主程序启动文件
 """
 import os
-print("✅ [调试1/8] 程序启动，开始配置环境变量")
+print(f"[{_boot_ts():6.2f}s] ✅ [调试1/8] 程序启动，开始配置环境变量")
 os.environ['TRANSFORMERS_SKIP_TORCH_LOAD_SAFETY_CHECK'] = '1'
 os.environ['PYNVML_SUPPRESS_DEPRECATION_WARNING'] = '1'
 # 解决Windows平台下torch/numpy/faiss等数学库重复加载OpenMP运行时导致的C层静默abort闪退问题（官方推荐方案，无副作用）
@@ -486,7 +518,17 @@ TRAIN_SAMPLE_FILE = os.path.join(_BASE_DIR, "train_data.txt")
 
 # 提前声明全局导出变量，解决api_server导入失败问题
 llm = None
-rag_manager = None
+# 【T-196】rag_manager 单例必须在模块级绑定：api_server 有「值快照」
+#   `from main import TRAIN_SAMPLE_FILE, rag_manager`（导入期取值）与
+#   `_rag_queue.configure(rag_manager.add_file, ...)`（绑定方法）。
+#   向量依赖虽已延迟加载，但单例本身是轻量构造（不导入 torch、不加载模型），此处即可创建；
+#   若留 None，上述两处会拿到 None，_init_rag_queue 直接 AttributeError。
+try:
+    from rag_manager import rag_manager as _rag_singleton
+    rag_manager = _rag_singleton
+except Exception as _rag_init_err:
+    print(f"⚠️ rag_manager 单例初始化失败（向量检索将降级）: {_rag_init_err}")
+    rag_manager = None
 download_manager = None
 browser_window = None
 main_browser = None
@@ -562,31 +604,43 @@ def inject_external_dependencies():
     if not getattr(sys, 'frozen', False):
         return
     
-    print("✅ [调试4.5/8] 检测外部向量检索依赖环境...")
+    print(f"[{_boot_ts():6.2f}s] ✅ [调试4.5/8] 检测外部向量检索依赖环境...")
     
     try:
         import subprocess
         import site
         
         # 1. 获取系统可用的Python命令（兼容python3）
+        print(f"[{_boot_ts():6.2f}s] ⏱ [调试4.51/8] 依赖注入·subprocess 阶段开始")
         python_cmd = get_system_python_cmd()
         if not python_cmd:
             print("⚠️ 未检测到系统Python环境（python/python3均不可用），向量检索功能将降级运行（仅元数据记忆）")
             return
         
-        # 2. 检测系统Python版本
-        version_check = subprocess.run(
-            python_cmd + ["--version"],
+        # 2. 【T-202】原 --version / sys.prefix / site-packages 三个 subprocess 合并为 1 个:
+        #    一次 -c 依次输出 version / sys.prefix / site-packages（逐行），Python 启动开销只付一次
+        _probe_code = (
+            "import sys, site; "
+            "print(sys.version.split()[0]); "
+            "print(sys.prefix); "
+            "print('\\n'.join(site.getsitepackages()))"
+        )
+        _probe = subprocess.run(
+            python_cmd + ["-c", _probe_code],
             capture_output=True, text=True, timeout=5, creationflags=CREATE_NO_WINDOW
         )
-        if version_check.returncode != 0:
+        print(f"[{_boot_ts():6.2f}s] ⏱ [调试4.52/8] 依赖注入·subprocess 阶段结束（rc={_probe.returncode}）")
+        if _probe.returncode != 0:
             print("⚠️ 未检测到系统Python环境，向量检索功能将降级运行（仅元数据记忆）")
             return
-        
-        # 解析系统Python版本
-        system_py_version = version_check.stdout.strip().split()[-1]
+        _probe_lines = [ln.strip() for ln in (_probe.stdout or "").splitlines()]
+        if not _probe_lines or not _probe_lines[0]:
+            print("⚠️ 未获取到系统Python版本信息，向量检索功能将降级运行（仅元数据记忆）")
+            return
+        # 解析系统Python版本（合并探测输出第 1 行）
+        system_py_version = _probe_lines[0]
         system_py_major_minor = ".".join(system_py_version.split(".")[:2])
-        
+
         # exe内部Python版本
         exe_py_version = f"{sys.version_info.major}.{sys.version_info.minor}"
         
@@ -599,16 +653,12 @@ def inject_external_dependencies():
             print(f"✅ Python版本匹配:{system_py_version}")
         
         # 4. 获取系统Python的标准库路径、C扩展DLL路径和第三方库路径
-        # 4.1 获取Python安装根目录，定位核心路径
-        prefix_check = subprocess.run(
-            python_cmd + ["-c", "import sys; print(sys.prefix)"],
-            capture_output=True, text=True, timeout=5, creationflags=CREATE_NO_WINDOW
-        )
+        # 4.1 安装根目录（合并探测输出第 2 行）
         lib_path = None
         dlls_path = None
         py_prefix = None
-        if prefix_check.returncode == 0:
-            py_prefix = prefix_check.stdout.strip()
+        if len(_probe_lines) > 1 and _probe_lines[1]:
+            py_prefix = _probe_lines[1]
             # 纯Python标准库存放路径
             lib_path = os.path.join(py_prefix, "Lib")
             # C扩展二进制模块、内置DLL存放路径（Windows平台Python特有）
@@ -625,19 +675,12 @@ def inject_external_dependencies():
                     lib_path = None
                     dlls_path = None
         
-        # 4.2 获取第三方库site-packages路径
-        site_packages_check = subprocess.run(
-            python_cmd + ["-c", "import site; print('\\n'.join(site.getsitepackages()))"],
-            capture_output=True, text=True, timeout=5, creationflags=CREATE_NO_WINDOW
-        )
-        
-        if site_packages_check.returncode != 0 and not lib_path:
+        # 4.2 第三方库 site-packages 路径（合并探测输出第 3 行起）
+        site_packages_paths = [p for p in _probe_lines[2:] if p]
+
+        if not site_packages_paths and not lib_path:
             print("⚠️ 无法获取系统Python依赖路径，跳过依赖注入")
             return
-        
-        site_packages_paths = []
-        if site_packages_check.returncode == 0:
-            site_packages_paths = [p.strip() for p in site_packages_check.stdout.strip().split('\n') if p.strip()]
         
         # 5. 注入外部依赖路径（追加到sys.path末尾，优先级低于内置核心模块，避免覆盖内置模块导致兼容问题）
         # 注入顺序:先C扩展DLLs目录 → 纯Python标准库Lib目录 → 第三方库site-packages目录
@@ -706,12 +749,13 @@ def inject_external_dependencies():
                     if sub_item.lower() in {"faiss", "torch", "sentence_transformers", "opencv", "pyarrow", "numpy", "safetensors", "tokenizers", "scipy", "pil", "regex", "transformers", "huggingface_hub", "filelock", "fsspec", "sentencepiece"}:
                         c_ext_dll_dirs.append(sub_path)
                     # 子目录名匹配常见DLL目录名，自动加入
-                    if sub_item.lower() in dll_dir_names:
+                    # 【T-202】.libs 改为后缀匹配，补上 faiss_cpu.libs / numpy.libs / scipy.libs / pandas.libs
+                    if sub_item.lower() in dll_dir_names or sub_item.lower().endswith(".libs"):
                         c_ext_dll_dirs.append(sub_path)
                     # 【修复漏扫缺陷】对所有子目录（无论是否在已知C扩展列表），自动扫描其下一级子目录中的DLL目录（覆盖sentencepiece/.libs、torch/lib等所有二级DLL目录结构，无需手动维护包列表）
                     try:
                         for lib_sub_item in os.listdir(sub_path):
-                            if lib_sub_item.lower() in dll_dir_names:
+                            if lib_sub_item.lower() in dll_dir_names or lib_sub_item.lower().endswith(".libs"):
                                 lib_sub_path = os.path.join(sub_path, lib_sub_item)
                                 if os.path.isdir(lib_sub_path):
                                     c_ext_dll_dirs.append(lib_sub_path)
@@ -729,7 +773,9 @@ def inject_external_dependencies():
                 if os.path.exists(library_bin) and os.path.isdir(library_bin):
                     c_ext_dll_dirs.append(library_bin)
             
+            print(f"[{_boot_ts():6.2f}s] ⏱ [调试4.53/8] 依赖注入·DLL目录扫描结束（候选 {len(c_ext_dll_dirs)} 个）")
             # 去重（Windows平台路径不区分大小写，统一转小写比对避免重复），逐个添加到DLL搜索路径
+            # 【T-202】注册前用 os.scandir 预判目录内是否有 *.dll，无 DLL 的目录直接跳过（不注册、不打日志）
             added_dll_count = 0
             seen_paths = set()
             for dll_dir in c_ext_dll_dirs:
@@ -740,15 +786,21 @@ def inject_external_dependencies():
                     continue
                 seen_paths.add(path_key)
                 try:
+                    dll_count = 0
+                    with os.scandir(norm_path) as _scan_it:
+                        for _ent in _scan_it:
+                            if _ent.name.lower().endswith('.dll'):
+                                dll_count += 1
+                    if dll_count <= 0:
+                        continue
                     handle = os.add_dll_directory(norm_path)
                     dll_dir_handles.append(handle)
                     added_dll_count += 1
-                    # 统计目录下DLL数量，方便调试
-                    dll_count = len([f for f in os.listdir(norm_path) if f.lower().endswith('.dll')])
                     print(f"✅ 已添加第三方C扩展DLL搜索路径:{norm_path}（包含{dll_count}个DLL文件）")
                 except Exception as dll_err:
                     print(f"⚠️ 添加DLL搜索路径失败（不影响核心功能）:{norm_path}，原因:{str(dll_err)}")
             
+            print(f"[{_boot_ts():6.2f}s] ⏱ [调试4.54/8] 依赖注入·add_dll_directory 注册结束（{added_dll_count} 个）")
             if added_dll_count > 0:
                 print(f"✅ 共添加{added_dll_count}个第三方C扩展DLL搜索目录，DLL路径句柄已全局持久化保存，faiss/torch等所有C扩展库可正常加载")
         
@@ -762,129 +814,29 @@ def inject_external_dependencies():
     except Exception as e:
         print(f"⚠️ 检测外部依赖环境异常:{str(e)}，向量检索功能将降级运行")
 
-if __name__ == "__main__":
-    # 【2026-12-09】安装程序调用：只做提示词同步（不启动工作台）
-    if "--prompts-sync" in sys.argv:
-        try:
-            import prompt_sync
-            print("[PromptSync] 安装后提示词检查:", prompt_sync.ask_and_apply(force=True))
-        except Exception as _e:
-            print(f"[PromptSync] 失败（忽略）: {_e}")
-        sys.exit(0)
-    # 【FLOAT-010】启动代码指纹（P0 排查锚点，每次启动必打）
-    # 根因:真机 cmd 完全没有 FLOAT-006/008 的任何日志，实证用户运行的是旧版本代码
-    #      （旧进程未重启 / 旧副本），而不是"日志被吞"。本行用于让代码自证版本。
-    # 看不到本行 = 跑的不是最新代码，先重启再说，不必怀疑业务逻辑。
-    try:
-        import datetime as _fp_dt
-        _fp_mtime = _fp_dt.datetime.fromtimestamp(os.path.getmtime(__file__)).strftime('%Y-%m-%d %H:%M:%S')
-    except Exception:
-        _fp_mtime = 'unknown'
-    print(f"[FLOAT-DISPATCH] 🔖 代码指纹 FLOAT-010 | main.py mtime={_fp_mtime} | file={os.path.abspath(__file__)}", flush=True)
+# 【T-196】向量检索重依赖(torch/scipy/sklearn/transformers/sentence_transformers)延迟加载
+#   原先在启动期直接导入(约 19s)；现改为首次 RAG 操作/后台预热时调用，幂等。
+_RAG_PRELOAD_DONE = False
+_RAG_PRELOAD_LOCK = threading.Lock()
 
-    # 启动时检测外部依赖，版本匹配则注入路径
-    inject_external_dependencies()
-    
-    # ✅ 依赖路径注入完成后再导入LLM模块，确保openai及其依赖可以正常加载
-    try:
-        from llm_client import UnifiedLLM as Llama, get_config, init_llm
-    except ImportError as dep_err:
-        print("=" * 60)
-        print(f"❌ 核心依赖加载失败: {dep_err}")
-        print("💡 请先运行项目目录下的「Python和依赖安装.bat」，安装 Python 3.11 及全部依赖后重试")
-        print("=" * 60)
+
+def preload_rag_dependencies():
+    """首次 RAG 操作/后台预热时导入向量检索依赖并注入 rag_manager；返回是否完成。"""
+    global _RAG_PRELOAD_DONE
+    if _RAG_PRELOAD_DONE:
+        return True
+    with _RAG_PRELOAD_LOCK:
+        if _RAG_PRELOAD_DONE:
+            return True
         try:
-            input("按回车键退出...")
-        except EOFError:
-            pass
-        sys.exit(1)
-    # 初始化全局LLM实例
-    init_llm()
-    
-    # ==============================================
-    # 【零风险终极方案】标准库导入路径优先级调整（完全不删除任何模块，零崩溃风险）
-    # 原理:
-    # 1. 已加载的模块（Python核心、PyInstaller启动钩子依赖）完全不碰，它们已经正常跑完启动流程，动了反而有风险
-    # 2. 仅调整导入路径优先级，让后续新导入标准库/导入标准库子模块时，优先加载系统Python的完整版本
-    # 3. 完全不需要维护白名单，不需要删除任何模块，100%不会出现删错核心模块的问题
-    # 4. 一劳永逸，不管Python/PyInstaller/依赖版本怎么升级都自动兼容，零维护成本
-    # ==============================================
-    if getattr(sys, 'frozen', False):
-        print("✅ [调试4.6/8] 调整标准库导入路径优先级，强制使用系统完整版本...")
-        system_lib_path = None
-        try:
-            import subprocess
-            # 复用和依赖注入一致的逻辑获取系统Python标准库路径
-            python_cmd = get_system_python_cmd()
-            if python_cmd:
-                # 获取系统Python安装根目录
-                prefix_check = subprocess.run(
-                    python_cmd + ["-c", "import sys; print(sys.prefix)"],
-                    capture_output=True, text=True, timeout=5, creationflags=CREATE_NO_WINDOW
-                )
-                if prefix_check.returncode == 0:
-                    py_prefix = prefix_check.stdout.strip()
-                    system_lib_path = os.path.join(py_prefix, "Lib")
-                    # 兼容非Windows环境
-                    if not os.path.exists(system_lib_path):
-                        try:
-                            import sysconfig
-                            system_lib_path = sysconfig.get_path('stdlib')
-                        except:
-                            system_lib_path = None
-        except Exception as e:
-            print(f"⚠️ 获取系统标准库路径失败，将使用已注入路径: {str(e)}")
-        
-        adjusted_count = 0
-        if system_lib_path and os.path.exists(system_lib_path):
-            # 1. 把系统标准库路径插到sys.path最前面，优先级高于PyInstaller临时解压目录
-            # 后续新导入顶级标准库模块时，优先从系统路径找完整版本
-            if system_lib_path in sys.path:
-                sys.path.remove(system_lib_path)
-            sys.path.insert(0, system_lib_path)
-            adjusted_count += 1
-            
-            # 2. 遍历所有已加载的标准库包（有__path__属性的包，比如multiprocessing/concurrent/xml等）
-            # 把系统Lib路径下对应的包目录加到该模块的__path__最前面，解决子模块导入找不到的问题
-            # 后续导入子模块时，Python会优先从系统路径找完整子模块，不会因为主模块是PyInstaller打包的就找不到子模块
-            for mod_name, mod in list(sys.modules.items()):
-                # 只处理顶级标准库包（跳过子模块、非包模块、第三方模块、私有模块）
-                if '.' in mod_name or not hasattr(mod, '__path__'):
-                    continue
-                if mod_name not in sys.stdlib_module_names:
-                    continue
-                # 拼接系统标准库下对应的包目录路径
-                system_pkg_path = os.path.join(system_lib_path, mod_name)
-                if os.path.exists(system_pkg_path) and system_pkg_path not in mod.__path__:
-                    # 插到__path__最前面，优先级最高
-                    mod.__path__.insert(0, system_pkg_path)
-                    adjusted_count += 1
-            
-            # 【修复http包残缺问题】预先导入http标准库包，手动添加系统路径到__path__，解决PyInstaller打包的http缺少cookies等子模块问题
-            import http
-            system_http_path = os.path.join(system_lib_path, 'http')
-            if os.path.exists(system_http_path) and system_http_path not in http.__path__:
-                http.__path__.insert(0, system_http_path)
-                adjusted_count += 1
-            # 【修复logging包残缺问题】预先导入logging标准库包，手动添加系统路径到__path__，解决PyInstaller打包的logging缺少config等子模块问题
-            import logging
-            system_logging_path = os.path.join(system_lib_path, 'logging')
-            if os.path.exists(system_logging_path) and system_logging_path not in logging.__path__:
-                logging.__path__.insert(0, system_logging_path)
-                adjusted_count += 1
-        
-        # 仅清理明确排除的调试类标准库残缺占位模块（这些是非核心调试工具，零风险删除，后续导入自动加载系统完整版本）
-        debug_mods_to_clean = {'unittest', 'doctest', 'pdb', 'profile', 'pstats'}
-        cleaned_debug_count = 0
-        for mod_name in debug_mods_to_clean:
-            if mod_name in sys.modules:
-                del sys.modules[mod_name]
-                cleaned_debug_count += 1
-            # 从兼容包集合中移除，禁止导入钩子自动为这些模块创建空兼容子模块，确保后续导入加载系统完整版本
-            _compat_packages.discard(mod_name)
-        
-        print(f"✅ 标准库导入路径调整完成，共调整{adjusted_count}个路径优先级，清理{cleaned_debug_count}个调试类残缺模块占位，后续导入将自动使用系统Python完整版本")
-    
+            _preload_rag_impl()
+        except Exception as _pe:
+            print(f"[RAG] 依赖预加载异常（降级运行）: {_pe}")
+        _RAG_PRELOAD_DONE = True
+    return _RAG_PRELOAD_DONE
+
+
+def _preload_rag_impl():
     # 依赖注入后重新尝试导入向量检索依赖，更新模块全局变量
     try:
         print("🔍 开始导入torch...")
@@ -968,26 +920,141 @@ if __name__ == "__main__":
         import sentence_transformers
         
         print("🔍 开始导入rag_manager...")
-        import rag_manager
-        rag_manager.HAS_RAG_DEPENDENCIES = True
-        rag_manager.torch = torch
-        rag_manager.SentenceTransformer = sentence_transformers.SentenceTransformer
+        import faiss
+        import rag_manager as _rag_mod
+        _rag_mod.faiss = faiss
+        _rag_mod.np = numpy
+        _rag_mod.HAS_RAG_DEPENDENCIES = True
+        _rag_mod.torch = torch
+        _rag_mod.SentenceTransformer = sentence_transformers.SentenceTransformer
         print("✅ 向量检索依赖注入成功，已更新模块全局变量")
     except Exception as e:
         print(f"⚠️ 向量检索依赖注入失败，向量检索功能将降级运行，详细原因:{str(e)}")
         import traceback
         traceback.print_exc()
+
+if __name__ == "__main__":
+    # 【2026-12-09】安装程序调用：只做提示词同步（不启动工作台）
+    if "--prompts-sync" in sys.argv:
+        try:
+            import prompt_sync
+            print("[PromptSync] 安装后提示词检查:", prompt_sync.ask_and_apply(force=True))
+        except Exception as _e:
+            print(f"[PromptSync] 失败（忽略）: {_e}")
+        sys.exit(0)
+    # 【FLOAT-010】启动代码指纹（P0 排查锚点，每次启动必打）
+    # 根因:真机 cmd 完全没有 FLOAT-006/008 的任何日志，实证用户运行的是旧版本代码
+    #      （旧进程未重启 / 旧副本），而不是"日志被吞"。本行用于让代码自证版本。
+    # 看不到本行 = 跑的不是最新代码，先重启再说，不必怀疑业务逻辑。
+    try:
+        import datetime as _fp_dt
+        _fp_mtime = _fp_dt.datetime.fromtimestamp(os.path.getmtime(__file__)).strftime('%Y-%m-%d %H:%M:%S')
+    except Exception:
+        _fp_mtime = 'unknown'
+    print(f"[FLOAT-DISPATCH] 🔖 代码指纹 FLOAT-010 | main.py mtime={_fp_mtime} | file={os.path.abspath(__file__)}", flush=True)
+
+    # 启动时检测外部依赖，版本匹配则注入路径
+    inject_external_dependencies()
     
-    print("✅ [调试5/8] 向量记忆缓存已下线（上下文改用账本模式），跳过初始化")
-    print("✅ [调试6/8] 向量记忆缓存已下线")
+    # 【T-203】llm_client 导入与 init_llm() 移出启动主路径（frozen 实测该段 ~3.76s）：
+    #   llm_client.llm 现在是惰性代理（永不为 None），首次真正调用（如 /v1/chat/completions）
+    #   才导入 openai/httpx 并建客户端；api_server/api_models 的 `from llm_client import llm`
+    #   值快照拿到的也是同一个代理，不会取到 None。
+    
+    # ==============================================
+    # 【零风险终极方案】标准库导入路径优先级调整（完全不删除任何模块，零崩溃风险）
+    # 原理:
+    # 1. 已加载的模块（Python核心、PyInstaller启动钩子依赖）完全不碰，它们已经正常跑完启动流程，动了反而有风险
+    # 2. 仅调整导入路径优先级，让后续新导入标准库/导入标准库子模块时，优先加载系统Python的完整版本
+    # 3. 完全不需要维护白名单，不需要删除任何模块，100%不会出现删错核心模块的问题
+    # 4. 一劳永逸，不管Python/PyInstaller/依赖版本怎么升级都自动兼容，零维护成本
+    # ==============================================
+    if getattr(sys, 'frozen', False):
+        print(f"[{_boot_ts():6.2f}s] ✅ [调试4.6/8] 调整标准库导入路径优先级，强制使用系统完整版本...")
+        system_lib_path = None
+        try:
+            import subprocess
+            # 复用和依赖注入一致的逻辑获取系统Python标准库路径
+            python_cmd = get_system_python_cmd()
+            if python_cmd:
+                # 获取系统Python安装根目录
+                prefix_check = subprocess.run(
+                    python_cmd + ["-c", "import sys; print(sys.prefix)"],
+                    capture_output=True, text=True, timeout=5, creationflags=CREATE_NO_WINDOW
+                )
+                if prefix_check.returncode == 0:
+                    py_prefix = prefix_check.stdout.strip()
+                    system_lib_path = os.path.join(py_prefix, "Lib")
+                    # 兼容非Windows环境
+                    if not os.path.exists(system_lib_path):
+                        try:
+                            import sysconfig
+                            system_lib_path = sysconfig.get_path('stdlib')
+                        except:
+                            system_lib_path = None
+        except Exception as e:
+            print(f"⚠️ 获取系统标准库路径失败，将使用已注入路径: {str(e)}")
+        
+        adjusted_count = 0
+        if system_lib_path and os.path.exists(system_lib_path):
+            # 1. 把系统标准库路径插到sys.path最前面，优先级高于PyInstaller临时解压目录
+            # 后续新导入顶级标准库模块时，优先从系统路径找完整版本
+            if system_lib_path in sys.path:
+                sys.path.remove(system_lib_path)
+            sys.path.insert(0, system_lib_path)
+            adjusted_count += 1
+            
+            # 2. 遍历所有已加载的标准库包（有__path__属性的包，比如multiprocessing/concurrent/xml等）
+            # 把系统Lib路径下对应的包目录加到该模块的__path__最前面，解决子模块导入找不到的问题
+            # 后续导入子模块时，Python会优先从系统路径找完整子模块，不会因为主模块是PyInstaller打包的就找不到子模块
+            for mod_name, mod in list(sys.modules.items()):
+                # 只处理顶级标准库包（跳过子模块、非包模块、第三方模块、私有模块）
+                if '.' in mod_name or not hasattr(mod, '__path__'):
+                    continue
+                if mod_name not in sys.stdlib_module_names:
+                    continue
+                # 拼接系统标准库下对应的包目录路径
+                system_pkg_path = os.path.join(system_lib_path, mod_name)
+                if os.path.exists(system_pkg_path) and system_pkg_path not in mod.__path__:
+                    # 插到__path__最前面，优先级最高
+                    mod.__path__.insert(0, system_pkg_path)
+                    adjusted_count += 1
+            
+            # 【修复http包残缺问题】预先导入http标准库包，手动添加系统路径到__path__，解决PyInstaller打包的http缺少cookies等子模块问题
+            import http
+            system_http_path = os.path.join(system_lib_path, 'http')
+            if os.path.exists(system_http_path) and system_http_path not in http.__path__:
+                http.__path__.insert(0, system_http_path)
+                adjusted_count += 1
+            # 【修复logging包残缺问题】预先导入logging标准库包，手动添加系统路径到__path__，解决PyInstaller打包的logging缺少config等子模块问题
+            import logging
+            system_logging_path = os.path.join(system_lib_path, 'logging')
+            if os.path.exists(system_logging_path) and system_logging_path not in logging.__path__:
+                logging.__path__.insert(0, system_logging_path)
+                adjusted_count += 1
+        
+        # 仅清理明确排除的调试类标准库残缺占位模块（这些是非核心调试工具，零风险删除，后续导入自动加载系统完整版本）
+        debug_mods_to_clean = {'unittest', 'doctest', 'pdb', 'profile', 'pstats'}
+        cleaned_debug_count = 0
+        for mod_name in debug_mods_to_clean:
+            if mod_name in sys.modules:
+                del sys.modules[mod_name]
+                cleaned_debug_count += 1
+            # 从兼容包集合中移除，禁止导入钩子自动为这些模块创建空兼容子模块，确保后续导入加载系统完整版本
+            _compat_packages.discard(mod_name)
+        
+        print(f"✅ 标准库导入路径调整完成，共调整{adjusted_count}个路径优先级，清理{cleaned_debug_count}个调试类残缺模块占位，后续导入将自动使用系统Python完整版本")
+    
+    print(f"[{_boot_ts():6.2f}s] ✅ [调试5/8] 向量记忆缓存已下线（上下文改用账本模式），跳过初始化")
+    print(f"[{_boot_ts():6.2f}s] ✅ [调试6/8] 向量记忆缓存已下线")
     # 加载所有已安装插件
     from tool_template_manager import ToolTemplateManager
     ToolTemplateManager.load_plugins()
     print("✅ 插件加载完成")
     # 新增：初始化代码RAG知识库
     from rag_manager import rag_manager
-    print("✅ [调试6.5/8] 代码RAG知识库初始化完成")
-    print("✅ [调试7/8] 所有核心模块初始化完成，启动统一API服务")
+    print(f"[{_boot_ts():6.2f}s] ✅ [调试6.5/8] 代码RAG知识库初始化完成")
+    print(f"[{_boot_ts():6.2f}s] ✅ [调试7/8] 所有核心模块初始化完成，启动统一API服务")
     # 把当前主模块注册为main模块，解决api_server导入时找不到变量的问题
     import sys
     sys.modules['main'] = sys.modules['__main__']
@@ -1002,7 +1069,20 @@ if __name__ == "__main__":
     from auto_sync_monitor import start_monitor
     sync_thread = threading.Thread(target=start_monitor, daemon=True)
     sync_thread.start()
-    print("✅ [调试7.5/8] 文件变动自动同步监听服务已启动，文件变动实时同步")
+    print(f"[{_boot_ts():6.2f}s] ✅ [调试7.5/8] 文件变动自动同步监听服务已启动，文件变动实时同步")
+
+    # 【T-197】后台延迟预热向量检索依赖：启动主路径已不导入（约 12s），避免拖慢首屏；
+    #   延迟 45s 起守护线程，错开 30s 的「批量更新项目手册」（约 6s CPU），避免同时争抢 GIL/磁盘。
+    #   预热前若有 RAG 操作，rag_manager._ensure_ready() 会走同一把锁同步等待，不会重复导入。
+    def _warmup_rag_deps():
+        try:
+            time.sleep(45)
+            preload_rag_dependencies()
+            print(f"[{_boot_ts():6.2f}s] ✅ [预热] 向量检索依赖后台加载完成")
+        except Exception as _we:
+            print(f"⚠️ 向量检索依赖后台预热失败（不影响运行，首次 RAG 操作时会再次尝试）: {_we}")
+
+    threading.Thread(target=_warmup_rag_deps, name="rag-warmup", daemon=True).start()
     
     # 等待2秒确保所有服务启动完成
     time.sleep(2)

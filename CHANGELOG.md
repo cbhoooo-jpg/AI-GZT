@@ -6,6 +6,17 @@
 
 ## [Unreleased]
 
+### 启动性能优化（2026-12-21）
+
+- **分段计时**:`main.py` 8 处 `调试X/8` 打印点加相对进程创建的时间戳，启动分段耗时直接可读
+- **启动扫描剪枝**:`auto_sync_monitor.py` 初始扫描补 `prune_walk_dirs` 过滤噪声目录（约省 18s）；手册批量更新延迟 3s→30s 且每本让出事件循环；前端 `loadProjects` 提前并失败退避重试
+- **RAG 依赖延迟加载**:torch/scipy/sklearn/transformers 导入链与 `rag_manager` 模型加载改为首次使用时进行，`main.py` 新增幂等 `preload_rag_dependencies()`，`rag_manager._ensure_ready()` 首次使用才加载模型；模块级提前绑定 `rag_manager` 单例，避免值快照取到 None
+- **LLM 依赖延迟加载**:`llm_client` 导入与 `init_llm()` 移出启动主路径，改为 `_LazyLLM` 惰性代理 + `init_llm()` 双检加锁；frozen 侧启动省约 3.76s
+- **外部依赖注入精简**:4 个 subprocess 合并为 1 个，只注册真含 DLL 的目录，`.libs` 改后缀匹配
+- **daemon 插件加载**:`tool_template_manager.py` 的 daemon 分支插件加载改用 `spec_from_file_location` 按文件路径 import，修掉 frozen 态 `No module named 'plugins'`
+- **前端 @focus 修复**:`PageO0x2f.vue` 的 `@focus="loadProjects"` 改为 `loadProjects()`，修掉传参类型错
+- **启动日志清理**:`_cleanup_logs_dir` 清理候选排除 `crash_fatal.log`，消除启动时 `PermissionError` 红字
+
 ### 工程化与稳定性
 
 - **配置单一真源**:`_default_config` 为配置权威来源，`config.example.json` 由它生成，启动校验可回写；前端配置页仍有部分键无对应 UI
