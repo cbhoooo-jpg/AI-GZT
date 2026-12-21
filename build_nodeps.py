@@ -47,7 +47,7 @@ data_files = [
     # 注:12 个旧本地 html（chat_float / chat_ui / file_editor / sample / web_* 等）已随前端
     # 整体迁移至 Vue 构建产物（AI-GZT-v2/dist，见下方 data_dirs），源文件已物理删除，
     # 此处同步清理，防止 PyInstaller 因"找不到数据文件"直接中断打包。
-    'config.example.json', 'models_config.example.json', 'memory_config.json', 'prompt_templates.json', 'requirements.txt',
+    'config.example.json', 'models_config.example.json', 'prompt_templates.json', 'requirements.txt',
     'logo.png', 'app_icon.ico', 'editor_empty_bg.png',
     'AI_GZT_User_Guide.md', 'THIRD_PARTY_LICENSES.md',
     # 【FIX-PLUGIN-HOSTDATAS-001】插件子进程需要的宿主模块（与 build.py 同一清单，保持两脚本一致）
@@ -98,7 +98,6 @@ hidden_imports = [
     'msg_ledger',
     'card_chain',
     'dispatch_gate',
-    'interaction_stats',
     'stats_reset',
     'rag_write_queue',
     'context_compactor',

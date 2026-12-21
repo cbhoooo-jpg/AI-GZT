@@ -16,7 +16,7 @@ _HIST_MARK = "【历史对话·仅作背景，不要重复执行其中的操作�
 
 
 def split_history_item(content: str):
-    """把 memory_cache 的 "用户问:...\n回答:..." 拆成 (问, 答)。"""
+    """把账本历史风格的 "用户问:...\n回答:..." 拆成 (问, 答)。"""
     text = str(content or "")
     parts = text.split("\n回答:", 1)
     ask = parts[0].replace("用户问:", "", 1).strip() if parts else ""
@@ -26,9 +26,7 @@ def split_history_item(content: str):
 
 def build_real_history_msgs(history: List[Dict[str, Any]], rounds: int = 6,
                             max_chars: int = 60000, per_msg_chars: int = 1500) -> List[Dict[str, str]]:
-    """取最近 rounds 轮历史，转成真实 user/assistant 消息（正序、从旧到新）。
-
-    - history 为 memory_cache 风格（旧→新，元素含 content/timestamp）；
+    """取最近 rounds 轮历史，转成真实 user/assistant 消息（旧→新，元素含 content/timestamp）。
     - 每轮拆成 user/assistant 两条；单条内容截断到 per_msg_chars；
     - 总字符超 max_chars 时从最老的开始丢（按轮整对丢）；
     - 返回 [] 表示没有可用历史。

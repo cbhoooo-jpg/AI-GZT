@@ -4,10 +4,10 @@
   "source_lines": 11216,
   "source_sha1_12": "18947ff301c7",
   "generated_at": "2026-12-20",
-  "total": 145,
+  "total": 144,
   "by_method": {
    "DELETE": 2,
-   "GET": 68,
+   "GET": 67,
    "POST": 74,
    "PUT": 1
   },
@@ -16,7 +16,7 @@
    "memory": 1,
    "backup2": 13,
    "file": 13,
-   "orch": 11,
+   "orch": 10,
    "scheduler": 9,
    "chat": 8,
    "config": 7,
@@ -229,12 +229,6 @@
    "path": "/api/ctx/compact_sub",
    "handler": "manual_compact_sub",
    "line": 7154
-  },
-  {
-   "method": "GET",
-   "path": "/api/orch/interactions",
-   "handler": "get_interactions",
-   "line": 7185
   },
   {
    "method": "GET",

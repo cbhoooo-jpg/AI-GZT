@@ -444,15 +444,6 @@ async def reset_orch_stats():
     except Exception as e:
         return {"code": 500, "msg": f"清空失败:{e}", "data": None}
 
-@router.get("/api/orch/interactions")
-async def get_interactions(project: str = ""):
-    """主控交互统计:派发率/提问率/方案率（验证"少请示"）。"""
-    try:
-        import interaction_stats as _is
-        return {"code": 200, "msg": "ok", "data": _is.summary(project)}
-    except Exception as e:
-        return {"code": 500, "msg": f"交互统计获取失败:{e}", "data": None}
-
 @router.get("/api/orch/usage")
 async def orch_usage():
     """模型用量与缓存命中看板数据（真实 usage 优先，次级为估算）。"""
@@ -503,7 +494,12 @@ async def orch_secondary_history(session_id: str = "default", slot: int = 0, pro
     """
     try:
         import orchestrator as orch
-        return {"code": 200, "msg": "ok", "data": orch.get_secondary_history(session_id, slot, project_name)}
+        # 次级历史读取含文件 I/O（压缩/落盘期间可能短暂等待）；必须丢线程池，
+        # 绝不能在 uvicorn 事件循环线程同步等待，否则会拖死整个前端。
+        _data = await asyncio.to_thread(
+            orch.get_secondary_history, session_id, slot, project_name
+        )
+        return {"code": 200, "msg": "ok", "data": _data}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"次级会话历史回读失败: {str(e)}")
 
@@ -538,4 +534,3 @@ async def bg_task_logs(task_id: str, session_id: str = "default", lines: int = 2
     if tail is None:
         raise HTTPException(status_code=404, detail="未找到属于当前会话的后台任务")
     return {"code": 200, "data": {"task_id": task_id, "tail": tail}}
-

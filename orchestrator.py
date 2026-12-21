@@ -947,6 +947,34 @@ def strip_tool_result_blocks(text: str) -> str:
     return "\n".join(_kept).strip()
 
 
+def _secondary_compaction_params(slot: int):
+    """读取次级槽位的 token 压缩参数，供所有历史落盘路径共用。"""
+    _win = 1000000
+    _ratio, _retain, _sum_cap = 0.5, 0.15, 20000
+    try:
+        _ctx_cfg = (_ctx_config().get("context") or {})
+        _slot_cfg = {}
+        try:
+            from model_registry import get_slot_config
+            _slot_cfg = get_slot_config(int(slot)) or {}
+        except Exception:
+            pass
+        _win = int(
+            _slot_cfg.get("context_window_tokens")
+            or _ctx_cfg.get("context_window_tokens", 1000000)
+            or 1000000
+        )
+        _sc = _slot_cfg.get("compaction") or {}
+        _ratio = float(_slot_cfg.get("compact_threshold_ratio")
+                       or _sc.get("threshold_ratio") or _ratio)
+        _retain = float(_slot_cfg.get("compact_retain_ratio")
+                        or _sc.get("retain_ratio") or _retain)
+        _sum_cap = int(_sc.get("summary_max_chars") or _sum_cap)
+    except Exception:
+        pass
+    return _win, _ratio, _retain, _sum_cap
+
+
 def _append_secondary_msg(slot: int, project_name: str, content: str) -> None:
     """追加一条次级记忆(结构与主模型 latest_chat_history_{项目}.json 逐字同构)
 
@@ -967,27 +995,7 @@ def _append_secondary_msg(slot: int, project_name: str, content: str) -> None:
     except Exception:
         rounds = 10
     # 【2026-12-13】token 压力同步压缩（阈值/保留按槽位配置）
-    try:
-        _ctx_cfg = (_ctx_config().get("context") or {})
-    except Exception:
-        _ctx_cfg = {}
-    _win = int(
-        (locals().get("cfg") or {}).get("context_window_tokens")
-        or _ctx_cfg.get("context_window_tokens", 1000000)
-        or 1000000
-    )
-    _ratio, _retain, _sum_cap = 0.5, 0.15, 20000
-    try:
-        from model_registry import get_slot_config as _gsc
-        _slotc = _gsc(int(slot)) or {}
-        _sc = _slotc.get("compaction") or {}
-        _ratio = float(_slotc.get("compact_threshold_ratio")
-                       or _sc.get("threshold_ratio") or _ratio)
-        _retain = float(_slotc.get("compact_retain_ratio")
-                        or _sc.get("retain_ratio") or _retain)
-        _sum_cap = int(_sc.get("summary_max_chars") or _sum_cap)
-    except Exception:
-        pass
+    _win, _ratio, _retain, _sum_cap = _secondary_compaction_params(slot)
     with _IO_LOCK:
         msgs = _load_secondary_history(slot, project_name)
         digest = _load_secondary_digest(slot, project_name)
@@ -1018,72 +1026,29 @@ def _sub_log(event: str, **kw) -> None:
 def _run_sub_compaction(slot: int, project_name: str, window: int,
                         threshold_ratio: float, retain_ratio: float,
                         summary_max_chars: int) -> None:
-    """次级历史：超 token 阈值时同步压缩，保留尾部，单摘要。"""
+    """次级历史压缩：复用主控同一套 compact_sync，且不再持有 _IO_LOCK 做网络调用。
+
+    压缩摘要可能耗时数十秒；持锁期间前端读取次级历史会阻塞事件循环。
+    因此这里与主控一致，直接调用 msg_ledger 版 compact_sync，让文件锁只在
+    load/save 的短暂 I/O 阶段持有。
+    """
     try:
         import context_compactor_tokens as _cct
-        import context_compactor as _cc
-        path = secondary_history_path(slot, project_name)
-        with _IO_LOCK:
-            msgs = _load_secondary_history(slot, project_name)
-            digest = _load_secondary_digest(slot, project_name)
-            est = _cct.estimate_tokens(msgs)
-            threshold = min(int(window * float(threshold_ratio or 0.5)),
-                            int(window) - 8192 - 65536)
-            try:
-                import json as _j2, time as _t2, os as _o2
-                _d2 = _o2.path.join(_o2.path.dirname(_o2.path.abspath(__file__)), "logs")
-                _o2.makedirs(_d2, exist_ok=True)
-                with open(_o2.path.join(_d2, "compaction_events.jsonl"), "a", encoding="utf-8") as _f2:
-                    _f2.write(_j2.dumps({"ts": _t2.strftime("%Y-%m-%d %H:%M:%S"),
-                                         "event": "sub_check", "slot": slot,
-                                         "est": est, "threshold": threshold,
-                                         "ratio": threshold_ratio}, ensure_ascii=False) + "\n")
-            except Exception:
-                pass
-            if est <= threshold:
-                return
-            chunk, rest = _cct.split_for_retain(msgs, window, retain_ratio)
-            if not chunk:
-                return
-            text = _cc.messages_to_text(chunk, limit_chars=10 ** 9)
-            budget = max(1200, min(int(summary_max_chars or 20000),
-                                   _cct.summary_budget(len(text))))
-            _sub_log("sub_split", slot=slot, chunk=len(chunk), rest=len(rest),
-                     text_chars=len(text), budget=budget)
-            _sub_log("sub_summarizing", slot=slot, text_chars=len(text))
-            new_digest = _cct.summarize_chunked(int(slot), digest, text, budget)
-            _sub_log("sub_summary_done", slot=slot, summary_chars=len(new_digest or ""))
-            _save_secondary_state(slot, project_name, rest, new_digest)
-            _sub_log("sub_saved", slot=slot, digest_chars=len(new_digest or ""),
-                     rest=len(rest))
-        print(f"[Compactor] 次级槽位{slot} 同步压缩：{est} → {_cct.estimate_tokens(rest)} token，"
-              f"压 {len(chunk)} 留 {len(rest)}，摘要 {len(new_digest)} 字", flush=True)
-        try:
-            import json as _json_c, time as _time_c, os as _os_c
-            _d = _os_c.path.join(_os_c.path.dirname(_os_c.path.abspath(__file__)), "logs")
-            _os_c.makedirs(_d, exist_ok=True)
-            with open(_os_c.path.join(_d, "compaction_events.jsonl"), "a", encoding="utf-8") as _f:
-                _f.write(_json_c.dumps({"ts": _time_c.strftime("%Y-%m-%d %H:%M:%S"),
-                                        "event": "sub_compacted", "slot": slot,
-                                        "before_tokens": est,
-                                        "after_tokens": _cct.estimate_tokens(rest),
-                                        "compressed": len(chunk), "kept": len(rest),
-                                        "summary_chars": len(new_digest)},
-                                       ensure_ascii=False) + "\n")
-        except Exception:
-            pass
+        _rest = _cct.compact_sync(
+            str(project_name),
+            _secondary_ledger_session(int(slot)),
+            int(slot),
+            int(window),
+            float(threshold_ratio),
+            float(retain_ratio),
+            max_summary_chars=int(summary_max_chars or 20000),
+            event_prefix="sub_",
+        )
+        if _rest is not None:
+            print(f"[Compactor] 次级槽位{slot} 已复用主控 compact_sync 完成压缩", flush=True)
     except Exception as e:
         print(f"[Compactor] 次级压缩失败（保留原样）: {e}")
-        try:
-            import json as _j3, time as _t3, os as _o3
-            _d3 = _o3.path.join(_o3.path.dirname(_o3.path.abspath(__file__)), "logs")
-            _o3.makedirs(_d3, exist_ok=True)
-            with open(_o3.path.join(_d3, "compaction_events.jsonl"), "a", encoding="utf-8") as _f3:
-                _f3.write(_j3.dumps({"ts": _t3.strftime("%Y-%m-%d %H:%M:%S"),
-                                     "event": "sub_error", "slot": slot,
-                                     "msg": str(e)[:300]}, ensure_ascii=False) + "\n")
-        except Exception:
-            pass
+        _sub_log("sub_error", slot=slot, msg=str(e)[:300])
 
 
 # ============================ 角色池（自适应） ============================
@@ -4299,6 +4264,14 @@ def _run_task_impl(task_id: str, forced_slot: Optional[int] = None) -> None:
                 print(f"[Orchestrator] 次级真实消息历史保存失败，回退旧格式: {_hist_e}")
                 _answer_text = "\n".join([_purify_secondary_text(_p) for _p in _history_parts if _p]) or _purify_secondary_text(str(dev_report or ""))
                 _append_secondary_msg(dev_slot, _proj, f"用户问:主控输出（{_mp}）:{dev_prompt}\n回答:{_answer_text}")
+            else:
+                # 与旧落盘路径保持一致：真实消息落盘后必须立即检查 token 压缩，
+                # 否则新链路会绕过 _run_sub_compaction，历史会无限增长。
+                try:
+                    _win_c, _ratio_c, _retain_c, _sum_cap_c = _secondary_compaction_params(dev_slot)
+                    _run_sub_compaction(dev_slot, _proj, _win_c, _ratio_c, _retain_c, _sum_cap_c)
+                except Exception as _ce:
+                    print(f"[Orchestrator] 次级消息落盘后压缩检查失败（保留原账本）: {_ce}")
         else:
             _answer_text = "\n".join([_purify_secondary_text(_p) for _p in _history_parts if _p]) or _purify_secondary_text(str(dev_report or ""))
             _append_secondary_msg(dev_slot, _proj, f"用户问:主控输出（{_mp}）:{dev_prompt}\n回答:{_answer_text}")

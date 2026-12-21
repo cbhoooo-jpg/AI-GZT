@@ -3132,14 +3132,7 @@ async def _chat_impl(req: ChatRequest):
     except Exception as _e:
         _api._exc_trace("rag_queue_flush", _e)
 
-    # 【2026-12-06】交互打点:记录是否派发/是否提问/是否给方案，用于验证"少请示"
-    try:
-        import interaction_stats as _is
-        _is.record(current_project_name, req.session_id, str(response or ""), bool(_dispatched))
-    except Exception as _e:
-        if not isinstance(_e, ModuleNotFoundError):
-            _api._exc_trace("opt_import", _e)
-
+    # 【T-191】旧交互打点已下线（半死埋点，数据落冻结目录，随 T-191 一并清理）。
     # 新增:记录AI回复完成日志
     return {"response": response, "recalled_memory_count": len(recall_result["memory_recall"]), "session_id": req.session_id}
 

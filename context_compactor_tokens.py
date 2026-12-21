@@ -102,7 +102,8 @@ def compact_sync(project: str, session: str, slot: int, window: int,
                  threshold_ratio: float, retain_ratio: float,
                  output_reserve: int = OUTPUT_RESERVE_TOKENS,
                  safety: int = SAFETY_TOKENS,
-                 max_summary_chars: int = MAX_SUMMARY_CHARS) -> Optional[List[Dict[str, Any]]]:
+                 max_summary_chars: int = MAX_SUMMARY_CHARS,
+                 event_prefix: str = "") -> Optional[List[Dict[str, Any]]]:
     """需要时同步压缩，返回压缩后的消息；未触发返回 None。"""
     import msg_ledger as _ml
     msgs = _ml.load(project, session)
@@ -116,7 +117,7 @@ def compact_sync(project: str, session: str, slot: int, window: int,
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "compaction_events.jsonl"), "a", encoding="utf-8") as f:
             f.write(json.dumps({"ts": time.strftime("%Y-%m-%d %H:%M:%S"),
-                                "event": "check", "project": project, "session": session,
+                                "event": f"{event_prefix}check", "project": project, "session": session,
                                 "slot": slot, "est_tokens": est, "threshold": threshold,
                                 "ratio": threshold_ratio, "retain": retain_ratio},
                                ensure_ascii=False) + "\n")
@@ -141,7 +142,7 @@ def compact_sync(project: str, session: str, slot: int, window: int,
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "compaction_events.jsonl"), "a", encoding="utf-8") as f:
             f.write(json.dumps({"ts": time.strftime("%Y-%m-%d %H:%M:%S"),
-                                 "event": "compacted",
+                                 "event": f"{event_prefix}compacted",
                                  "project": project, "session": session, "slot": slot,
                                 "before_tokens": est, "after_tokens": estimate_tokens(rest),
                                 "compressed_messages": len(chunk), "kept_messages": len(rest),

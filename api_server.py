@@ -2626,7 +2626,7 @@ def _ctx_anchor_set(session_id: str, start: int) -> None:
 def _build_history_text(session_history: list, skip_last: int = 0) -> str:
     """方案B:历史记忆转文本块（倒序，最新在前），与向量召回一起放 tail 前部。
 
-    - 输入:memory_cache 风格 [{"content": "用户问:...回答:...", "timestamp": 毫秒}]；
+ - 输入:账本历史风格 [{"content": "用户问:...回答:...", "timestamp": 毫秒}]；
     - 输出:倒序文本块，空历史返回空串；
     - 只压缩不落盘，不影响任何记忆文件。
     """
