@@ -48,7 +48,7 @@ def main():
     check("裁剪后总长受控", sum(len(m["content"]) for m in got) <= 250, got)
 
     # 非法角色被过滤
-    ML.save(proj, sid, [{"role": "tool", "content": "x"}, {"role": "user", "content": "ok"}])
+    ML.save(proj, sid, [{"role": "invalid", "content": "x"}, {"role": "user", "content": "ok"}])
     check("非法角色被丢弃", [m["role"] for m in ML.load(proj, sid)] == ["user"], ML.load(proj, sid))
 
     # clear

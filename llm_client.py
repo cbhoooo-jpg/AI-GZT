@@ -257,6 +257,34 @@ def _process_multimodal_messages(messages: List[dict]) -> List[dict]:
     return processed
 
 
+def _tool_call_to_dict(tc) -> Optional[dict]:
+    """Convert SDK/object or dict tool-call delta into a plain dict."""
+    try:
+        if isinstance(tc, dict):
+            fn = tc.get("function") or {}
+            return {
+                "index": int(tc.get("index", 0) or 0),
+                "id": str(tc.get("id") or ""),
+                "type": str(tc.get("type") or "function"),
+                "function": {
+                    "name": str(fn.get("name") or "") if isinstance(fn, dict) else "",
+                    "arguments": str(fn.get("arguments") or "") if isinstance(fn, dict) else "",
+                },
+            }
+        fn = getattr(tc, "function", None)
+        return {
+            "index": int(getattr(tc, "index", 0) or 0),
+            "id": str(getattr(tc, "id", "") or ""),
+            "type": str(getattr(tc, "type", "function") or "function"),
+            "function": {
+                "name": str(getattr(fn, "name", "") or "") if fn is not None else "",
+                "arguments": str(getattr(fn, "arguments", "") or "") if fn is not None else "",
+            },
+        }
+    except Exception:
+        return None
+
+
 def _init_model(config: dict):
     """根据配置初始化模型实例"""
     global _model_instance, _model_type, OpenAI, CLOUD_MODEL_AVAILABLE
@@ -609,6 +637,14 @@ def chat_with(
                                     delta_data["content"] = delta.content
                                 if hasattr(delta, "reasoning_content") and delta.reasoning_content:
                                     delta_data["reasoning_content"] = delta.reasoning_content
+                                if getattr(delta, "tool_calls", None):
+                                    _tcs = []
+                                    for _tc in delta.tool_calls:
+                                        _d = _tool_call_to_dict(_tc)
+                                        if _d:
+                                            _tcs.append(_d)
+                                    if _tcs:
+                                        delta_data["tool_calls"] = _tcs
                                 if delta_data:
                                     yield {"choices": [{"delta": delta_data, "finish_reason": None}]}
                                 # 【2026-12-09】chat_with 这条路径也要识别 length:
@@ -641,7 +677,12 @@ def chat_with(
                 return {"choices": [{"message": {
                     "role": "assistant",
                     "content": msg.content,
-                    "reasoning_content": getattr(msg, "reasoning_content", "")
+                    "reasoning_content": getattr(msg, "reasoning_content", ""),
+                    "tool_calls": [
+                        _d for _d in (
+                            _tool_call_to_dict(_tc) for _tc in (getattr(msg, "tool_calls", None) or [])
+                        ) if _d
+                    ],
                 }}], "usage": getattr(response, "usage", None)}
         except Exception as e:
             error_msg = str(e)

@@ -66,6 +66,7 @@
 - **次级历史对齐主控**: 开发任务历史改为保存真实 user/assistant/工具结果消息序列（`messages_out`），不再把多轮 AI 与工具调用骨架拼成一条 `用户问/回答`；开发账本按真实消息流参与压缩，降低模拟工具结果与超长单条历史问题。
 - **DSML 单竖线协议识别**: `tool_protocol_guard` 与次级 DSML 兜底解析兼容 `<｜DSML｜ invoke ...>` 单竖线格式；主控/次级原生工具调用都会触发重发提醒，避免原始 DSML 直接留在聊天中。
 - **修复次级历史新链路漏压缩**: 真实消息落盘后重新调用 `_run_sub_compaction`，恢复 `sub_check` / `sub_compacted` 日志；此前新链路绕过旧 `_append_secondary_msg` 导致 596k token 历史未触发压缩。
+- **双模式思考/工具传输**: 模型配置增加 `reasoning_mode`（`deepseek_native` / `fallback_text`）；主控与次级共用 `message_context` 消息模型和 `native_tools` schema。原生模式使用 DeepSeek 原生工具调用并完整回传 reasoning；回退模式沿用文本工具协议且不发送 reasoning。
 - **次级压缩复用主控实现**: 开发历史压缩改用主控同一套 `compact_sync`，不再在 `_IO_LOCK` 内调用摘要模型；次级历史读取端点改为线程池执行，避免压缩期间阻塞事件循环导致整个前端无响应。
 - **主控用量采集修复**: 不再在 `finish_reason=stop` 时提前结束流读取，等待提供方在尾部补发的 usage chunk；修复主控槽位在统计看板中完全消失、缓存命中无法显示的问题。
 - **统一备份**:`.ai_backup/` 内容寻址快照 + 操作记录 + 默认开启的影子 Git；备份页支持恢复、删除、清理 30 天前、立即 Git 快照；旧 `/api/backup/*` 接口与旧备份列表/恢复逻辑退役

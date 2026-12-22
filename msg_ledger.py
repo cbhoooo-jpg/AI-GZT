@@ -26,7 +26,7 @@ else:
 _LEDGER_DIR = os.path.join(_BASE_DIR, "sessions", "ledger")
 _LOCK = threading.Lock()
 
-_ALLOWED_ROLES = ("user", "assistant", "system")
+_ALLOWED_ROLES = ("user", "assistant", "system", "tool")
 _DIGEST_MARK = "【会话摘要"
 _IMAGE_OMITTED = "[图片已省略：图片 base64 数据不写入消息账本，原始附件仍保存在附件目录]"
 

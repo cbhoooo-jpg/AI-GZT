@@ -27,6 +27,7 @@ class ModelConfigSaveRequest(BaseModel):
     temperature: Optional[float] = None
     max_tokens: Optional[int] = None
     max_reply_rounds: Optional[int] = None
+    reasoning_mode: Optional[str] = None
     context_window_tokens: Optional[int] = None
     compact_threshold_ratio: Optional[float] = None
     compact_retain_ratio: Optional[float] = None

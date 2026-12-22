@@ -536,6 +536,7 @@ _MODEL_SLOT_FIELDS = {
     "temperature": 0.5,       # 温度参数
     "max_tokens": 0,          # 单次输出上限（0=自动，调用时不发送该参数，自动使用模型上限）
     "max_reply_rounds": 20,   # 每轮回复次数上限（承接旧界面「回复上限」的循环次数语义）
+    "reasoning_mode": "fallback_text",  # deepseek_native=原生tools+完整reasoning / fallback_text=文本工具协议不回放reasoning
     "context_window_tokens": 1000000,  # 该模型的上下文窗口（0=回退全局 context_window_tokens）
     "compact_threshold_ratio": 0.35,  # 上下文压缩阈值（占窗口比例）
     "compact_retain_ratio": 0.10,     # 压缩后保留比例
@@ -3341,7 +3342,6 @@ from api_chat import chat, ChatRequest  # noqa: E402,F401
 if __name__ == "__main__":
     start_api_server()
     input("按任意键停止服务...")
-
 
 
 

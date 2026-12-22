@@ -51,6 +51,34 @@
         </div>
         <div v-if="!usage.slots.length" class="usage-empty">暂无用量（跑几轮对话或任务后出现）</div>
       </div>
+
+      <div class="stats-card">
+        <div class="stats-card-hd">
+          <span>当前项目账本占用</span>
+          <span class="stats-note">
+            {{ ledger.project_name || '当前项目' }} · 主控 default / 次级 sec_slotN · token 为估算值（包含 reasoning 与工具结果）
+          </span>
+        </div>
+        <div class="ledger-row ledger-row-head">
+          <span>模型 / 角色</span><span>账本</span><span>条数</span><span>上下文 token</span>
+          <span>窗口占用</span><span>压缩阈值占用</span><span>reasoning</span>
+        </div>
+        <div v-for="l in ledger.slots" :key="l.slot" class="ledger-row" :title="l.updated_at ? '最后更新：' + l.updated_at : '尚无账本'">
+          <span class="ledger-model">
+            {{ l.slot }} · {{ l.role_name }}
+            <em class="est">{{ l.model_name || '空模型' }}</em>
+          </span>
+          <span>{{ l.kind === 'main' ? '主控' : '次级' }}</span>
+          <span>{{ l.messages }}</span>
+          <span>{{ formatTokens(l.tokens) }} / {{ formatTokens(l.threshold_tokens) }}</span>
+          <span>{{ l.window_usage_percent === null ? '—' : l.window_usage_percent + '%' }}</span>
+          <span :class="{ 'usage-warn': l.threshold_usage_percent !== null && l.threshold_usage_percent >= 85 }">
+            {{ l.threshold_usage_percent === null ? '—' : l.threshold_usage_percent + '%' }}
+          </span>
+          <span>{{ l.reasoning_messages }} 条 · {{ formatTokens(l.reasoning_chars) }} 字<template v-if="l.digest_chars"> · 摘要 {{ l.digest_chars }} 字</template></span>
+        </div>
+        <div v-if="!ledger.slots.length" class="usage-empty">暂无账本数据</div>
+      </div>
     </div>
   </LayoutPageO0x2f>
 </template>
@@ -80,10 +108,40 @@ interface UsageRow {
   cache_hit_rate: number | null
   cache_hit_source?: string
 }
+interface LedgerRow {
+  slot: number
+  session: string
+  kind: 'main' | 'secondary'
+  role_name: string
+  model_name: string
+  reasoning_mode: string
+  messages: number
+  tokens: number
+  context_window_tokens: number
+  threshold_tokens: number
+  threshold_ratio: number
+  window_usage_percent: number | null
+  threshold_usage_percent: number | null
+  reasoning_messages: number
+  reasoning_chars: number
+  tool_messages: number
+  digest_chars: number
+  updated_at: string
+}
+interface LedgerData {
+  project_name: string
+  generated_at: string
+  slots: LedgerRow[]
+}
 
 const resetting = ref(false)
 const metrics = ref<MetricsSummary | null>(null)
 const usage = ref<{ slots: UsageRow[] }>({ slots: [] })
+const ledger = ref<LedgerData>({ project_name: '', generated_at: '', slots: [] })
+
+function formatTokens(v: number) {
+  return Number(v || 0).toLocaleString('en-US')
+}
 
 async function loadMetrics() {
   try {
@@ -96,9 +154,16 @@ async function loadUsage() {
     usage.value = d || { slots: [] }
   } catch { /* 忽略 */ }
 }
+async function loadLedger() {
+  try {
+    const d = await get<LedgerData>('/api/orch/ledger_sizes')
+    ledger.value = d || { project_name: '', generated_at: '', slots: [] }
+  } catch { /* 忽略 */ }
+}
 function loadAll() {
   loadMetrics()
   loadUsage()
+  loadLedger()
 }
 
 async function resetStats() {
@@ -107,7 +172,7 @@ async function resetStats() {
   try {
     const r = await post<{ msg?: string }>('/api/orch/stats/reset', {})
     window.alert(r?.msg || '已清空统计')
-    await Promise.all([loadMetrics(), loadUsage()])
+    await Promise.all([loadMetrics(), loadUsage(), loadLedger()])
   } catch (e) {
     window.alert('清空失败：' + String(e))
   } finally {
@@ -119,14 +184,14 @@ onMounted(loadAll)
 </script>
 
 <style scoped>
-.stats-wrap { padding: 16px; display: flex; flex-direction: column; gap: 12px; min-height: 40px; flex-grow: 1; background: #fff; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,.1); box-sizing: border-box; }
+.stats-wrap { padding: 16px; display: flex; flex-direction: column; gap: 12px; min-height: 0; flex: 1 1 0; overflow-y: auto; overscroll-behavior: contain; background: #fff; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,.1); box-sizing: border-box; }
 .stats-hd { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 40px; }
 .stats-actions { display: flex; align-items: center; justify-content: flex-end; gap: 12px; }
 .stats-title { margin: 0; font-size: 20px; font-weight: 600; line-height: 1.4; color: #1f2329; }
 .stats-btn { height: 32px; font-size: 14px; padding: 0 16px; border: none; background: var(--primary); color: #fff; border-radius: 4px; cursor: pointer; }
 .stats-btn-danger { color: #f53f3f; background: #fff; border: 1px solid #f53f3f; }
 .stats-btn-danger[disabled] { opacity: 0.6; cursor: not-allowed; }
-.stats-card { border: 1px solid #e5eaf2; border-radius: 8px; overflow: hidden; background: #fff; }
+.stats-card { flex: 0 0 auto; border: 1px solid #e5eaf2; border-radius: 8px; overflow: hidden; background: #fff; }
 .stats-card-hd { display: flex; align-items: center; gap: 10px; padding: 10px 12px; background: #f7f9fc; }
 .stats-card-hd > span:first-child { font-size: 13px; font-weight: 600; color: #334155; }
 .stats-note { font-size: 11px; color: #8a94a6; }
@@ -138,4 +203,8 @@ onMounted(loadAll)
 .usage-warn { color: #b23b3b; font-weight: 600; }
 .est { font-size: 10px; color: #8a94a6; margin-left: 4px; font-style: normal; }
 .usage-empty { padding: 14px; font-size: 12px; color: #8a94a6; text-align: center; }
+.ledger-row { display: grid; grid-template-columns: 1.6fr .55fr .5fr 1.25fr .8fr 1fr 1.2fr; gap: 6px; padding: 7px 12px; font-size: 12px; color: #334155; border-top: 1px solid #eef2f8; }
+.ledger-row-head { background: #fbfcfe; color: #8a94a6; font-size: 11px; }
+.ledger-model { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ledger-model .est { margin-left: 6px; }
 </style>

@@ -21,6 +21,8 @@ from sse_starlette import EventSourceResponse
 router = APIRouter()
 
 import api_server as _api  # noqa: E402
+import message_context as _msgctx  # noqa: E402
+import native_tools as _native_tools_mod  # noqa: E402
 
 # OpenAI兼容接口请求模型
 class ChatCompletionMessage(BaseModel):
@@ -213,6 +215,8 @@ async def _chat_impl(req: ChatRequest):
     from model_registry import get_slot_config as _get_slot_config
     _slot_no = int(getattr(req, "model_slot", 1) or 1)
     _slot_cfg = _get_slot_config(_slot_no) or {}
+    _reasoning_mode = _msgctx.get_reasoning_mode(_slot_no)
+    _native_mode = _reasoning_mode == _msgctx.REASONING_MODE_NATIVE
     _persona_name = str(_slot_cfg.get("persona_name", "") or "")
     _persona_prompt = str(_slot_cfg.get("persona_prompt", "") or "").strip()
     # 固定召回（工具+预留插槽）拼入系统prompt，不占用上下文配额
@@ -597,6 +601,14 @@ async def _chat_impl(req: ChatRequest):
         print(f"⚠️ 卡片链注入失败（不影响主对话）: {_cbe}")
     # 【历史对话】不再拼成字符串塞进 system（原「最近N轮对话」段已删除），
     # 改为下方 conv_msgs 构造的真实 user/assistant 消息对，保证历史在前、身份规则在后紧邻生成
+    if _native_mode:
+        # 原生 tools 模式下不能继续要求模型输出平台文本工具块，否则模型会
+        # 收到两套互相冲突的调用格式。追加在最后，覆盖前面固定提示中的文本协议要求。
+        sys_tail += (
+            "\n【原生工具模式】当前使用 API tools 原生工具调用；"
+            "需要调用工具时必须使用原生 tool calls，不要输出【工具调用开始】文本块。"
+            "工具结果由系统以 tool 消息回传。\n"
+        )
 
     # 4. 先打印调试上下文，再调用模型推理
     # 调试用:打印最终传给模型的两段 system（head/tail），不需要可以注释
@@ -679,6 +691,8 @@ async def _chat_impl(req: ChatRequest):
     while current_calls < max_tool_calls:
         # CTX-ORDER-001:每轮调用模型前重新组装 messages（末尾 system 恒紧邻生成）
         messages = _api._compose_chat_messages(sys_head, conv_msgs, sys_tail, _api.SUPPORT_MULTI_SYSTEM)
+        # 内部消息使用 reasoning/tool_calls 字段；真正发往 provider 时再按模式转换。
+        messages = _msgctx.to_provider_messages(messages, _reasoning_mode)
         # 连续50次错误自动停止，避免死循环
         if consecutive_errors >= 50:
             response += "\n⚠️ 已连续50次执行错误，自动停止当前任务，请检查指令是否正确。"
@@ -720,6 +734,8 @@ async def _chat_impl(req: ChatRequest):
             if _reasoning_on:
                 # 双保险口径:方舟（doubao-seed 系）认 thinking；OpenAI 系认 reasoning_effort；互不认均为无害透传
                 _slot_call_kwargs["extra_body"] = {"thinking": {"type": "enabled"}, "reasoning_effort": "high"}
+            if _native_mode:
+                _slot_call_kwargs["tools"] = _native_tools_mod.build_native_tools(_slot_no)
             # 【2026-12-05】统一容错:任何可选参数（stream_options / extra_body）不被支持时，
             #   去掉该参数原样重试一次，绝不因为"想统计用量"而让整轮对话失败。
             async def _create_stream_with(kw):
@@ -789,6 +805,7 @@ async def _chat_impl(req: ChatRequest):
             current_calls += 1
             # 流式接收输出，逐块推送前端
             reasoning_content = ""
+            _native_tool_acc = {}
             
             # 用独立线程执行同步流式生成器，主事件循环只 await 队列，避免同步 next() 独占事件循环导致全站卡死
             _chunk_queue = asyncio.Queue()
@@ -876,6 +893,31 @@ async def _chat_impl(req: ChatRequest):
                 delta_content = (getattr(_delta, "content", None) if not isinstance(_delta, dict) else _delta.get("content")) or ""
                 # 直接读取模型返回的专用思考内容字段（豆包/深度思考模型原生支持，无需自己解析<|im_start|>标签）
                 delta_reasoning = (getattr(_delta, "reasoning_content", None) if not isinstance(_delta, dict) else _delta.get("reasoning_content")) or ""
+                # 原生 tools 模式：累计流式 tool_calls（按 index 合并 name/arguments）。
+                delta_tool_calls = (getattr(_delta, "tool_calls", None) if not isinstance(_delta, dict) else _delta.get("tool_calls")) or []
+                for _tc in delta_tool_calls:
+                    try:
+                        if isinstance(_tc, dict):
+                            _tidx = int(_tc.get("index", 0) or 0)
+                            _tid = str(_tc.get("id") or "")
+                            _tfn = _tc.get("function") or {}
+                            _tname = str(_tfn.get("name") or "") if isinstance(_tfn, dict) else ""
+                            _targs = str(_tfn.get("arguments") or "") if isinstance(_tfn, dict) else ""
+                        else:
+                            _tidx = int(getattr(_tc, "index", 0) or 0)
+                            _tid = str(getattr(_tc, "id", "") or "")
+                            _tfn = getattr(_tc, "function", None)
+                            _tname = str(getattr(_tfn, "name", "") or "") if _tfn is not None else ""
+                            _targs = str(getattr(_tfn, "arguments", "") or "") if _tfn is not None else ""
+                        _acc = _native_tool_acc.setdefault(_tidx, {"id": "", "name": "", "arguments": ""})
+                        if _tid:
+                            _acc["id"] = _tid
+                        if _tname:
+                            _acc["name"] = _tname
+                        if _targs:
+                            _acc["arguments"] += _targs
+                    except Exception:
+                        pass
                 current_response += delta_content
                 
                 # 推送思考内容（增量推送，无需等全部输出完）
@@ -981,6 +1023,58 @@ async def _chat_impl(req: ChatRequest):
                 "content": current_response.strip(),
                 "timestamp": time.time()
             })
+
+            if _native_mode:
+                _native_calls = []
+                for _nidx in sorted(_native_tool_acc):
+                    _nc = _native_tool_acc[_nidx]
+                    if not _nc.get("name"):
+                        continue
+                    _native_calls.append({
+                        "id": str(_nc.get("id") or f"call_{current_calls}_{_nidx}"),
+                        "type": "function",
+                        "function": {
+                            "name": str(_nc.get("name") or ""),
+                            "arguments": str(_nc.get("arguments") or "{}"),
+                        },
+                    })
+                if _native_calls:
+                    # 原生模式：assistant 保留完整 reasoning + tool_calls；工具结果走 role=tool。
+                    conv_msgs.append(_msgctx.assistant_message(
+                        current_response, reasoning_content, _native_calls, _reasoning_mode))
+                    response += current_response
+                    try:
+                        import orchestrator as _orch_native
+                    except Exception as _one:
+                        _orch_native = None
+                    for _ncall in _native_calls:
+                        _nname = str((_ncall.get("function") or {}).get("name") or "")
+                        _nargs_raw = str((_ncall.get("function") or {}).get("arguments") or "{}")
+                        _nres = ""
+                        try:
+                            _nargs = json.loads(_nargs_raw) if _nargs_raw.strip() else {}
+                            if not isinstance(_nargs, dict):
+                                _nargs = {}
+                        except Exception as _nje:
+                            _nargs = {}
+                            _nres = f"❌ 原生工具参数不是合法 JSON: {str(_nje)[:160]}"
+                        if not _nres:
+                            try:
+                                if _orch_native is None:
+                                    _nres = "❌ 原生工具执行器不可用"
+                                else:
+                                    _nres = await asyncio.to_thread(
+                                        _orch_native._execute_tool_sync, _nname, _nargs, req.session_id)
+                            except Exception as _nte:
+                                _nres = f"❌ 原生工具执行异常: {str(_nte)[:200]}"
+                        conv_msgs.append(_msgctx.tool_message(str(_nres or ""), str(_ncall.get("id") or ""), _nname))
+                    continue
+                # 正常最终回答：整段 reasoning 与正文分别保存。
+                if current_response.strip():
+                    conv_msgs.append(_msgctx.assistant_message(
+                        current_response, reasoning_content, None, _reasoning_mode))
+                    response += current_response
+                break
 
             all_exec_results = []
             # 新增:处理纯文本格式的工具调用请求，自动转换为模板生成的合法JSON指令
@@ -3706,4 +3800,3 @@ async def chat_completions(request: ChatCompletionRequest):
         return output
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-

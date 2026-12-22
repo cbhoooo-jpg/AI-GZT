@@ -613,7 +613,11 @@ def _normalize_secondary_messages(messages: List[dict]) -> List[dict]:
             out.append({"role": "assistant", "content": ans, "timestamp": ts})
             continue
         role = str(m.get("role") or "assistant")
-        if role not in ("user", "assistant", "system"):
+        # Native mode stores tool results as role=tool. Older secondary
+        # normalization turned them into assistant; repair that legacy shape.
+        if role == "assistant" and m.get("tool_call_id") and not m.get("tool_calls"):
+            role = "tool"
+        if role not in ("user", "assistant", "system", "tool"):
             role = "assistant"
         item = dict(m)
         item["role"] = role
@@ -1883,7 +1887,10 @@ def _call_model_stream(slot: int, messages: List[dict],
                        on_reasoning=None, on_content=None,
                        temperature: float = 0.5,
                        max_tokens: Optional[int] = None,
-                       usage_out: Optional[dict] = None):
+                       usage_out: Optional[dict] = None,
+                       tools: Optional[List[dict]] = None,
+                       tool_calls_out: Optional[List[dict]] = None,
+                       extra_request_kwargs: Optional[dict] = None):
     """流式调用入口（对齐主控 api_server /api/chat 的 stream 口径）
 
     - 优先走 llm_client.chat_with(stream=True):逐 delta 回调 on_reasoning / on_content，
@@ -1899,9 +1906,14 @@ def _call_model_stream(slot: int, messages: List[dict],
     from llm_client import chat_with
     full_content = ""
     full_reasoning = ""
+    _tc_acc = {}
     try:
+        _stream_kwargs = {"tools": tools} if tools else {}
+        if extra_request_kwargs:
+            _stream_kwargs.update(extra_request_kwargs)
         stream_resp = chat_with(int(slot), messages, temperature=temperature,
-                                max_tokens=max_tokens, stream=True, usage_out=usage_out)
+                                max_tokens=max_tokens, stream=True, usage_out=usage_out,
+                                **_stream_kwargs)
         # 兼容 llm_client 在无配置/异常时直接返回 dict（非生成器）的分支:直接降级整段
         if isinstance(stream_resp, dict) or not hasattr(stream_resp, "__iter__"):
             raise RuntimeError("stream 初始化失败（返回非迭代对象）")
@@ -1911,8 +1923,22 @@ def _call_model_stream(slot: int, messages: List[dict],
                 delta = choice.get("delta") or {}
                 r = str(delta.get("reasoning_content") or "")
                 c = str(delta.get("content") or "")
+                _tcs = delta.get("tool_calls") or []
             except Exception:
                 continue
+            for _tc in _tcs:
+                try:
+                    _idx = int(_tc.get("index", 0) or 0)
+                    _acc = _tc_acc.setdefault(_idx, {"id": "", "name": "", "arguments": ""})
+                    if _tc.get("id"):
+                        _acc["id"] = str(_tc.get("id"))
+                    _fn = _tc.get("function") or {}
+                    if _fn.get("name"):
+                        _acc["name"] = str(_fn.get("name"))
+                    if _fn.get("arguments"):
+                        _acc["arguments"] += str(_fn.get("arguments"))
+                except Exception:
+                    pass
             if r:
                 full_reasoning += r
                 if on_reasoning:
@@ -1927,6 +1953,22 @@ def _call_model_stream(slot: int, messages: List[dict],
                         on_content(c)
                     except Exception:
                         pass
+        if tool_calls_out is not None:
+            try:
+                for _idx in sorted(_tc_acc):
+                    _c = _tc_acc[_idx]
+                    if not _c.get("name"):
+                        continue
+                    tool_calls_out.append({
+                        "id": str(_c.get("id") or f"call_{_idx}"),
+                        "type": "function",
+                        "function": {
+                            "name": str(_c.get("name") or ""),
+                            "arguments": str(_c.get("arguments") or "{}"),
+                        },
+                    })
+            except Exception:
+                pass
         return full_content, full_reasoning
     except Exception as e:
         # 已收到部分增量（流式中途异常）→ 不降级整段，直接返回已收内容，避免"部分流式 + 整段"重复
@@ -2085,6 +2127,15 @@ def _build_secondary_sys_tail(slot: int) -> str:
         fv = str(cfg.get(fk, "") or "").strip()
         if fv:
             parts.append(fv)
+    # 开发角色的思考内容较长时，先约束“重复已验证事实”，不降低推理投入。
+    # 只对开发角色注入，避免把开发任务提示扩散到主控或其他岗位。
+    if int(slot) == 2 or "开发" in persona_name:
+        parts.append(
+            "【开发思考约束】思考以当前决策所需为限："
+            "不要重复任务目标、已读文件内容、已验证事实或已经回传的工具结果，"
+            "不要重述已经排除的方案；信息足够后直接调用工具或给出结论。"
+            "思考深度不因此设限，复杂问题可以充分推理。"
+        )
     try:
         import tool_registry as _tr2
         _mcp_tools2 = []
@@ -2241,10 +2292,17 @@ def _build_secondary_history(slot: Optional[int] = None, project_name: str = "")
             norm.append({"role": "user", "content": f"[{_ts_str}] {_ask}"})
             norm.append({"role": "assistant", "content": f"[{_ts_str}] {_ans}"})
         else:
-            norm.append({
+            _item = {
                 "role": str(m.get("role") or "assistant"),
                 "content": f"[{_ts_str}] {_strip_model_ts(_c)}",
-            })
+            }
+            # Native tool/reasoning history must survive the text-history
+            # projection; otherwise tool messages lose tool_call_id and the
+            # provider rejects the next request with 422.
+            for _k in ("reasoning", "reasoning_content", "tool_calls", "tool_call_id", "name"):
+                if _k in m and m.get(_k) not in (None, ""):
+                    _item[_k] = m.get(_k)
+            norm.append(_item)
     _digest_msg = None
     if _digest_txt:
         try:
@@ -2723,6 +2781,11 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
     accumulated: List[str] = []
     _native_retry = 0
     total = max(1, int(max_rounds or 1))
+    import message_context as _mc_native
+    import native_tools as _nt_native
+    _reasoning_mode = _mc_native.get_reasoning_mode(int(slot))
+    _native_mode = _reasoning_mode == _mc_native.REASONING_MODE_NATIVE
+    _native_tools = _nt_native.build_native_tools(int(slot)) if _native_mode else []
     # CTX-ORDER-001:分离 head(项目上下文) / tail(人设+工具+规则)，累积区 conv 不含这两段；
     # 每轮调用前重新组装，保证末尾 system 恒紧邻生成；工具结果 append 到 conv 后 tail 仍在末尾。
     # 末尾/开头不是 system 时（旧调用形态）原样透传，零回归。
@@ -2732,10 +2795,17 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
     _head_txt = ""
     if conv and conv[0].get("role") == "system":
         _head_txt = str(conv.pop(0).get("content") or "")
+    if _native_mode:
+        _tail_txt += (
+            "\n【原生工具模式】当前使用 API tools 原生工具调用；"
+            "需要调用工具时必须使用原生 tool calls，不要输出【工具调用开始】文本块。"
+            "工具结果由系统以 tool 消息回传。\n"
+        )
     # 只记录本次任务新增的真实消息；conv 中的历史来自账本，不能再次落盘造成翻倍。
     _new_start = max(0, len(conv) - 1)
     _empty_rounds = 0  # 【2026-12-09】空正文轮次计数（只有思考、没有正文）
     _task_progress = False  # 【阶段二 P2】本轮是否通过 task_* 提交了进展
+    _exhausted = False  # 原生/文本工具循环用完轮次仍没有最终回报
     for round_no in range(1, total + 1):
         # 流式改造:逐 delta 实时推送真思考 + 正文，让次级窗口具备与主对话页一致的逐字流式观感
         # CTX-ORDER-001:每轮重组消息——复用主控同一把尺子（含 SUPPORT_MULTI_SYSTEM 降级），主次不漂移。
@@ -2747,6 +2817,7 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
         except Exception as _e_cm:
             print(f"[Orchestrator] 消息组装失败(降级直传): {str(_e_cm)[:120]}")
             _call_msgs = list(conv) + ([{"role": "system", "content": _tail_txt}] if _tail_txt else [])
+        _call_msgs = _mc_native.to_provider_messages(_call_msgs, _reasoning_mode)
         # 说明:
         #   ① 回调 on_reasoning → ai_reasoning（真思考，来自 delta.reasoning_content）
         #   ② 回调 on_content   → ai_output_stream（正文，含工具调用指令块）
@@ -2777,6 +2848,7 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
                 print(f"[Orchestrator] ai_output_stream 推送失败(忽略): {str(_e)[:120]}")
 
         _usage_out = {}
+        _native_calls: List[dict] = []
         try:
             # 流式入口:同一次调用里同时拿到「正文 + 真思考」（避免为拿思考再调一次模型）
             # CTX-ORDER-001:传组装后的消息（head + conv + tail），累积区 conv 不动
@@ -2790,6 +2862,13 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
                 on_reasoning=_on_reasoning_chunk, on_content=_on_content_chunk,
                 temperature=temperature, max_tokens=max_tokens,
                 usage_out=_usage_out,
+                tools=(_native_tools if _native_mode else None),
+                tool_calls_out=(_native_calls if _native_mode else None),
+                extra_request_kwargs=(
+                    {"top_p": 0.9, "extra_body": {"thinking": {"type": "enabled"},
+                                                  "reasoning_effort": "high"}}
+                    if _native_mode else None
+                ),
             )
         except Exception as e:
             # 【2026-12-04 修正】模型调用失败必须上抛:
@@ -2825,6 +2904,49 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
             pass
         cur = str(text or "")
         reasoning = str(reasoning or "")
+        if _native_mode:
+            if _native_calls:
+                conv.append(_mc_native.assistant_message(cur, reasoning, _native_calls, _reasoning_mode))
+                try:
+                    push_secondary_event(session_id, "ai_output", cur, slot=slot, project=project)
+                except Exception:
+                    pass
+                for _ncall in _native_calls:
+                    _nname = str((_ncall.get("function") or {}).get("name") or "")
+                    _nargs_raw = str((_ncall.get("function") or {}).get("arguments") or "{}")
+                    _nres = ""
+                    try:
+                        _nargs = json.loads(_nargs_raw) if _nargs_raw.strip() else {}
+                        if not isinstance(_nargs, dict):
+                            _nargs = {}
+                    except Exception as _nje:
+                        _nargs = {}
+                        _nres = f"❌ 原生工具参数不是合法 JSON: {str(_nje)[:160]}"
+                    if not _nres:
+                        try:
+                            _nres = _execute_tool_sync(_nname, _nargs, session_id)
+                        except Exception as _nte:
+                            _nres = f"❌ 原生工具执行异常: {str(_nte)[:200]}"
+                    conv.append(_mc_native.tool_message(str(_nres or ""), str(_ncall.get("id") or ""), _nname))
+                continue
+            if not cur.strip():
+                # 原生模式也可能只有 reasoning 没有正文；不能把空正文当成
+                # “任务已完成”静默闭环。先纠偏两次，仍为空则按未完成处理。
+                _empty_rounds += 1
+                if _empty_rounds <= 2 and round_no < total:
+                    conv.append({"role": "user", "content": (
+                        "⚠️【系统提示】你上一轮没有输出任何正文（只有思考内容）。"
+                        "请直接输出任务结论与 @玲珑 回报，不要只思考。")})
+                    continue
+                _exhausted = True
+                break
+            conv.append(_mc_native.assistant_message(cur, reasoning, None, _reasoning_mode))
+            accumulated.append(cur)
+            try:
+                push_secondary_event(session_id, "ai_output", cur, slot=slot, project=project)
+            except Exception:
+                pass
+            break
         # 【2026-12-09】空正文自愈:模型有时只输出思考(reasoning)、正文为空，
         #   旧逻辑会把它当成"无工具且无@主控"→ 任务中断（实测"空转型"中断）。
         #   这里先回灌一句提示让它继续，连续 2 次仍空才走中断判定。
@@ -3058,6 +3180,26 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
                 "🛑【系统强制提示】工具调用轮次即将用完，仅剩1次回复机会。"
                 "下一轮禁止再出现任何工具调用标记，必须立即停止调用工具并直接输出当前任务的阶段性总结:"
                 "①已完成的内容与执行结果；②未完成的事项明确告知，顺延到下一轮任务中执行。")})
+    else:
+        # 第 total 轮仍然继续调用了工具（或原生响应为空），for 循环正常
+        # 走完而没有 break：这不是闭环，是轮次耗尽。
+        _exhausted = True
+    if _exhausted:
+        _exhaust_note = (
+            f"【任务状态】未完成：开发工具调用轮次达到上限（{total} 轮），"
+            "模型没有输出最终回报。请主控重新派发，或评估是否提高该槽位的回复上限。"
+        )
+        try:
+            if interrupt_out is not None and not interrupt_out:
+                interrupt_out.append(_exhaust_note)
+        except Exception:
+            pass
+        try:
+            conv.append({"role": "assistant", "content": _exhaust_note})
+            accumulated.append(_exhaust_note)
+        except Exception:
+            pass
+        print(f"[Orchestrator] 工具调用轮次耗尽: slot={slot} task={task_id} max_rounds={total}，按未完成处理")
     if messages_out is not None:
         try:
             _captured = [dict(m) for m in conv[_new_start:]]
@@ -4185,6 +4327,10 @@ def _run_task_impl(task_id: str, forced_slot: Optional[int] = None) -> None:
                 _close_report(dev_slot, _proj, f"开发调用失败:{str(e)[:150]}")
                 finalize(task_id, "已中止", f"开发调用失败:{str(e)[:150]}")
                 return
+
+            # 双重保险：任何路径返回空正文都不得被当成“已闭环”。
+            if not str(dev_report or "").strip() and not _interrupts:
+                _interrupts.append("开发未返回最终回报（空正文）")
 
             _verify_res = _run_verify_for_task(meta, task_id)
             if not _verify_res or not _verify_res.get("failed"):

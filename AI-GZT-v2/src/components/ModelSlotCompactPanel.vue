@@ -39,6 +39,13 @@
           <input class="box-input-93ypa" type="text" placeholder="如 1000000，0=使用全局" v-model.number="form.context_window_tokens" />
         </div>
         <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+          <p class="box-p-4ou8q">思考上下文</p>
+          <select class="box-input-93ypa" v-model="form.reasoning_mode">
+            <option value="fallback_text">文本回退（不传思考）</option>
+            <option value="deepseek_native">DeepSeek 原生工具 + 完整思考</option>
+          </select>
+        </div>
+        <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
           <p class="box-p-uos4m">压缩阈值（%）</p>
           <input class="box-input-weydu" type="text" placeholder="如 70" v-model.number="form.compact_threshold_pct" />
           <p class="box-p-uos4m">压缩后保留（%）</p>
@@ -133,6 +140,7 @@ const form = reactive<Record<string, any>>({
   compact_threshold_pct: '',
   compact_retain_pct: '',
   context_window_tokens: '',
+  reasoning_mode: 'fallback_text',
   stream_output: false,
   persona_name: '',
   persona_prompt: '',

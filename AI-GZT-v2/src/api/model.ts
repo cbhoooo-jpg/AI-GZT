@@ -33,6 +33,8 @@ export interface ModelConfig {
   max_tokens?: number
   /** 每轮回复次数上限（承接旧界面「回复上限」的循环次数语义） */
   max_reply_rounds?: number
+  /** 思考上下文模式：deepseek_native=原生 tools+完整 reasoning；fallback_text=文本协议不回放 reasoning */
+  reasoning_mode?: 'deepseek_native' | 'fallback_text'
   /** 该模型上下文窗口（tokens）；0/缺失 = 使用全局 context_window_tokens */
   context_window_tokens?: number
   /** 上下文压缩阈值（占窗口比例，0~1） */

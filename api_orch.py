@@ -466,6 +466,17 @@ async def orch_usage():
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"用量聚合失败: {str(e)}")
 
+
+@router.get("/api/orch/ledger_sizes")
+async def orch_ledger_sizes(project_name: str = ""):
+    """当前项目各模型账本占用（主控 default + 次级 sec_slotN，只读）。"""
+    try:
+        import ledger_stats as _ls
+        proj = str(project_name or "").strip() or str((_api.CURRENT_PROJECT or {}).get("project_name") or "default")
+        return {"code": 200, "msg": "ok", "data": _ls.build_ledger_sizes(proj)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"账本占用统计失败: {str(e)}")
+
 @router.get("/api/orch/running")
 async def orch_running():
     """正在执行 + 排队中的任务快照（派单窗轮询用，不依赖 SSE 信号）"""

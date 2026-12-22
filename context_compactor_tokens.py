@@ -50,6 +50,13 @@ def estimate_tokens(messages: List[Dict[str, Any]]) -> int:
                 text_chars += len(str(c or ""))
         except Exception:
             pass
+        # Native reasoning is part of the model-visible context and must count
+        # toward the compaction budget even when content is empty.
+        try:
+            text_chars += len(str(m.get("reasoning") or ""))
+            text_chars += len(str(m.get("reasoning_content") or ""))
+        except Exception:
+            pass
     return int(text_chars / CHARS_PER_TOKEN) + image_tokens + 8 * len(messages or [])
 
 
