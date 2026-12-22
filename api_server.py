@@ -779,6 +779,53 @@ _SERVER_PORT: int = 0
 _EVENT_LOOP_THREAD_ID: int = 0
 
 
+# ---- 【T-271】会话键复合:(project, session_id) → "project::session_id" ----
+def session_key(session_id: str, project: str = "") -> str:
+    """会话键复合:(project, session_id) → "project::session_id"。
+
+    - project 为空 → 取当前项目 CURRENT_PROJECT['project_name']，仍空 → 'default'
+    - 已含 "::" 的键原样返回（幂等，内部可反复归一化）
+    - sec_ 前缀通道（sec_{slot}_{project} / sec_dispatch_signal）本身已是项目维度命名，原样返回
+    """
+    sid = str(session_id or "default")
+    if "::" in sid or sid.startswith("sec_"):
+        return sid
+    p = str(project or "").strip()
+    if not p:
+        p = str((CURRENT_PROJECT or {}).get("project_name") or "").strip()
+    return f"{p or 'default'}::{sid}"
+
+
+class _SessionKeyDict(dict):
+    """【T-271】按键自动归一化为复合会话键的 dict。
+
+    旧调用点（如 _dispatch_from_response 里直接 `pop(req.session_id)`）无需改动，
+    读写同一复合键，保证空转计数不会因 key 形态不同而丢失。
+    """
+
+    @staticmethod
+    def _k(key):
+        return session_key(key) if isinstance(key, str) else key
+
+    def __getitem__(self, k):
+        return super().__getitem__(self._k(k))
+
+    def __setitem__(self, k, v):
+        super().__setitem__(self._k(k), v)
+
+    def __contains__(self, k):
+        return super().__contains__(self._k(k))
+
+    def get(self, k, default=None):
+        return super().get(self._k(k), default)
+
+    def pop(self, k, *a):
+        return super().pop(self._k(k), *a)
+
+    def setdefault(self, k, default=None):
+        return super().setdefault(self._k(k), default)
+
+
 # ---- B:回报合并队列（主控回合串行 + 5 秒合并窗口，2026-12-04） ----
 _WAKE_QUEUE: Dict[str, list] = {}
 _WAKE_LOCK = threading.Lock()
@@ -787,33 +834,37 @@ _PENDING_USER: Dict[str, list] = {}
 _PENDING_USER_LOCK = threading.Lock()
 
 
-def _pending_user_push(session_id: str, query: str) -> str:
+def _pending_user_push(session_id: str, query: str, project: str = "") -> str:
     import uuid as _uuid
     mid = _uuid.uuid4().hex[:10]
+    _k = session_key(session_id, project)   # 【T-271】复合键
     with _PENDING_USER_LOCK:
-        _PENDING_USER.setdefault(str(session_id or "default"), []).append(
+        _PENDING_USER.setdefault(_k, []).append(
             {"id": mid, "query": str(query or ""), "ts": time.time()})
     return mid
 
 
-def _pending_user_pop(session_id: str) -> list:
+def _pending_user_pop(session_id: str, project: str = "") -> list:
+    _k = session_key(session_id, project)   # 【T-271】复合键
     with _PENDING_USER_LOCK:
-        rows = _PENDING_USER.get(str(session_id or "default")) or []
-        _PENDING_USER[str(session_id or "default")] = []
+        rows = _PENDING_USER.get(_k) or []
+        _PENDING_USER[_k] = []
     return rows
 
 
-def _pending_user_has(session_id: str, mid: str) -> bool:
+def _pending_user_has(session_id: str, mid: str, project: str = "") -> bool:
+    _k = session_key(session_id, project)   # 【T-271】复合键
     with _PENDING_USER_LOCK:
-        return any(x.get("id") == mid for x in (_PENDING_USER.get(str(session_id or "default")) or []))
+        return any(x.get("id") == mid for x in (_PENDING_USER.get(_k) or []))
 
 
-def _pending_user_take(session_id: str, mid: str):
+def _pending_user_take(session_id: str, mid: str, project: str = ""):
+    _k = session_key(session_id, project)   # 【T-271】复合键
     with _PENDING_USER_LOCK:
-        rows = _PENDING_USER.get(str(session_id or "default")) or []
+        rows = _PENDING_USER.get(_k) or []
         hit = next((x for x in rows if x.get("id") == mid), None)
         if hit:
-            _PENDING_USER[str(session_id or "default")] = [x for x in rows if x.get("id") != mid]
+            _PENDING_USER[_k] = [x for x in rows if x.get("id") != mid]
         return hit
 
 
@@ -838,8 +889,9 @@ _MAIN_TURN_LOCKS: Dict[str, Any] = {}
 _MAIN_TURN_LOCKS_GUARD = threading.Lock()
 
 
-def _get_main_turn_lock(session_id: str):
-    key = str(session_id or "default")
+def _get_main_turn_lock(session_id: str, project: str = ""):
+    # 【T-271】复合键:不同项目的同名会话各自一把锁，互不排队
+    key = session_key(session_id, project)
     with _MAIN_TURN_LOCKS_GUARD:
         lk = _MAIN_TURN_LOCKS.get(key)
         if lk is None:
@@ -871,9 +923,16 @@ def _external_checkpoint(label: str) -> None:
 
 
 def _enqueue_scheduled_task(task: dict) -> None:
-    """定时任务到点：把消息投递到主控会话队列（与用户发消息同一执行链路）。"""
+    """定时任务到点：按任务记录的所属项目/会话投递主控队列（静默在目标项目跑，不切全局 CURRENT_PROJECT）。
+
+    【T-275】老任务没有 project_name/session_id 字段 → 传空 project、session 用 default
+    → 由 /api/chat 回退当前项目（现状行为），不报错、不迁移旧数据。
+    """
     body = f"【定时任务触发】{task.get('prompt', '')}"
-    _enqueue_main_wake(body, "定时任务", task_id=str(task.get("id") or ""), session_id="default")
+    _proj = str(task.get("project_name") or "").strip()
+    _sid = str(task.get("session_id") or "").strip() or "default"
+    _enqueue_main_wake(body, "定时任务", task_id=str(task.get("id") or ""),
+                       session_id=_sid, project=_proj)
 
 
 def _format_wake_batch(batch: list) -> str:
@@ -891,36 +950,47 @@ def _format_wake_batch(batch: list) -> str:
     return "\n".join(lines)[:8000]
 
 
-def _build_main_chat_payload(query: str, session_id: str) -> Dict:
+def _build_main_chat_payload(query: str, session_id: str, project: str = "") -> Dict:
     """内部唤醒主控时的请求体：与用户对话页请求参数保持一致。
 
     用户对话页固定发送 thinking=true、model_slot=1；开发回报、
     系统通知、定时任务等所有内部唤醒都必须走同一口径，避免
     同一会话在两条入口之间切换请求模式而破坏前缀缓存。
+    【T-275】project 非空才带（定时任务静默在所属项目跑）；普通唤醒不带 → 行为不变。
     """
-    return {
+    _p = {
         "query": str(query or ""),
         "session_id": str(session_id or "default"),
         "thinking": True,
         "attachments": [],
         "model_slot": 1,
     }
+    _proj = str(project or "").strip()
+    if _proj:
+        _p["project"] = _proj
+    return _p
 
 
 def _enqueue_main_wake(text: str, sender: str = "", task_id: str = "",
-                       session_id: str = "default") -> None:
-    """回报进队列（不直接唤醒）:由 worker 在合并窗口后统一提交。"""
+                       session_id: str = "default", project: str = "") -> None:
+    """回报进队列（不直接唤醒）:由 worker 在合并窗口后统一提交。
+
+    【T-275】project 非空 → 队列键用复合会话键（project::session，不同项目互不合并），
+    条目里带 session_id/project；worker 把 project 放进 /api/chat 请求体（静默在目标项目跑）。
+    """
     body = str(text or "").strip()
     if not body:
         return
-    key = str(session_id or "default")
+    _proj = str(project or "").strip()
+    key = session_key(session_id, _proj) if _proj else str(session_id or "default")
     with _WAKE_LOCK:
         q = _WAKE_QUEUE.setdefault(key, [])
         if task_id:
             # 同一任务只留最新一条，避免多次 report 堆成噪音
             q[:] = [it for it in q if it.get("task_id") != str(task_id)]
         q.append({"text": body, "sender": str(sender or ""),
-                  "task_id": str(task_id or ""), "ts": time.time()})
+                  "task_id": str(task_id or ""), "ts": time.time(),
+                  "session_id": str(session_id or "default"), "project": _proj})
         try:
             with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "wake_worker.log"), "a", encoding="utf-8") as _wf:
                 _wf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} enqueue task={task_id} len={len(body)}\n")
@@ -951,11 +1021,22 @@ def _wake_worker(session_id: str) -> None:
             print("[Wake] 端口未注入，丢弃本批回报")
             return
         query = _format_wake_batch(batch)
+        # 【T-275】本批的目标会话/项目（定时任务等带 project 的条目；普通回报为空 → 现状不变）
+        _sid_w = str(session_id or "default")
+        _proj_w = ""
+        for _it_b in batch:
+            if isinstance(_it_b, dict):
+                if _it_b.get("session_id"):
+                    _sid_w = str(_it_b.get("session_id") or _sid_w)
+                if _it_b.get("project"):
+                    _proj_w = str(_it_b.get("project") or "")
+        if "::" in _sid_w:
+            _sid_w = _sid_w.split("::", 1)[1]
         _resp_text = ""
         _status = "success"
         _err = ""
         try:
-            _trace_sched(f"wake_post_start session={session_id} batch={len(batch)}")
+            _trace_sched(f"wake_post_start session={_sid_w} project={_proj_w} batch={len(batch)}")
             import httpx
             _resp = None
             _last_err = ""
@@ -963,7 +1044,7 @@ def _wake_worker(session_id: str) -> None:
                 try:
                     _resp = httpx.post(
                         f"http://127.0.0.1:{port}/api/chat",
-                        json=_build_main_chat_payload(query, session_id),
+                        json=_build_main_chat_payload(query, _sid_w, _proj_w),
                         timeout=600,
                     )
                     if _resp.status_code == 200:
@@ -1013,8 +1094,25 @@ def _wake_worker(session_id: str) -> None:
                     _path = _tr.write_report(
                         _tid, _name,
                         _status, summary=_summary, detail=_resp_text, error=_err,
-                        triggered_at=str(it.get("ts_text") or ""), batch_ids=_ids)
+                        triggered_at=str(it.get("ts_text") or ""), batch_ids=_ids,
+                        project_name=str(it.get("project") or _task.get("project_name") or ""))
                     _sm.scheduler_manager.record_result(_tid, _status, _err, _summary)
+                    # 【T-276】定时任务回合写入目标项目对话历史（触发条 + 主控回复，source=scheduled）
+                    try:
+                        import api_chat as _ac_h
+                        _hproj = str(it.get("project") or _task.get("project_name")
+                                     or (CURRENT_PROJECT or {}).get("project_name") or "default")
+                        _ts_h = it.get("ts")
+                        _exec_at_h = (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(_ts_h)))
+                                      if _ts_h else time.strftime("%Y-%m-%d %H:%M:%S"))
+                        _ac_h.append_scheduled_history(
+                            _hproj, _tid, _name,
+                            prompt=str(_task.get("prompt") or ""),
+                            reply=_resp_text, status=_status, error=_err,
+                            report_file=os.path.basename(str(_path or "")),
+                            executed_at=_exec_at_h)
+                    except Exception as _e:
+                        _exc_trace("scheduled_history_append", _e)
                     try:
                         broadcast_scheduler_notice(
                             f"⏰ 定时任务【{_name}】执行{'成功' if _status == 'success' else '失败'}，报告已保存")
@@ -1454,17 +1552,33 @@ SSE_CONNECTIONS = {}
 # T-1572 加固:已知标记前缀白名单（工具执行结果 / 🔹 指令N执行结果），全/半角冒号由后续判据处理
 _TAG_PFX_RE = re.compile(r'^\s*(?:🔹\s*)?(?:工具执行结果|指令\d+执行结果)')
 
+# 【T-205】任务单整块（含闭合标记）:净化时先摘出保护，避免块内引用字样被工具块正则跨段吃掉
+_CARD_SPAN_RE = re.compile(r'【派发】[\s\S]*?【/派发】')
+
 def _clean_dispatch_text(text: str) -> str:
     """派发文本统一净化:轮次标记 / 编辑可视化块 / 工具调用块 / 裸工具调用 JSON。
 
     与 /api/chat 派发处的净化口径一致，供「按轮挑选」时复用（2026-12-04）。
     """
     t = str(text or "")
+    # 【T-205】任务单块内不净化:上面第三条工具块正则（工具调用…工具调用）会跨段匹配，
+    #   若任务单的参考里引用了同类标记字样，会把卡片的闭合标记一并吃掉 → 解析失败、派发静默丢失。
+    #   故先把【派发】…【/派发】整块摘出，只净化块外文本，最后原样放回。
+    _cards: list = []
+
+    def _stash(_m):
+        _cards.append(_m.group(0))
+        return f"\x00CARD{len(_cards) - 1}\x00"
+
+    t = _CARD_SPAN_RE.sub(_stash, t)
     t = re.sub(r'【第\d+轮交互】\s*\n?AI输出[:\uFF1A]\s*', '', t)
     t = re.sub(r'🔧 \*\*修改操作[\uFF1A:][^\n]*\*\*[\s\S]*?(?=\{\s*\n?\s*"(?:__template_version|name)"\s*:|🔧 \*\*修改操作[\uFF1A:]|【第\d+轮交互】|【工具调用|\Z)', '', t)
     t = re.sub(r'【工具调用[^\n]*】[\s\S]*?【工具调用[^\n]*】\s*', '', t)
     t = re.sub(r'\n{3,}', '\n\n', t).strip()
-    return _strip_naked_tool_json(t).strip()
+    t = _strip_naked_tool_json(t).strip()
+    for _i, _c in enumerate(_cards):
+        t = t.replace(f"\x00CARD{_i}\x00", _c)
+    return t
 
 
 def _select_dispatch_payload(round_texts, full_clean: str, pool, mode: str = "round"):
@@ -1741,8 +1855,12 @@ def _ensure_diag_watch():
 
 
 def push_sse_message(session_id: str, data: dict):
-    """线程安全的SSE消息推送，支持在子线程中调用，解决TestClient跨事件循环无法唤醒主循环Queue的问题"""
+    """线程安全的SSE消息推送，支持在子线程中调用，解决TestClient跨事件循环无法唤醒主循环Queue的问题
+
+    【T-271】入口统一归一化为复合会话键 (project::session_id)；sec_ 前缀通道与已复合键原样保留。
+    """
     global global_event_loop
+    session_id = session_key(session_id)
     # 方案A:实时累积本轮输出快照（不依赖SSE队列存活，断线期间仍持续累积，供前端切回补齐）
     # 【修复·根因级】原实现是 `if _snap is not None` —— 快照不存在就完全不累积。
     # 而 SESSION_LAST_OUTPUT 全项目只有一处创建（主控 POST /api/chat 时建 "default"），
@@ -1811,10 +1929,26 @@ def push_sse_message(session_id: str, data: dict):
     except Exception as _e:
         _exc_trace("sse_broadcast", _e)
 
+def broadcast_project_switched(project_name: str) -> int:
+    """【T-271】项目切换广播:发给所有已连接的主会话通道（不分项目）。
+
+    会话键复合后，单播 session_key("default") 只会落到「切换后」项目的那条通道，
+    仍订阅旧项目通道的窗口收不到 → 切项目时跨窗同步会断。这里对全部主通道广播。
+    """
+    _n = 0
+    for _k in list(SSE_CONNECTIONS.keys()):
+        if str(_k).startswith("sec_"):
+            continue
+        push_sse_message(_k, {"type": "project_switched", "project_name": project_name})
+        _n += 1
+    return _n
+
+
 def broadcast_scheduler_notice(text: str):
     """向所有活跃工作台会话广播一条定时任务系统通知（复用push_sse_message，非阻塞；不写历史、不污染推理流）"""
     for sid in list(SSE_CONNECTIONS.keys()):
-        if sid == "scheduler_task":
+        # 【T-271】键已复合为 project::session_id，scheduler_task 需按后缀判
+        if sid == "scheduler_task" or str(sid).endswith("::scheduler_task"):
             continue
         push_sse_message(sid, {"type": "scheduler_notice", "content": text})
 
@@ -1899,7 +2033,8 @@ CHAT_STOP_SIGNALS = set()
 # 【B2】确认预算观测:记录「自上次派发以来，主控与用户往返了几轮」
 #   口径:每次 /api/chat 未产生派发就 +1，派发时把当前值带进任务 meta 并清零。
 #   值越大说明"问得越多/动手越慢"，是确认预算的核心指标（不新增任何协议标记）。
-_MAIN_TURNS_SINCE_DISPATCH = {}
+# 【T-271】按键自动复合为 (project::session_id)，旧调用点 pop(req.session_id) 无需改动
+_MAIN_TURNS_SINCE_DISPATCH = _SessionKeyDict()
 
 # 全局事件循环引用，用于同步线程触发async操作
 global_event_loop = None
@@ -2763,11 +2898,12 @@ _LAST_BROADCAST_USER_MSG: Dict[str, deque] = {}
 
 
 # ========================== 通用文件上传接口 ==========================
-def get_real_physical_path(input_path: str) -> str:
+def get_real_physical_path(input_path: str, base_root: str = None) -> str:
     """
     将输入路径转换为标准化的真实物理绝对路径，兼容Windows/Mac/Linux
     统一使用/作为路径分隔符，自动解析./../等相对符号，兼容绝对路径/相对路径输入
     相对路径基准规则:优先使用当前选中项目根目录，未选中项目则使用仓库根目录
+    base_root（T-207）:回合级项目快照根目录；传入则用它做相对路径基准，不再读全局 CURRENT_PROJECT
     """
     if not input_path:
         return ""
@@ -2779,7 +2915,10 @@ def get_real_physical_path(input_path: str) -> str:
         norm_path = os.path.normpath(processed_path).replace("\\", "/")
         return norm_path
     # 第三步:相对路径:根据当前项目状态选择基准目录
-    if CURRENT_PROJECT["project_root"]:
+    if base_root is not None:
+        # 【T-207】调用方传了回合快照根目录:以它为准（空串=未选中项目，回退仓库根）
+        base_root = base_root.replace("\\", "/") if base_root else REPOSITORY_PATH.replace("\\", "/")
+    elif CURRENT_PROJECT["project_root"]:
         # 有选中项目:相对路径基准为当前项目根目录
         base_root = CURRENT_PROJECT["project_root"].replace("\\", "/")
     else:
@@ -2789,13 +2928,17 @@ def get_real_physical_path(input_path: str) -> str:
     norm_path = os.path.normpath(full_path).replace("\\", "/")
     return norm_path
 
-def get_relative_path(abs_path: str) -> str:
-    """将绝对路径转换为相对于当前基准目录（当前项目根/仓库根）的相对路径，统一使用/作为分隔符，路径在基准目录外则直接返回绝对路径"""
+def get_relative_path(abs_path: str, base_root: str = None) -> str:
+    """将绝对路径转换为相对于当前基准目录（当前项目根/仓库根）的相对路径，统一使用/作为分隔符，路径在基准目录外则直接返回绝对路径
+    base_root（T-207）:回合级项目快照根目录；传入则用它做基准，不再读全局 CURRENT_PROJECT"""
     if not abs_path:
         return ""
     norm_abs = abs_path.replace("\\", "/")
     # 选择基准目录
-    if CURRENT_PROJECT["project_root"]:
+    if base_root is not None:
+        # 【T-207】调用方传了回合快照根目录:以它为准（空串=未选中项目，回退仓库根）
+        base_root = base_root.replace("\\", "/") if base_root else REPOSITORY_PATH.replace("\\", "/")
+    elif CURRENT_PROJECT["project_root"]:
         base_root = CURRENT_PROJECT["project_root"].replace("\\", "/")
     else:
         base_root = REPOSITORY_PATH.replace("\\", "/")

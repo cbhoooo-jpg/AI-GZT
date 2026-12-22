@@ -57,6 +57,10 @@
                 <div class="tk-field-value">{{ currentTask.next_run_time || '无' }}</div>
               </div>
               <div class="tk-field">
+                <label class="tk-field-label">所属项目</label>
+                <div class="tk-field-value">{{ currentTask.project_name || '（当前项目）' }}</div>
+              </div>
+              <div class="tk-field">
                 <label class="tk-field-label">任务提示词</label>
                 <div class="tk-field-value tk-field-pre">{{ currentTask.prompt }}</div>
               </div>
@@ -94,6 +98,10 @@
               <div class="tk-form-group">
                 <label class="tk-field-label">任务名称</label>
                 <input class="tk-input" type="text" v-model="form.name" placeholder="例如:每日金融信息收集" />
+              </div>
+              <div class="tk-form-group">
+                <label class="tk-field-label">所属项目（到点静默在该项目原会话执行）</label>
+                <input class="tk-input" type="text" v-model="form.project_name" placeholder="留空 = 当前项目" />
               </div>
               <div class="tk-form-group">
                 <label class="tk-field-label">任务类型</label>
@@ -244,6 +252,10 @@ interface Task {
   schedule: TaskSchedule
   next_run_time?: string
   history?: TaskHistory[]
+  /** 【T-275】所属项目（到点静默在该项目原会话执行） */
+  project_name?: string
+  /** 【T-275】创建时的会话 ID */
+  session_id?: string
 }
 
 type TabKey = 'active' | 'completed' | 'cancelled'
@@ -269,7 +281,21 @@ const form = ref({
   hour: 9,
   minute: 0,
   runDate: '',
+  project_name: '',
+  session_id: 'default',
 })
+
+/** 【T-275】当前项目名（新建任务默认归属当前项目；到点静默在该项目原会话执行） */
+const curProjectName = ref('')
+async function loadCurrentProject() {
+  try {
+    const r = await fetch('/api/project/current')
+    const d = await r.json()
+    curProjectName.value = String(d?.project_name || '')
+  } catch (e) {
+    console.error('读取当前项目失败', e)
+  }
+}
 
 const filteredTasks = computed(() => tasks.value.filter((t) => t.status === currentTab.value))
 const currentTask = computed(() => tasks.value.find((t) => t.id === currentTaskId.value) || null)
@@ -324,7 +350,8 @@ function formatSchedule(task: Task): string {
 }
 
 /** 打开新建弹窗（重置表单） */
-function openCreateModal() {
+async function openCreateModal() {
+  await loadCurrentProject()
   isEdit.value = false
   currentTaskId.value = null
   form.value = {
@@ -339,6 +366,8 @@ function openCreateModal() {
     hour: 9,
     minute: 0,
     runDate: '',
+    project_name: curProjectName.value,
+    session_id: 'default',
   }
   modalVisible.value = true
 }
@@ -370,6 +399,8 @@ function editTask(id: string) {
     hour: Number(s.hour ?? 9),
     minute: Number(s.minute ?? 0),
     runDate: task.type === 'one_time' ? String(s.run_date ?? '').substring(0, 16) : '',
+    project_name: task.project_name || curProjectName.value,
+    session_id: task.session_id || 'default',
   }
   modalVisible.value = true
 }
@@ -407,6 +438,9 @@ async function saveTask() {
     schedule,
     prompt: form.value.prompt,
     status: 'active',
+    // 【T-275】所属项目与会话：到点静默在该项目原会话执行（不切全局项目）
+    project_name: form.value.project_name || curProjectName.value,
+    session_id: form.value.session_id || 'default',
   }
   try {
     let res: Response
@@ -505,7 +539,10 @@ async function selectReport(r: any) {
   } catch (e) { reportContent.value = '❌ 读取报告失败' }
 }
 
-onMounted(loadTasks)
+onMounted(() => {
+  loadTasks()
+  loadCurrentProject()
+})
 </script>
 
 <style scoped>

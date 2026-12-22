@@ -1,19 +1,25 @@
 # -*- coding: utf-8 -*-
 """Build OpenAI-compatible tool schemas from the AI_GZT tool registry."""
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 
-def _parse_sig(sig: str) -> List[str]:
-    names: List[str] = []
+def _parse_sig(sig: str) -> List[Tuple[str, bool]]:
+    """解析工具签名，返回 [(参数名, 是否必填)]。
+
+    约定（与 tool_registry.TOOLS 的 sig 一致）:带 `?` 后缀的是可选参数，不带 `?` 的是必填参数。
+    例: "file_name, start_line?, end_line?" -> [("file_name", True), ("start_line", False), ("end_line", False)]
+    """
+    params: List[Tuple[str, bool]] = []
     for part in str(sig or "").split(","):
-        name = part.strip()
-        if not name:
+        raw = part.strip()
+        if not raw:
             continue
-        name = name.rstrip("?").strip()
+        optional = raw.endswith("?")
+        name = raw.rstrip("?").strip()
         if name:
-            names.append(name)
-    return names
+            params.append((name, not optional))
+    return params
 
 
 def build_native_tools(slot: int = 1) -> List[Dict[str, Any]]:
@@ -34,11 +40,11 @@ def build_native_tools(slot: int = 1) -> List[Dict[str, Any]]:
         required: List[str] = []
         # Keep every parameter as a string: the existing tool executor accepts
         # the same textual values used by the platform text protocol.
-        for pname in _parse_sig(sig):
+        # 必填/可选来自签名里的 `?` 标记:不带 `?` 进 required，带 `?` 只进 properties。
+        for pname, is_required in _parse_sig(sig):
             props[pname] = {"type": "string"}
-        # Required is deliberately left empty. Existing tools validate required
-        # arguments and return an actionable error, which is safer than forcing
-        # the model to guess schema-level defaults for complex tools.
+            if is_required:
+                required.append(pname)
         tools.append({
             "type": "function",
             "function": {

@@ -84,6 +84,11 @@ async def create_scheduler_task(req: Request):
     import api_server as _api  # T-174
     """创建定时任务"""
     data = await req.json()
+    # 【T-275】未显式指定项目/会话 → 记创建时的当前项目与 default 会话（兼容老前端）
+    if not str((data or {}).get("project_name") or "").strip():
+        data["project_name"] = str((_api.CURRENT_PROJECT or {}).get("project_name") or "")
+    if not str((data or {}).get("session_id") or "").strip():
+        data["session_id"] = "default"
     task = _api.scheduler_manager.create_task(data)
     _api.add_operation_log("定时任务", f"✅ 创建定时任务成功:{task['name']}")
     return task
@@ -183,7 +188,8 @@ async def switch_project(req: SwitchProjectRequest):
         # 【强绑定·B1】切换成功 → 向 default 通道广播 project_switched（主窗 + 悬浮窗实时同达）
         # 复用现成 push_sse_message/SSE_CONNECTIONS 订阅池，不新建通道；该事件不在回放白名单，不写历史
         # 位置固定在成功分支内，异常分支不广播（避免把失败切换同步出去）
-        _api.push_sse_message("default", {"type": "project_switched", "project_name": req.project_name})
+        # 【T-271】会话键复合后，切项目广播必须发给所有主通道（不分项目），否则旧项目通道收不到
+        _api.broadcast_project_switched(req.project_name)
         print(f"✅ 已切换到项目【{req.project_name}】，根目录:{_api.CURRENT_PROJECT['project_root']}")
         return {"code": 200, "msg": f"已切换到项目【{req.project_name}】", "file_list": file_list}
     except Exception as e:

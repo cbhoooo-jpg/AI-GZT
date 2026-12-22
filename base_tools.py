@@ -25,6 +25,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -51,8 +52,22 @@ _REPO_PROBE_MAX_FILES = 3000
 _REPO_PROBE_MAX_SECONDS = 8.0
 
 
+# 【T-207】回合级项目快照根覆盖（线程局部）:dispatch(work_root=...) 在本线程内生效
+_WORK_ROOT_TLS = threading.local()
+
+
 def _work_root() -> str:
-    """当前工作根:优先当前项目目录，其次仓库根。"""
+    """当前工作根:优先当前项目目录，其次仓库根。
+
+    【T-207】若本线程已注入回合快照根（dispatch(work_root=...)），以快照为准，
+    不再读全局 CURRENT_PROJECT，避免回合内切项目导致 base 工具写到新项目。
+    """
+    try:
+        _ov = getattr(_WORK_ROOT_TLS, "override", None)
+        if _ov is not None:
+            return os.path.normpath(_ov) if str(_ov).strip() else _repo_root()
+    except Exception:
+        pass
     try:
         import api_server as _api
         cp = getattr(_api, "CURRENT_PROJECT", None) or {}
@@ -1284,8 +1299,23 @@ def _diag(msg: str) -> None:
         pass
 
 
-def dispatch(name: str, params: Dict[str, Any]) -> Optional[str]:
-    """按工具名分发；非本模块工具返回 None（但写类工具会先存快照）。"""
+def dispatch(name: str, params: Dict[str, Any], work_root: Optional[str] = None) -> Optional[str]:
+    """按工具名分发；非本模块工具返回 None（但写类工具会先存快照）。
+
+    work_root（T-207）: 回合级项目快照根目录；传入则本线程内 base 工具的 _work_root()
+    一律以它为准（不再读全局 CURRENT_PROJECT），调用结束恢复原值。
+    """
+    if work_root is None:
+        return _dispatch_with_snapshot(name, params)
+    _prev_ov = getattr(_WORK_ROOT_TLS, "override", None)
+    _WORK_ROOT_TLS.override = work_root
+    try:
+        return _dispatch_with_snapshot(name, params)
+    finally:
+        _WORK_ROOT_TLS.override = _prev_ov
+
+
+def _dispatch_with_snapshot(name: str, params: Dict[str, Any]) -> Optional[str]:
     p = params or {}
     if name in TOOL_NAMES:
         _diag(f"ENTER {name} params={json.dumps(p, ensure_ascii=False)[:300]}")

@@ -112,7 +112,10 @@ class SchedulerManager:
             "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "last_executed": None,
             "next_run_time": None,
-            "history": []
+            "history": [],
+            # 【T-275】所属项目与会话:到点静默唤醒该项目的原会话（老任务无此字段 → 回退当前项目）
+            "project_name": str((data or {}).get("project_name") or "").strip(),
+            "session_id": str((data or {}).get("session_id") or "").strip() or "default",
         }
         self.tasks.append(task)
         self.save_tasks()
@@ -131,6 +134,11 @@ class SchedulerManager:
         task["type"] = data["type"]
         task["schedule"] = data["schedule"]
         task["prompt"] = data["prompt"]
+        # 【T-275】所属项目/会话:传了才更新（不传保持原值，老任务不迁移）
+        if str((data or {}).get("project_name") or "").strip():
+            task["project_name"] = str(data.get("project_name") or "").strip()
+        if str((data or {}).get("session_id") or "").strip():
+            task["session_id"] = str(data.get("session_id") or "").strip()
         if task["status"] != "active":
             task["status"] = "active"
         self.save_tasks()

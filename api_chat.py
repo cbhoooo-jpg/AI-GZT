@@ -23,6 +23,91 @@ router = APIRouter()
 import api_server as _api  # noqa: E402
 import message_context as _msgctx  # noqa: E402
 import native_tools as _native_tools_mod  # noqa: E402
+import project_context as _projctx  # noqa: E402
+
+# ==================== 【T-206】原生 tools 模式:固定提示协议段改写 ====================
+# 固定提示（models_config.json 的 fixed_prompt_1 / 工具调用规则.md）教的是「文本工具块」协议。
+# 原生 tools 模式下如果再照抄这套文本协议，模型会同时看到两套互相冲突的调用格式。
+# 这里就地把它改写成原生协议（不再靠 sys_tail 末尾追加去覆盖），其余规则逐字保留。
+_NATIVE_L1_SECTION = """## L1 调用格式（API tools 原生 tool calls，照抄，不改结构）
+当前模型使用 API tools 原生工具调用（function calling），**不使用任何文本工具块**。
+- 需要调用工具时直接发起原生 tool call:函数名取 API `tools` 里声明的 name，参数取 `parameters.properties` 里的键。
+- 必填参数由 `parameters.required` 声明:必填参数不全不许发，不要猜默认值。
+- 一次回复可发起多个原生 tool call；工具结果由系统以 role=tool 消息回传，正文禁止自己写工具结果。
+- 禁止用 DSML / XML tool_call / 正文 JSON 代码块 / 【工具调用开始】文本块代替原生 tool call。
+"""
+
+
+def _adapt_fixed_prompt_for_native(text: str) -> str:
+    """把固定提示里的文本工具协议改写成 API tools 原生协议，返回改写后的文本。
+
+    - L1「调用格式」整段替换为原生 tool calls 说明（不再教模型输出【工具调用开始】文本块）
+    - L0 第 2/3 条、L6 两条与原生协议冲突的表述就地改写；其余规则逐字保留
+      （禁正文写工具结果 / 禁自拼 JSON / 禁 reasoning 里放调用 / 必填参数不全不许发 / 一次回复只处理一个功能链）
+    """
+    lines = str(text or "").split("\n")
+    out = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        raw = lines[i]
+        s = raw.strip()
+        # ① L1 调用格式段整段替换（到下一个 "## " 标题为止）
+        if s.startswith("## L1"):
+            j = i + 1
+            while j < n and not lines[j].lstrip().startswith("## "):
+                j += 1
+            out.append(_NATIVE_L1_SECTION)
+            i = j
+            continue
+        # ② L0 第 2 条:保留「禁自拼 JSON」，去掉「只按 L1 文本格式输出」
+        if s.startswith("2. 禁自行拼接 JSON"):
+            out.append("2. 禁自行拼接 JSON/工具指令结构:工具调用只走 API tools 原生 tool calls；正文里自行生成的 JSON/XML 一律拦截。")
+            i += 1
+            continue
+        # ③ L0 第 3 条:保留「禁 reasoning 里放调用」，去掉「写在正式回复正文」
+        if s.startswith("3. 思考内容（reasoning_content）"):
+            out.append("3. 思考内容（reasoning_content）只放推理与判断，可以想「要用什么工具、为什么」；工具调用只走原生 tool calls，不得在思考内容里写出调用结构本身。")
+            i += 1
+            continue
+        # ④ L6「不支持任何原生工具协议」:原生模式下正好相反
+        if s.startswith("- 不支持任何原生工具协议"):
+            out.append("- 只支持 API tools 原生工具调用；出现【工具调用开始】文本块或 DSML / XML tool_call / 正文 JSON tool_calls 即判格式错误，需改用原生 tool calls 重发。")
+            i += 1
+            continue
+        # ⑤ L6「禁工具调用与自然语言混排，须独立成段」:文本块时代的规则，改成正文本与调用分离
+        if s.startswith("- 禁工具调用与自然语言混排"):
+            out.append("- 正文只写面向用户的说明文字，不写任何调用结构（原生 tool call 由 API 单独承载）。")
+            i += 1
+            continue
+        out.append(raw)
+        i += 1
+    return "\n".join(out)
+
+
+def _proj_file_list_sync(proj, add=None, remove=None, refresh=False):
+    """【T-207】回合内项目文件清单更新:先改快照副本；只有全局仍指向同一项目时才同步全局。
+
+    - 回合进行中用户切了项目 → 全局 CURRENT_PROJECT 已是新项目，绝不能被本回合的旧项目写脏
+    - refresh=True 时才刷新全局清单缓存（沿用原 update_current_project_file_list 语义）
+    """
+    changed = False
+    if add and add not in proj.file_list:
+        proj.file_list.append(add)
+        changed = True
+    if remove and remove in proj.file_list:
+        proj.file_list.remove(remove)
+        changed = True
+    if not _projctx.same_project(_api.CURRENT_PROJECT, proj):
+        return
+    try:
+        if changed:
+            _api.CURRENT_PROJECT["file_list"] = list(proj.file_list)
+        if refresh:
+            _api.update_current_project_file_list()
+    except Exception as _e:
+        _api._exc_trace("proj_file_list_sync", _e)
+
 
 # OpenAI兼容接口请求模型
 class ChatCompletionMessage(BaseModel):
@@ -76,6 +161,262 @@ class ChatRequest(BaseModel):
     task_name: Optional[str] = "" # 定时任务名称，仅定时任务触发时携带（用于系统提示文案，默认空对普通对话无影响）
     thinking: bool = False # AI思考模式开关:开启后透传 reasoning_effort="high" 驱动模型深度思考，默认关闭保证向后兼容
     model_slot: int = 1 # 模型槽位（主对话固定 1，系统自动按该槽位读 models_config.json 的人设/3固定提示/温度/回复上限/api_url/model_name/api_key，用户无感）
+    project: Optional[str] = "" # 【T-275】目标项目名（定时任务静默唤醒用）:非空且与当前项目不同 → 本回合按该项目跑，不切全局 CURRENT_PROJECT
+
+def _dispatch_from_response(req, response_text, round_texts, current_project_name):
+    """【T-205】从主控回复解析任务单并派发（原 _chat_impl 内联块原样抽出，供轮内提前派发复用）。
+
+    返回是否已派发；任何异常只打印，不影响主流程返回。
+    """
+    _dispatched = False
+    try:
+        _resp_txt = str(response_text or "")
+        # 【P2·根因修复 + R7 口径统一】派发前净化:检测与投递均改用净化版 _resp_txt_clean；
+        #   目的:避免"轮次标记 + 工具调用原文 + 前几轮全文 + edit_file 可视化块"污染检测与次级对话窗口。
+        #   净化规则已抽到 _clean_dispatch_text（与「按轮挑选」共用同一把尺子）。
+        _resp_txt_clean = _api._clean_dispatch_text(_resp_txt) or _resp_txt.strip()
+        print(f"[DISPATCH-DIAG] enter sid={req.session_id} resp_len={len(_resp_txt)}")
+        if _resp_txt.strip():
+            _pool = _api._orch.build_role_pool()
+            print(f"[DISPATCH-DIAG] pool_len={len(_pool)} slots={[it.get('slot') for it in _pool]}")
+            # 【2026-12-04】按轮挑选派发文本:只派「含【派发】任务单或行首@角色」的那一轮（从后往前取最近）。
+            #   依据是内容特征而非位置:任务单可能不在最后一轮（最后一轮常是收尾话）。
+            #   轮文本同样要净化后再判断，避免工具块里的 @ 被误当派发。
+            #   config.dispatch.payload_mode = full 可一键回退到整段派发。
+            _payload = _resp_txt_clean
+            _payload_src = "full"
+            try:
+                _pmode = str((_api.load_config().get("dispatch") or {}).get("payload_mode") or "round").lower()
+            except Exception:
+                _pmode = "round"
+            _payload, _payload_src = _api._select_dispatch_payload(round_texts, _resp_txt_clean, _pool, _pmode)
+            print(f"[Dispatch] payload={_payload_src} len={len(_payload)}")
+            # 【R7·根因修复】派发检测改用净化版（与投递口径统一）:块内@角色不再误命中；块外合法派发行净化后保留，不误伤。
+            # 【B1】任务单先解析一次，派发定槽与后续校验共用（解析失败按旧逻辑，零回归）
+            _card = None
+            try:
+                _tc = _api.task_card
+                _card = _tc.parse_card(_payload) if _tc is not None else None
+            except Exception as _ce:
+                print(f"[Dispatch] 任务单解析失败（按旧逻辑派发）: {_ce}")
+            # 【T-205】原文含【派发】但净化后解析不出任务单 → 显式留痕，禁止静默丢单
+            if _card is None and "【派发】" in _resp_txt:
+                try:
+                    _api.add_operation_log("编排", "回复含【派发】标记但任务单解析失败（可能被净化截断），未派发", "warn")
+                except Exception:
+                    pass
+                print("[Dispatch] 含【派发】但任务单解析失败，已留痕")
+            # 【2026-12-04 多单派发】同一轮可以写多张任务单（一人一张），分别派发。
+            #   根因:旧实现只取第一个 @角色/派给 → 主控写了「审查」「调研」两张单，只派出一个。
+            _multi_done = False
+            _cards_all = []
+            try:
+                if _api.task_card is not None:
+                    _cards_all = _api.task_card.parse_cards(_payload) or []
+            except Exception as _mce:
+                _cards_all = []
+                print(f"[Dispatch] 多任务单解析失败（按单卡处理）: {_mce}")
+            if len(_cards_all) >= 2:
+                _turns_multi = int(_api._MAIN_TURNS_SINCE_DISPATCH.pop(req.session_id, 0) or 0)
+                _seen_slots = set()
+                for _ci, _cc in enumerate(_cards_all, 1):
+                    _asg = str(_cc.get("assignee") or "").strip()
+                    _s2 = None
+                    if _asg:
+                        try:
+                            _s2 = _api._orch.match_role_slot(_pool, _asg)
+                        except Exception:
+                            _s2 = None
+                    if _s2 is None:
+                        print(f"[Dispatch] 第{_ci}张任务单未匹配到角色（派给={_asg!r}），跳过")
+                        continue
+                    if _s2 in _seen_slots:
+                        print(f"[Dispatch] 第{_ci}张任务单角色重复(slot={_s2})，跳过")
+                        continue
+                    _seen_slots.add(_s2)
+                    _req2 = str(_cc.get("_raw") or "") or _payload
+                    try:
+                        _disp2 = _api._orch.submit_by_mention(
+                            _req2, req.session_id, forced_slot=_s2,
+                            project_name=(str(_cc.get("project") or "").strip() or current_project_name), card=_cc,
+                            main_turns=_turns_multi, payload_len=len(_req2))
+                        print(f"[Dispatch] 多单派发 #{_ci}: slot={_s2} 角色={_asg} "
+                              f"任务={(_disp2 or {}).get('task_id')} 排队={(_disp2 or {}).get('queued')}")
+                        if (_disp2 or {}).get("ok"):
+                            _multi_done = True
+                        else:
+                            _m2msg = str((_disp2 or {}).get("msg") or "未知派发错误")
+                            _api.add_operation_log("编排", f"任务派发失败: {_m2msg}", "error")
+                            try:
+                                if getattr(_api._orch, "_MAIN_INJECTOR", None):
+                                    _api._orch._MAIN_INJECTOR(f"【派发失败】{_m2msg}", "系统")
+                            except Exception as _e:
+                                _api._exc_trace("inject_dispatch_fail", _e)
+                    except Exception as _me2:
+                        print(f"[Dispatch] 第{_ci}张任务单派发失败: {_me2}")
+                if _multi_done:
+                    try:
+                        _api.add_operation_log("编排", f"同一轮派发 {len(_seen_slots)} 个任务（多任务单）", "info")
+                    except Exception as _e:
+                        _api._exc_trace("oplog_multi_dispatch", _e)
+            _slot = None if _multi_done else _api._orch.extract_dispatch_mentions(_payload, _pool)
+            if _multi_done:
+                _dispatched = True
+            # 【2026-12-04】兜底定槽:正文没有行首 @角色 时，用任务单里的「派给:角色」定槽。
+            #   根因:派发只依赖 @角色 一个约定，模型换行/全角/口头描述就会静默丢任务。
+            #   ⚠️ 多单已派发时必须跳过本兜底，否则会按第一张单再派一次整段文本 → 同一角色收到两次。
+            if _slot is None and not _multi_done and isinstance(_card, dict):
+                _assignee = str(_card.get("assignee") or "").strip()
+                if _assignee:
+                    try:
+                        _slot = _api._orch.match_role_slot(_pool, _assignee)
+                    except Exception as _ae:
+                        print(f"[Dispatch] 按『派给』字段匹配角色失败: {_ae}")
+                    if _slot is not None:
+                        print(f"[Dispatch] 按任务单『派给:{_assignee}』定槽 slot={_slot}")
+            # 既没有 @角色 也没有「派给」，但确实写了任务单 → 留痕说明为何没派发（原先完全静默）
+            if _slot is None and not _multi_done and isinstance(_card, dict):
+                try:
+                    _api.add_operation_log("编排", "回复含【派发】任务单但未指定执行角色（无行首@角色、无派给字段），未派发", "warn")
+                except Exception as _e:
+                    _api._exc_trace("oplog_no_role_dispatch", _e)
+                print("[Dispatch] 有任务单但无执行角色，未派发（已留痕）")
+            print(f"[DISPATCH-DIAG] extract_slot={_slot} resp_head={_resp_txt_clean[:200]!r}")
+            if _slot is not None:
+                # 透传当前项目名，任务 meta 记录归属项目 → 次级对话按「项目 × 槽位」双维度隔离
+                # 【P2·根因修复】投递净化版文本（不含轮次标记与工具调用原文块），避免次级被主控中间态污染
+                if _card is None:
+                    # 【B1】任务单缺失:仍按旧链路派发（不阻断），只留痕 + 计数。
+                    # 【2026-12-05】先尝试自动补一张"最小任务单":从文本里识别"写入/生成 + 路径"，
+                    #   生成 文件|/目录| 断言，让旧链路派发也至少有客观验收（识别不到则保持原样）。
+                    _auto_card = None
+                    try:
+                        _auto_card = _api.task_card.auto_card_from_text(_payload) if _api.task_card is not None else None
+                    except Exception:
+                        _auto_card = None
+                    if _auto_card:
+                        _card = _auto_card
+                        try:
+                            _api.add_operation_log("编排", f"旧链路派发已自动补最小验收：{_auto_card.get('verify')}", "info")
+                        except Exception as _e:
+                            _api._exc_trace("oplog_autofill_verify", _e)
+                        print(f"[Dispatch] 旧链路派发，自动补最小验收: {_auto_card.get('verify')}")
+                    else:
+                        # ⚠️ 严禁在此调用 push_secondary_to_main / wake_main:
+                        #   本函数运行在 uvicorn 事件循环线程，而 wake_main 是同步 httpx 自调用 /api/chat
+                        #   （timeout=300），会占住事件循环导致自调用永远排不上 → 整个工作台卡死。
+                        try:
+                            _api.add_operation_log("编排", f"派发缺少【派发】任务单，已按旧链路执行（slot={_slot}）", "warn")
+                        except Exception as _e:
+                            _api._exc_trace("oplog_legacy_dispatch", _e)
+                        print(f"[Dispatch] 缺少任务单，按旧链路派发 slot={_slot}（仅留痕，不唤醒主控）")
+                # 【B1 修正 2026-12-04】快车道只约束「流程环节」，不禁止「角色身份」:
+                #   排查/小改可以派给审查或文档作为执行者（例:让审查岗回报其任务状态），
+                #   之前的角色硬拦截把这类合法派发整条丢掉，属设计错误，已取消。
+                elif _card.get("fast_lane") and _api.task_card is not None:
+                    try:
+                        _target = next((it for it in (_pool or [])
+                                        if int(it.get("slot", 0) or 0) == int(_slot)), None)
+                        _persona = str((_target or {}).get("persona_name", "") or "")
+                        if _persona and _api.task_card.role_blocked_in_fast_lane(_persona):
+                            _api.add_operation_log(
+                                "编排",
+                                f"快车道任务派给「{_persona}」作为执行者，已放行（不转审查/文档环节）",
+                                "info")
+                    except Exception as _e:
+                        _api._exc_trace("oplog_fastlane_assignee", _e)
+                # 【B2】带走"派发前问了几轮"，用于确认预算度量；取完清零
+                _turns_before = int(_api._MAIN_TURNS_SINCE_DISPATCH.pop(req.session_id, 0) or 0)
+                # 【2026-12-05】跨项目派发:任务单写了「项目:xxx」就按目标项目归属，否则用当前项目
+                _task_project = (str((_card or {}).get("project") or "").strip()
+                                 or current_project_name)
+                # 校验:目标项目必须是仓库下真实存在的目录，否则回退当前项目（避免模型写描述性文字当项目名）
+                if _task_project != current_project_name:
+                    try:
+                        _cand = os.path.join(str(_api.REPOSITORY_PATH or ""), _task_project)
+                        if not (_api.REPOSITORY_PATH and os.path.isdir(_cand)):
+                            _api.add_operation_log(
+                                "编排",
+                                f"任务单项目「{_task_project}」不是仓库下的有效目录，已回退当前项目「{current_project_name}」",
+                                "warning")
+                            _task_project = current_project_name
+                    except Exception:
+                        _task_project = current_project_name
+                _disp = _api._orch.submit_by_mention(_payload, req.session_id, forced_slot=_slot,
+                                                project_name=_task_project, card=_card,
+                                                main_turns=_turns_before,
+                                                payload_len=len(_payload))
+                _disp_ok = bool((_disp or {}).get("ok"))
+                if _disp_ok:
+                    _dispatched = True
+                    _req_ref = str((_card or {}).get("task_ref") or "").strip()
+                    if _req_ref and not (_disp or {}).get("reused"):
+                        _actual_tid = str((_disp or {}).get("task_id") or "")
+                        if _actual_tid and _actual_tid != _req_ref:
+                            _ref_msg = (f"任务 {_req_ref} 不存在，已按新任务创建为 {_actual_tid}；"
+                                        f"请使用实际任务号。")
+                        else:
+                            _ref_msg = f"任务 {_req_ref} 不存在，已按新任务创建 {_actual_tid}。"
+                        _api.add_operation_log("编排", _ref_msg, "warning")
+                        try:
+                            if getattr(_api._orch, "_MAIN_INJECTOR", None):
+                                _api._orch._MAIN_INJECTOR(f"【派发提示】{_ref_msg}", "系统")
+                        except Exception as _e:
+                            _api._exc_trace("inject_dispatch_hint", _e)
+                else:
+                    _disp_msg = str((_disp or {}).get("msg") or "未知派发错误")
+                    _api.add_operation_log("编排", f"任务派发失败: {_disp_msg}", "error")
+                    try:
+                        if getattr(_api._orch, "_MAIN_INJECTOR", None):
+                            _api._orch._MAIN_INJECTOR(f"【派发失败】{_disp_msg}", "系统")
+                    except Exception as _e:
+                        _api._exc_trace("inject_dispatch_fail2", _e)
+                # 【2026-12-05 B4-lite】依赖等待 / 同文件冲突 → 显式留痕（不唤醒主控，避免事件循环死锁）
+                try:
+                    if (_disp or {}).get("waiting"):
+                        _api.add_operation_log(
+                            "编排",
+                            f"任务 #{_disp.get('task_id')} 进入等待依赖：{','.join(_disp.get('deps') or [])}",
+                            "info")
+                    _cf = (_disp or {}).get("conflicts") or []
+                    if _cf:
+                        _desc = "；".join(
+                            f"{c.get('my_path')} 与 #{c.get('other_task')} 的 {c.get('other_path')}"
+                            for c in _cf[:3])
+                        _api.add_operation_log(
+                            "编排",
+                            f"⚠️ 任务 #{_disp.get('task_id')} 与运行中任务路径有交集：{_desc}",
+                            "warning")
+                except Exception as _e:
+                    _api._exc_trace("oplog_path_conflict", _e)
+                print(f"[DISPATCH-DIAG] submit ok={_disp.get('ok')} msg={_disp.get('msg')} task_id={_disp.get('task_id')}")
+                print(f"[Dispatch] mention派发 slot={_slot} ok={_disp.get('ok')} task_id={_disp.get('task_id')} main_turns={_turns_before}")
+        else:
+            print(f"[DISPATCH-DIAG] empty response, skip dispatch")
+    except Exception as _e:
+        import traceback as _tb
+        print(f"[DISPATCH-DIAG] EXCEPTION: {_e}")
+        print(_tb.format_exc())
+        print(f"[Dispatch] mention派发失败（已忽略，不影响对话）: {_e}")
+    return _dispatched
+
+
+def _resolve_turn_project(req):
+    """【T-275】回合级项目快照解析:
+    - 请求带 project 且与当前项目不同 → 按项目名构造快照（静默在目标项目跑，不切全局 CURRENT_PROJECT、不切界面）;
+    - 未指定 / 项目不存在 → 回退当前项目快照（现状行为，老任务不报错）。
+    """
+    _req_proj = str(getattr(req, "project", "") or "").strip()
+    _cur = _api.CURRENT_PROJECT if isinstance(_api.CURRENT_PROJECT, dict) else {}
+    if _req_proj and _req_proj != str(_cur.get("project_name") or "").strip():
+        try:
+            _snap = _projctx.snapshot_by_name(_req_proj, str(getattr(_api, "REPOSITORY_PATH", "") or ""))
+            if _snap is not None:
+                return _snap
+        except Exception as _pe:
+            print(f"[Chat] 目标项目快照构造失败（回退当前项目）: {str(_pe)[:120]}")
+    return _projctx.capture(_api.CURRENT_PROJECT)
+
 
 # 兼容原有对话接口，保证工作台内聊天功能正常
 @router.post("/api/chat")
@@ -90,23 +431,35 @@ async def chat(req: ChatRequest):
     _api._trace_sched(f"chat_enter session={req.session_id} query={str(req.query)[:40]!r}")
     _api._ensure_diag_watch()
     _t0 = time.time()
-    _lk = _api._get_main_turn_lock(req.session_id)
+    # 【T-271】会话键复合:(project, session_id) → "project::session_id"
+    #   不同项目的同名会话各自一把锁 / 各自一份 pending 队列，互不排队、不串消息
+    # 【T-275】定时任务静默唤醒:请求带 project → 按该项目解析回合快照与会话键（不切全局 CURRENT_PROJECT）
+    _proj_req = _resolve_turn_project(req)
+    _skey = _api.session_key(req.session_id, _proj_req.project_name)
+    _lk = _api._get_main_turn_lock(_skey)
     if _lk.locked():
-        _mid = _api._pending_user_push(req.session_id, req.query)
-        _api._trace_sched(f"user_queued session={req.session_id} id={_mid}")
+        _mid = _api._pending_user_push(_skey, req.query)
+        _api._trace_sched(f"user_queued session={req.session_id} key={_skey} id={_mid}")
         try:
-            threading.Thread(target=_api._user_queue_fallback, args=(req.session_id, _mid, req.query),
+            threading.Thread(target=_api._user_queue_fallback, args=(_skey, _mid, req.query),
                              daemon=True, name="user-queue-fallback").start()
         except Exception as _e:
             _api._exc_trace("user_queue_fallback_thread", _e)
         return {"response": "⏳ 你的补充信息已收到，将在当前任务的下一次工具回执时送达主控（若本回合没有工具调用，将在回合结束后送达）。",
                 "queued": True, "queued_id": _mid}
     async with _lk:
-        _api._trace_sched(f"chat_lock_acquired session={req.session_id} wait={time.time()-_t0:.2f}s")
-        return await _chat_impl(req)
+        _api._trace_sched(f"chat_lock_acquired session={req.session_id} key={_skey} wait={time.time()-_t0:.2f}s")
+        return await _chat_impl(req, _skey, _proj_req)
 
-async def _chat_impl(req: ChatRequest):
+async def _chat_impl(req: ChatRequest, _skey: str = "", _proj_req=None):
     _api._trace_sched(f"impl_start session={req.session_id}")
+    # 【T-207】回合级项目上下文快照:请求进入即拍一份 project(name/root/manual_path/file_list)，
+    #   本回合后续所有项目相关读写（路径解析/清单/手册/RAG/账本/提示词）只读 _proj；
+    #   全局 CURRENT_PROJECT 仍由 switch_project 写回，仅作 UI 默认值，切项目不再影响正在跑的回合。
+    # 【T-275】定时任务静默唤醒:请求带 project → 用该项目的回合快照（不改全局 CURRENT_PROJECT）
+    _proj = _proj_req if _proj_req is not None else _resolve_turn_project(req)
+    # 【T-271】复合会话键:SSE 订阅池 / 停止信号 / pending / 空转计数 统一用 project::session_id
+    _skey = _skey or _api.session_key(req.session_id, _proj.project_name)
     # 【PERF-002 阶段二·返工】原此处局部 import asyncio 冗余（全局 L15 已导入），已删除，避免 symtable 误报 is_local=True
     # ⚠️ 工具清单同步提醒（新增工具必须同步，缺一处即故障）
     # 新增工具后，必须同步到 orchestrator.py 的 _execute_tool_sync（次级执行器），
@@ -114,7 +467,7 @@ async def _chat_impl(req: ChatRequest):
     # 另需同步:tool_template_manager.py 的 FIXED_TEMPLATES（注册表）、
     #         models_config.json 各槽位 fixed_prompt_1（模型声明，JSON 无法写注释需人工核对）
     # 方案A:初始化/重置本轮会话输出快照（供前端切回后按query补齐断线期间丢弃的流式增量）
-    _api.SESSION_LAST_OUTPUT[req.session_id] = {"query": req.query, "reasoning": "", "output": "", "done": False}
+    _api.SESSION_LAST_OUTPUT[_skey] = {"query": req.query, "reasoning": "", "output": "", "done": False}
     # 判断是否为定时任务触发
     is_scheduler_task = req.session_id == "scheduler_task"
     # 定时任务使用独立会话ID，禁止劫持用户工作台会话，避免污染用户对话流、抢占用户SSE推送通道
@@ -125,14 +478,14 @@ async def _chat_impl(req: ChatRequest):
     # 新对话发起时自动终止同会话的上一个未完成任务:先发送停止信号通知旧任务退出
     # 注意:定时任务不触发停止信号，避免中断用户当前正在进行的对话
     if not is_scheduler_task:
-        _api.CHAT_STOP_SIGNALS.add(req.session_id)
+        _api.CHAT_STOP_SIGNALS.add(_skey)
         # 等待最多1秒，直到旧任务完全终止并清理停止信号（旧任务退出时会在finally中自动discard信号）
         for _ in range(10):
             await asyncio.sleep(0.1)
-            if req.session_id not in _api.CHAT_STOP_SIGNALS:
+            if _skey not in _api.CHAT_STOP_SIGNALS:
                 break
         # 等待结束后主动清理一次停止信号，确保无旧任务场景下信号不会残留导致新任务自终止
-        _api.CHAT_STOP_SIGNALS.discard(req.session_id)
+        _api.CHAT_STOP_SIGNALS.discard(_skey)
     # 注意:正常运行时集合中无当前session_id，停止信号仅在用户点击停止/新请求发起终止旧任务时才会临时添加
     # 1. 合并当前会话历史+全局持久化历史，自动去重保留最近N轮，重启永不丢失
     # 上下文轮数:使用全局 history_context_rounds（旧 max_chat_rounds 已移除）
@@ -200,7 +553,8 @@ async def _chat_impl(req: ChatRequest):
         current_session.append({"role": "assistant", "content": "已收到该后台任务的真实结果，我将结合退出码与日志向用户汇报或继续后续步骤。"})
     # 新增：记录AI接收用户提问日志
     # 2. 召回记忆：向量记忆已下线，recall_result 恒为空结构（后续逻辑保持不变）
-    current_project_name = _api.CURRENT_PROJECT.get("project_name", "default") if _api.CURRENT_PROJECT else "default"
+    # 【T-207】项目名取自回合快照，不再读全局 CURRENT_PROJECT
+    current_project_name = _proj.project_name or "default"
     _ctx_flags = {}
     try:
         _ctx_flags = (_api.load_config().get("context") or {})
@@ -256,6 +610,11 @@ async def _chat_impl(req: ChatRequest):
             plugin_desc.append(f"【插件】工具名:{config['plugin_id']}，名称:{config['name']}，描述:{config['description']}，参数要求:{params_desc}，触发关键词:{trigger_words}，调用时工具名称必须填写工具名！")
     if plugin_desc:
         fixed_prompt += "\n【可用插件列表】\n" + "\n".join(plugin_desc)
+    # 【T-206】原生 tools 模式：把固定提示里的「文本工具协议」段就地改写成原生协议，
+    #   让系统提示里只有一套调用协议（不再靠 sys_tail 末尾追加去覆盖前面的文本协议）。
+    #   fallback_text 模式（_native_mode=False）逐字不变。
+    if _native_mode and fixed_prompt.strip():
+        fixed_prompt = _adapt_fixed_prompt_for_native(fixed_prompt)
     # 向量召回记忆拼入上下文头部，不占用会话轮数配额
     memory_prompt = "\n【历史关联记忆召回】召回记忆作为参考\n" + "\n".join([mem["content"] for mem in recall_result["memory_recall"]]) if recall_result["memory_recall"] else ""
     
@@ -266,12 +625,13 @@ async def _chat_impl(req: ChatRequest):
     #   默认只保留一行"项目身份"（名称 + 根目录）；要恢复旧行为把 context.inject_project_files 设为 true。
     _proj_files_on = bool((_api.load_config().get("context") or {}).get("inject_project_files", False))
     project_context_prompt = ""
-    if _api.CURRENT_PROJECT.get("project_name"):
-        project_root = os.path.normpath(_api.CURRENT_PROJECT["project_root"]).replace("\\", "/")
-        file_list = _api.CURRENT_PROJECT.get("file_list", [])
+    # 【T-207】项目身份/清单全部取自回合快照 _proj，切项目不影响本回合上下文
+    if _proj.project_name:
+        project_root = os.path.normpath(_proj.project_root).replace("\\", "/")
+        file_list = list(_proj.file_list)
         if not _proj_files_on:
             # 只保留一行项目身份（名称 + 根目录），不注入文件清单
-            project_context_prompt = (f"\n【当前项目】{_api.CURRENT_PROJECT.get('project_name')}"
+            project_context_prompt = (f"\n【当前项目】{_proj.project_name}"
                                       f"（根目录 {project_root}）\n")
         else:
             # 生成所有文件的标准化绝对路径，统一/分隔符跨平台兼容
@@ -284,7 +644,7 @@ async def _chat_impl(req: ChatRequest):
                 abs_file_list.append(abs_path)
             # 拼接上下文内容
             project_context_prompt = "\n========== 当前开发项目上下文 ==========\n"
-            project_context_prompt += f"当前开发项目名称:{_api.CURRENT_PROJECT['project_name']}\n"
+            project_context_prompt += f"当前开发项目名称:{_proj.project_name}\n"
             project_context_prompt += f"项目根目录完整绝对路径:{project_root}\n"
             project_context_prompt += "项目文件清单（均为标准化绝对路径，可直接调用文件操作工具使用）:\n"
             if not abs_file_list:
@@ -413,7 +773,7 @@ async def _chat_impl(req: ChatRequest):
                         )
                         if _est_now > _threshold_now:
                             _compaction_announced = True
-                            _api.push_sse_message(req.session_id, {
+                            _api.push_sse_message(_skey, {
                                 "type": "context_compacting",
                                 "content": "上下文已达到压缩阈值，正在整理并压缩记忆",
                                 "before_tokens": _est_now,
@@ -432,7 +792,7 @@ async def _chat_impl(req: ChatRequest):
                         _real_msgs = _rest
                     else:
                         if _compaction_announced:
-                            _api.push_sse_message(req.session_id, {
+                            _api.push_sse_message(_skey, {
                                 "type": "context_compacted",
                                 "ok": False,
                                 "content": "记忆压缩未产生摘要，已保留原上下文",
@@ -447,7 +807,7 @@ async def _chat_impl(req: ChatRequest):
                             _after_tokens = _cct.estimate_tokens(_rest)
                         except Exception:
                             _after_tokens = 0
-                        _api.push_sse_message(req.session_id, {
+                        _api.push_sse_message(_skey, {
                             "type": "context_compacted",
                             "ok": True,
                             "content": "记忆压缩完成，摘要已进入当前上下文",
@@ -459,7 +819,7 @@ async def _chat_impl(req: ChatRequest):
                 except Exception as _ce:
                     print(f"⚠️ 主控压缩失败（保留原账本）: {_ce}")
                     if locals().get("_compaction_announced"):
-                        _api.push_sse_message(req.session_id, {
+                        _api.push_sse_message(_skey, {
                             "type": "context_compacted",
                             "ok": False,
                             "content": f"记忆压缩失败，已保留原上下文: {str(_ce)[:160]}",
@@ -601,14 +961,8 @@ async def _chat_impl(req: ChatRequest):
         print(f"⚠️ 卡片链注入失败（不影响主对话）: {_cbe}")
     # 【历史对话】不再拼成字符串塞进 system（原「最近N轮对话」段已删除），
     # 改为下方 conv_msgs 构造的真实 user/assistant 消息对，保证历史在前、身份规则在后紧邻生成
-    if _native_mode:
-        # 原生 tools 模式下不能继续要求模型输出平台文本工具块，否则模型会
-        # 收到两套互相冲突的调用格式。追加在最后，覆盖前面固定提示中的文本协议要求。
-        sys_tail += (
-            "\n【原生工具模式】当前使用 API tools 原生工具调用；"
-            "需要调用工具时必须使用原生 tool calls，不要输出【工具调用开始】文本块。"
-            "工具结果由系统以 tool 消息回传。\n"
-        )
+    # 【T-206】原生模式下协议已在 fixed_prompt 里就地替换（见 _adapt_fixed_prompt_for_native），
+    #   这里不再追加第二套说明，避免"前面文本协议 + 末尾追加覆盖"的两套并存。
 
     # 4. 先打印调试上下文，再调用模型推理
     # 调试用:打印最终传给模型的两段 system（head/tail），不需要可以注释
@@ -672,6 +1026,7 @@ async def _chat_impl(req: ChatRequest):
     #   原实现把多轮文本 + 工具调用 JSON 全量累积进 response 后整段派发，
     #   次级模型会照抄前面的格式；这里只用于挑选，不改落盘与展示口径。
     _round_texts = []
+    _early_dispatched = False  # 【T-205】原生模式轮内已提前派发 → 结尾不再重复派发
 
     # 从槽位配置读取每轮回复最大次数（承接页面「回复上限」语义 max_reply_rounds），缺失时回退 20
     config = _api.load_config()
@@ -698,7 +1053,7 @@ async def _chat_impl(req: ChatRequest):
             response += "\n⚠️ 已连续50次执行错误，自动停止当前任务，请检查指令是否正确。"
             break
         # 检查是否收到停止信号，收到立即终止整个任务
-        if req.session_id in _api.CHAT_STOP_SIGNALS:
+        if _skey in _api.CHAT_STOP_SIGNALS:
             response += "\n\n[已手动终止输出]"
             break
         try:
@@ -746,7 +1101,7 @@ async def _chat_impl(req: ChatRequest):
             async def _create_stream_with_stop(kw):
                 _ctask = asyncio.create_task(_create_stream_with(kw))
                 while not _ctask.done():
-                    if req.session_id in _api.CHAT_STOP_SIGNALS:
+                    if _skey in _api.CHAT_STOP_SIGNALS:
                         _ctask.cancel()
                         def _consume_cancelled(_t):
                             try:
@@ -836,7 +1191,7 @@ async def _chat_impl(req: ChatRequest):
             while True:
                 # 等待 chunk 时也轮询停止信号；否则上游迟迟不返回首块时，
                 # 用户点中断后界面会一直停在“连接中”，新消息还会被当成补充信息排队。
-                if req.session_id in _api.CHAT_STOP_SIGNALS:
+                if _skey in _api.CHAT_STOP_SIGNALS:
                     _stream_stop.set()
                     _manual_stop = True
                     break
@@ -866,7 +1221,7 @@ async def _chat_impl(req: ChatRequest):
                 if isinstance(chunk, tuple) and len(chunk) == 2 and chunk[0] == "__stream_error__":
                     raise chunk[1]
                 # 检查停止信号，收到立即终止流式输出
-                if req.session_id in _api.CHAT_STOP_SIGNALS:
+                if _skey in _api.CHAT_STOP_SIGNALS:
                     _stream_stop.set()
                     _manual_stop = True
                     break
@@ -923,7 +1278,7 @@ async def _chat_impl(req: ChatRequest):
                 # 推送思考内容（增量推送，无需等全部输出完）
                 if delta_reasoning:
                     reasoning_content += delta_reasoning
-                    _api.push_sse_message(req.session_id, {
+                    _api.push_sse_message(_skey, {
                         "type": "ai_reasoning",
                         "content": delta_reasoning,
                         "timestamp": time.time()
@@ -931,7 +1286,7 @@ async def _chat_impl(req: ChatRequest):
                 
                 # 推送实时正式内容（永远不会被思考逻辑打断，代码里的<|im_start|>字符串再也不会被误判）
                 if delta_content:
-                    _api.push_sse_message(req.session_id, {
+                    _api.push_sse_message(_skey, {
                         "type": "ai_output_stream",
                         "content": delta_content,
                         "timestamp": time.time()
@@ -992,7 +1347,7 @@ async def _chat_impl(req: ChatRequest):
                     else "检测到回复输出连续重复（" + _loop_kind + "），已中止本轮。"
                 )
                 _will_retry = _loop_retry_count < 1
-                _api.push_sse_message(req.session_id, {
+                _api.push_sse_message(_skey, {
                     "type": "ai_loop_detected",
                     "content": _loop_msg,
                     "source": _loop_hit.get("source"),
@@ -1018,7 +1373,7 @@ async def _chat_impl(req: ChatRequest):
                 break
             
             # 最后推送完整的正式内容，对齐原有逻辑
-            _api.push_sse_message(req.session_id, {
+            _api.push_sse_message(_skey, {
                 "type": "ai_output",
                 "content": current_response.strip(),
                 "timestamp": time.time()
@@ -1039,6 +1394,17 @@ async def _chat_impl(req: ChatRequest):
                         },
                     })
                 if _native_calls:
+                    # 【T-205】任务单与工具调用同轮出现时，派发不再等整个工具循环结束:
+                    #   本轮正文已有完整任务单就立刻派发，避免"先跑完所有工具轮、最后才派"的延迟与丢单。
+                    if ("【派发】" in str(current_response or "")
+                            and "【/派发】" in str(current_response or "")):
+                        try:
+                            if _dispatch_from_response(req, str(current_response or ""),
+                                                       [str(current_response or "")], current_project_name):
+                                _early_dispatched = True
+                                print("[Dispatch] 原生模式轮内提前派发完成（不等工具循环结束）")
+                        except Exception as _ed:
+                            print(f"[Dispatch] 轮内提前派发失败（已忽略）: {_ed}")
                     # 原生模式：assistant 保留完整 reasoning + tool_calls；工具结果走 role=tool。
                     conv_msgs.append(_msgctx.assistant_message(
                         current_response, reasoning_content, _native_calls, _reasoning_mode))
@@ -1448,7 +1814,7 @@ async def _chat_impl(req: ChatRequest):
                             all_exec_results.append(exec_result)
                             _api.add_operation_log("工具执行", exec_result, "error")
                             # 实时推送错误到前端日志面板
-                            _api.push_sse_message(req.session_id, {
+                            _api.push_sse_message(_skey, {
                                 "type": "operation_log",
                                 "oper_type": "工具执行",
                                 "content": exec_result,
@@ -1511,7 +1877,7 @@ async def _chat_impl(req: ChatRequest):
                             all_exec_results.append(exec_result)
                             consecutive_errors = 50 # 标记为错误上限直接停止
                             # 实时推送警告通知到前端日志面板
-                            _api.push_sse_message(req.session_id, {
+                            _api.push_sse_message(_skey, {
                                 "type": "operation_log",
                                 "oper_type": "工具执行",
                                 "content": intercept_data["intercept_reason"],
@@ -1530,16 +1896,17 @@ async def _chat_impl(req: ChatRequest):
                                 _bt_mod.dispatch,
                                 str(func_call.get("name") or ""),
                                 func_call.get("parameters") or {},
+                                _proj.project_root,  # T-207:base 工具工作根取回合快照
                             )
                         except Exception as _bte:
                             print(f"⚠️ 基础工具分发异常（回退原链路）: {_bte}")
                         if _base_tool_out is not None:
                             exec_result = _base_tool_out
                         elif func_call.get("name") == "get_project_tree":
-                            # 优先取当前选中项目，没选中则取仓库根目录
-                            if _api.CURRENT_PROJECT["project_root"]:
-                                root_path = _api.CURRENT_PROJECT["project_root"]
-                                root_name = _api.CURRENT_PROJECT["project_name"]
+                            # 优先取回合快照里的项目根（T-207），没选中则取仓库根目录
+                            if _proj.project_root:
+                                root_path = _proj.project_root
+                                root_name = _proj.project_name
                                 root_tag = "current_project"
                             else:
                                 root_path = _api.REPOSITORY_PATH
@@ -1599,7 +1966,7 @@ async def _chat_impl(req: ChatRequest):
                                 continue
                             
                             # 路径处理:自动识别绝对路径/相对路径，支持任意非禁止目录操作
-                            op_path = _api.get_real_physical_path(file_name)
+                            op_path = _api.get_real_physical_path(file_name, base_root=_proj.project_root)
                             # 校验是否为禁止操作路径（全目录生效，不管是项目内还是项目外）
                             forbidden, reason = _api.is_path_forbidden(op_path)
                             if forbidden:
@@ -1607,12 +1974,11 @@ async def _chat_impl(req: ChatRequest):
                                 all_exec_results.append(exec_result)
                                 _api.add_file_operation_log(operation, file_name, "fail", reason)
                                 continue
-                            # 如果路径在当前项目目录下，自动更新项目清单
-                            if _api.CURRENT_PROJECT["project_root"] and op_path.startswith(os.path.normpath(_api.CURRENT_PROJECT["project_root"]).replace("\\", "/")):
-                                rel_file_name = os.path.relpath(op_path, _api.CURRENT_PROJECT["project_root"]).replace("\\", "/")
-                                if rel_file_name not in _api.CURRENT_PROJECT["file_list"] and os.path.exists(op_path):
-                                    _api.CURRENT_PROJECT["file_list"].append(rel_file_name)
-                                    _api.update_current_project_file_list()
+                            # 如果路径在回合项目目录下，自动更新项目清单（T-207:读快照，写回仅当全局仍是同一项目）
+                            if _proj.project_root and op_path.startswith(os.path.normpath(_proj.project_root).replace("\\", "/")):
+                                rel_file_name = os.path.relpath(op_path, _proj.project_root).replace("\\", "/")
+                                if rel_file_name not in _proj.file_list and os.path.exists(op_path):
+                                    _proj_file_list_sync(_proj, add=rel_file_name, refresh=True)
 
                             # 调用智能编辑引擎【FRONTEND-PERF-003 阶段一】备份+读写全同步磁盘IO（copy2/读全文），投递线程池避免阻塞事件循环
                             try:
@@ -1624,8 +1990,8 @@ async def _chat_impl(req: ChatRequest):
                                     content=formatted_content
                                 )
                                 if success:
-                                    # 自动补全标准化绝对路径
-                                    op_abs_path = _api.get_real_physical_path(file_name) if os.path.isabs(file_name) else _api.get_real_physical_path(os.path.relpath(op_path, _api.CURRENT_PROJECT["project_root"] if _api.CURRENT_PROJECT["project_root"] else _api.REPOSITORY_PATH))
+                                    # 自动补全标准化绝对路径（T-207:相对路径基准取回合快照项目根）
+                                    op_abs_path = _api.get_real_physical_path(file_name, base_root=_proj.project_root) if os.path.isabs(file_name) else _api.get_real_physical_path(os.path.relpath(op_path, _proj.project_root if _proj.project_root else _api.REPOSITORY_PATH), base_root=_proj.project_root)
                                     exec_result = f"✅ {operation}操作成功:{file_name}\n{msg}\n📂 文件绝对路径:{op_abs_path}"
                                     _df = _api._edit_diff_summary(op_abs_path)
                                     if _df:
@@ -1635,8 +2001,8 @@ async def _chat_impl(req: ChatRequest):
                                     _api.add_operation_log("文件操作", f"✅ {operation}操作成功:{file_name}，绝对路径:{op_abs_path}")
                                     # 异步更新RAG索引（局部 import asyncio 已删，改用全局 L15）
                                     _api._rag_queue.enqueue(op_path)
-                                    # 自动更新当前项目文件清单缓存
-                                    _api.update_current_project_file_list()
+                                    # 自动更新当前项目文件清单缓存（T-207:仅当全局仍是同一项目才写回）
+                                    _proj_file_list_sync(_proj, refresh=True)
                                     # 触发文件变动广播
                                     _api.broadcast_file_change()
                                 else:
@@ -1653,7 +2019,12 @@ async def _chat_impl(req: ChatRequest):
                         if _sch_name in ("schedule_task_create", "schedule_task_list", "schedule_task_cancel", "schedule_task_delete"):
                             try:
                                 import schedule_tools as _st
-                                _sch_res = await asyncio.to_thread(_st.dispatch, _sch_name, func_call.get("parameters") or {})
+                                _sch_params = dict(func_call.get("parameters") or {})
+                                if _sch_name == "schedule_task_create":
+                                    # 【T-275】记录创建时的项目与会话 → 到点静默唤醒该项目的原会话
+                                    _sch_params.setdefault("project_name", current_project_name)
+                                    _sch_params.setdefault("session_id", str(req.session_id or "default"))
+                                _sch_res = await asyncio.to_thread(_st.dispatch, _sch_name, _sch_params)
                                 all_exec_results.append(f"🔧 定时任务结果（{_sch_name}）：\n{_sch_res}")
                             except Exception as _ste:
                                 all_exec_results.append(f"❌ 定时任务工具失败: {_ste}")
@@ -1762,7 +2133,7 @@ async def _chat_impl(req: ChatRequest):
                                 all_exec_results.append("❌ 参数错误:read_media 缺少必填参数 path（媒体文件路径，如 D:/xxx/a.png 或 D:/xxx/a.mp4）")
                                 continue
                             # 路径标准化（与 read_file 同源入口，自动处理绝对/相对路径与斜杠格式）
-                            media_abs_path = _api.get_real_physical_path(media_path)
+                            media_abs_path = _api.get_real_physical_path(media_path, base_root=_proj.project_root)
                             if not media_abs_path:
                                 all_exec_results.append(f"❌ 路径为空:{media_path}")
                                 continue
@@ -1863,8 +2234,8 @@ async def _chat_impl(req: ChatRequest):
                             # 新增:记录AI读取文件日志
                             # 安全读取文件（优先读取当前选中项目下的文件，符合项目隔离要求）
                             def read_file_safe(fname, page_start=None, page_end=None):
-                                # 标准化路径，自动处理绝对/相对路径、斜杠格式、相对符号
-                                target_file_path = _api.get_real_physical_path(fname)
+                                # 标准化路径，自动处理绝对/相对路径、斜杠格式、相对符号（T-207:基准取回合快照项目根）
+                                target_file_path = _api.get_real_physical_path(fname, base_root=_proj.project_root)
                                 if not target_file_path:
                                     return f"❌ 路径为空:{fname}"
                                 # 校验是否为禁止操作路径
@@ -1890,7 +2261,7 @@ async def _chat_impl(req: ChatRequest):
                                         from llm_client import image_to_base64
                                         b64_str, img_meta = image_to_base64(target_file_path)
                                         # 构造图片识别提示
-                                        if _api.CURRENT_PROJECT["project_root"] and target_file_path.startswith(os.path.normpath(_api.CURRENT_PROJECT["project_root"]).replace("\\", "/")):
+                                        if _proj.project_root and target_file_path.startswith(os.path.normpath(_proj.project_root).replace("\\", "/")):
                                             log_msg = f"✅ 读取当前项目图片文件成功:{fname}（绝对路径:{target_file_path}）"
                                         else:
                                             log_msg = f"✅ 读取图片文件成功:{fname}（绝对路径:{target_file_path}）"
@@ -1917,7 +2288,7 @@ async def _chat_impl(req: ChatRequest):
                                         seg_start = max(1, page_start)
                                         seg_end = min(page_end, total_lines)
                                         sliced = "\n".join(all_lines[seg_start - 1:seg_end])
-                                        if _api.CURRENT_PROJECT["project_root"] and target_file_path.startswith(os.path.normpath(_api.CURRENT_PROJECT["project_root"]).replace("\\", "/")):
+                                        if _proj.project_root and target_file_path.startswith(os.path.normpath(_proj.project_root).replace("\\", "/")):
                                             page_log_msg = f"✅ 读取当前项目文件成功:{fname}（绝对路径:{target_file_path}）"
                                         else:
                                             page_log_msg = f"✅ 读取文件成功:{fname}（绝对路径:{target_file_path}）"
@@ -1932,7 +2303,7 @@ async def _chat_impl(req: ChatRequest):
                                     _len_hint = ("（内容较长，可用 start_line/end_line 分段读取，也可整读）"
                                                  if _total_lines > 300 else "")
                                     # 判断文件所属位置，返回对应提示
-                                    if _api.CURRENT_PROJECT["project_root"] and target_file_path.startswith(os.path.normpath(_api.CURRENT_PROJECT["project_root"]).replace("\\", "/")):
+                                    if _proj.project_root and target_file_path.startswith(os.path.normpath(_proj.project_root).replace("\\", "/")):
                                         log_msg = f"✅ 读取当前项目文件成功:{fname}（绝对路径:{target_file_path}）"
                                         return_msg = f"✅ 读取当前项目文件成功:{fname}（绝对路径:{target_file_path}）\n内容:\n{content}\n📄 文件共{_total_lines}行{_len_hint}\n📢 这是文件完整内容，根据用户需求后给予反馈信息:\n 1. 用户要求读取文件，给出文件结构化说明，无需进行下一步操作；\n 2. 执行一轮修复任务当中（如果本轮任务已经完成直接给出任务完成说明），根据读取信息给出修复说明，并执行下一个指令（注意:修改指令代码缩进要和原文匹配） 。"
                                     else:
@@ -1951,14 +2322,14 @@ async def _chat_impl(req: ChatRequest):
 
                         elif func_call.get("name") == "rag_search":
                             query = func_call["parameters"]["query"].strip()
-                            # 新增:仅返回当前选中项目的检索结果，避免跨项目数据混杂
-                            current_project = _api.CURRENT_PROJECT["project_name"] if _api.CURRENT_PROJECT["project_name"] else None
+                            # 新增:仅返回当前选中项目的检索结果，避免跨项目数据混杂（T-207:项目名取回合快照）
+                            current_project = _proj.project_name or None
                             results = _api.rag_manager.search(query, project_name=current_project)
                             exec_result = f"✅ 代码检索结果:\n"
                             _api.add_operation_log("文件操作",f"✅ 代码检索结果:\n")
                             for res in results:
                                 # 自动补全标准化绝对路径，AI可直接使用无需拼接
-                                file_abs_path = _api.get_real_physical_path(res['file_name'])
+                                file_abs_path = _api.get_real_physical_path(res['file_name'], base_root=_proj.project_root)
                                 res['abs_path'] = file_abs_path
                                 exec_result += f"📄 文件:{res['file_name']}（绝对路径:{file_abs_path}）\n```\n{res['content']}\n```\n"
                                 _api.add_operation_log("文件操作",f"📄 文件:{res['file_name']}（绝对路径:{file_abs_path}）\n```\n{res['content']}\n```\n")
@@ -2027,7 +2398,7 @@ async def _chat_impl(req: ChatRequest):
                                         all_exec_results.append("❌ 禁止执行危险命令（ps: 通道）")
                                         continue
                                     _run_cmd = _api._to_ps_command(cmd)
-                                _exec_cwd = (_api.CURRENT_PROJECT.get("project_root") or _api.REPOSITORY_PATH)
+                                _exec_cwd = (_proj.project_root or _api.REPOSITORY_PATH)
                                 _handle = _api.command_runner.start_command(_run_cmd, cwd=_exec_cwd, task_id=_tmp_task_id)
                                 # 【FRONTEND-PERF-001 阶段一-改动1】原同步死等会独占 uvicorn 唯一事件循环（最长 60 秒），
                                 #   wait_or_promote 内部仅 proc.poll() 轮询 + 本地文件 IO，无跨线程独占资源，安全丢线程池执行。
@@ -2107,7 +2478,7 @@ async def _chat_impl(req: ChatRequest):
                             file_name = func_call["parameters"]["file_name"].strip()
                             content = func_call["parameters"]["content"]
                             # 统一路径处理，支持任意非禁止目录的绝对路径/相对路径写入
-                            write_path = _api.get_real_physical_path(file_name)
+                            write_path = _api.get_real_physical_path(file_name, base_root=_proj.project_root)
                             # 校验是否为禁止操作路径
                             forbidden, reason = _api.is_path_forbidden(write_path)
                             if forbidden:
@@ -2120,7 +2491,7 @@ async def _chat_impl(req: ChatRequest):
                                 _bt_wf.write_text_file(write_path, content,
                                                        func_call.get("parameters", {}).get("append", False))
                                 # 自动补全绝对路径返回
-                                write_abs_path = _api.get_real_physical_path(write_path)
+                                write_abs_path = _api.get_real_physical_path(write_path, base_root=_proj.project_root)
                                 exec_result = f"✅ 写入文件成功:{file_name}（绝对路径:{write_abs_path}）"
                                 try:
                                     import backup_service as _bs_w
@@ -2133,22 +2504,20 @@ async def _chat_impl(req: ChatRequest):
                                 _api.add_operation_log("文件操作", f"✅ 写入文件成功:{file_name}，绝对路径:{write_abs_path}")
                                 # 异步更新RAG（局部 import asyncio 已删，改用全局 L15）
                                 _api._rag_queue.enqueue(write_path)
-                                # 如果路径在当前项目目录下，自动更新项目清单和手册
-                                if _api.CURRENT_PROJECT["project_root"] and write_path.startswith(os.path.normpath(_api.CURRENT_PROJECT["project_root"]).replace("\\", "/")):
+                                # 如果路径在回合项目目录下，自动更新项目清单和手册（T-207:读快照）
+                                if _proj.project_root and write_path.startswith(os.path.normpath(_proj.project_root).replace("\\", "/")):
                                     # 【PERF-002·方案B】统一入口:登记到 auto_sync_monitor 串行调度器
                                     #  · 直接同步调用改统一入口 → 与 watchdog 走同一串行调度器（双跑消除）
                                     #  · 调度器在独立工作线程执行 → 不再阻塞事件循环
                                     try:
                                         import auto_sync_monitor
-                                        auto_sync_monitor.request_manual_update(_api.CURRENT_PROJECT["manual_path"])
+                                        auto_sync_monitor.request_manual_update(_proj.manual_path)
                                     except Exception as _e:
                                         if not isinstance(_e, ModuleNotFoundError):
                                             _api._exc_trace("opt_import", _e)
-                                    # 自动将新文件加入清单并更新缓存
-                                    rel_file_name = os.path.relpath(write_path, _api.CURRENT_PROJECT["project_root"]).replace("\\", "/")
-                                    if rel_file_name not in _api.CURRENT_PROJECT["file_list"]:
-                                        _api.CURRENT_PROJECT["file_list"].append(rel_file_name)
-                                    _api.update_current_project_file_list()
+                                    # 自动将新文件加入清单并更新缓存（T-207:改快照副本，全局仅在同项目时同步）
+                                    rel_file_name = os.path.relpath(write_path, _proj.project_root).replace("\\", "/")
+                                    _proj_file_list_sync(_proj, add=rel_file_name, refresh=True)
                                 # 触发文件变动广播
                                 _api.broadcast_file_change()
                             except Exception as e:
@@ -2167,7 +2536,7 @@ async def _chat_impl(req: ChatRequest):
                                 is_dir = bool(raw_is_dir)
                             content = func_call["parameters"].get("gzt_newtext") or func_call["parameters"].get("content", "")
                             # 统一路径处理，支持任意非禁止目录的绝对路径/相对路径创建
-                            create_path = _api.get_real_physical_path(path)
+                            create_path = _api.get_real_physical_path(path, base_root=_proj.project_root)
                             # 校验是否为禁止操作路径
                             forbidden, reason = _api.is_path_forbidden(create_path)
                             if forbidden:
@@ -2185,7 +2554,7 @@ async def _chat_impl(req: ChatRequest):
                                 if is_dir:
                                     os.makedirs(create_path, exist_ok=True)
                                     # 自动补全绝对路径返回
-                                    create_abs_path = _api.get_real_physical_path(create_path)
+                                    create_abs_path = _api.get_real_physical_path(create_path, base_root=_proj.project_root)
                                     exec_result = f"✅ 文件夹创建成功:{path}（绝对路径:{create_abs_path}）"
                                     _api.add_operation_log("文件操作", f"✅ 文件夹创建成功:{path}，绝对路径:{create_abs_path}")
                                 else:
@@ -2193,7 +2562,7 @@ async def _chat_impl(req: ChatRequest):
                                     # 支持直接写入传入内容，空则创建空文件
                                     with open(create_path, "w", encoding="utf-8") as f:
                                         f.write(content)
-                                    create_abs_path = _api.get_real_physical_path(create_path)
+                                    create_abs_path = _api.get_real_physical_path(create_path, base_root=_proj.project_root)
                                     if content:
                                         exec_result = f"✅ 文件创建+写入成功:{path}（绝对路径:{create_abs_path}），共写入{len(content)}字符"
                                         try:
@@ -2210,17 +2579,17 @@ async def _chat_impl(req: ChatRequest):
                                         _api.add_operation_log("文件操作", f"✅ 空文件创建成功:{path}，绝对路径:{create_abs_path}")
                                 # 异步更新RAG索引（局部 import asyncio 已删，改用全局 L15）
                                 _api._rag_queue.enqueue(create_path)
-                                # 如果路径在当前项目目录下，自动更新项目清单和手册
-                                if _api.CURRENT_PROJECT["project_root"] and create_path.startswith(os.path.normpath(_api.CURRENT_PROJECT["project_root"]).replace("\\", "/")):
+                                # 如果路径在回合项目目录下，自动更新项目清单和手册（T-207:读快照）
+                                if _proj.project_root and create_path.startswith(os.path.normpath(_proj.project_root).replace("\\", "/")):
                                     # 【PERF-002·方案B】统一入口:登记到 auto_sync_monitor 串行调度器
                                     try:
                                         import auto_sync_monitor
-                                        auto_sync_monitor.request_manual_update(_api.CURRENT_PROJECT["manual_path"])
+                                        auto_sync_monitor.request_manual_update(_proj.manual_path)
                                     except Exception as _e:
                                         if not isinstance(_e, ModuleNotFoundError):
                                             _api._exc_trace("opt_import", _e)
-                                    # 自动更新当前项目文件清单缓存
-                                    _api.update_current_project_file_list()
+                                    # 自动更新当前项目文件清单缓存（T-207:仅当全局仍是同一项目才写回）
+                                    _proj_file_list_sync(_proj, refresh=True)
                                 # 触发文件变动广播
                                 _api.broadcast_file_change()
                             except Exception as e:
@@ -2231,7 +2600,7 @@ async def _chat_impl(req: ChatRequest):
                         elif func_call.get("name") == "delete_file":
                             file_name = func_call["parameters"]["file_name"].strip()
                             # 统一路径处理，支持任意非禁止目录的绝对路径/相对路径删除
-                            delete_path = _api.get_real_physical_path(file_name)
+                            delete_path = _api.get_real_physical_path(file_name, base_root=_proj.project_root)
                             # 校验是否为禁止操作路径
                             forbidden, reason = _api.is_path_forbidden(delete_path)
                             if forbidden:
@@ -2252,7 +2621,7 @@ async def _chat_impl(req: ChatRequest):
                                 else:
                                     os.remove(delete_path)
                                 # 自动补全绝对路径返回
-                                delete_abs_path = _api.get_real_physical_path(delete_path)
+                                delete_abs_path = _api.get_real_physical_path(delete_path, base_root=_proj.project_root)
                                 exec_result = f"✅ 删除成功:{file_name}（绝对路径:{delete_abs_path}）"
                                 try:
                                     import backup_service as _bs_d
@@ -2266,20 +2635,18 @@ async def _chat_impl(req: ChatRequest):
                                 # 异步更新RAG索引（局部 import asyncio 已删，改用全局 L15）
                                 asyncio.create_task(_api._run_rag(_api.rag_manager.delete_file, delete_path))
                                 # 如果路径在当前项目目录下，自动更新项目清单和手册
-                                if _api.CURRENT_PROJECT["project_root"] and delete_path.startswith(os.path.normpath(_api.CURRENT_PROJECT["project_root"]).replace("\\", "/")):
-                                    # 删除后同步移除清单中的文件
-                                    rel_file_name = os.path.relpath(delete_path, _api.CURRENT_PROJECT["project_root"]).replace("\\", "/")
-                                    if rel_file_name in _api.CURRENT_PROJECT["file_list"]:
-                                        _api.CURRENT_PROJECT["file_list"].remove(rel_file_name)
+                                if _proj.project_root and delete_path.startswith(os.path.normpath(_proj.project_root).replace("\\", "/")):
+                                    # 删除后同步移除清单中的文件（T-207:读快照）
+                                    rel_file_name = os.path.relpath(delete_path, _proj.project_root).replace("\\", "/")
                                     # 【PERF-002·方案B】统一入口:登记到 auto_sync_monitor 串行调度器
                                     try:
                                         import auto_sync_monitor
-                                        auto_sync_monitor.request_manual_update(_api.CURRENT_PROJECT["manual_path"])
+                                        auto_sync_monitor.request_manual_update(_proj.manual_path)
                                     except Exception as _e:
                                         if not isinstance(_e, ModuleNotFoundError):
                                             _api._exc_trace("opt_import", _e)
-                                    # 自动更新当前项目文件清单缓存
-                                    _api.update_current_project_file_list()
+                                    # 自动更新当前项目文件清单缓存（T-207:仅当全局仍是同一项目才写回）
+                                    _proj_file_list_sync(_proj, remove=rel_file_name, refresh=True)
                                 # 触发文件变动广播
                                 _api.broadcast_file_change()
                             except Exception as e:
@@ -2291,7 +2658,7 @@ async def _chat_impl(req: ChatRequest):
                             old_path = func_call["parameters"]["old_path"].strip()
                             new_name = func_call["parameters"]["new_name"].strip()
                             # 统一路径处理，支持任意非禁止目录的绝对路径/相对路径重命名
-                            old_abs_path = _api.get_real_physical_path(old_path)
+                            old_abs_path = _api.get_real_physical_path(old_path, base_root=_proj.project_root)
                             new_abs_path = os.path.join(os.path.dirname(old_abs_path), new_name).replace("\\", "/")
                             # 校验原路径是否存在
                             if not os.path.exists(old_abs_path):
@@ -2331,7 +2698,7 @@ async def _chat_impl(req: ChatRequest):
                                     if not isinstance(_e, ModuleNotFoundError):
                                         _api._exc_trace("opt_import", _e)
                                 # 自动补全绝对路径返回
-                                new_abs_path_std = _api.get_real_physical_path(new_abs_path)
+                                new_abs_path_std = _api.get_real_physical_path(new_abs_path, base_root=_proj.project_root)
                                 exec_result = f"✅ 重命名成功:{old_path} → {new_name}（新路径绝对路径:{new_abs_path_std}）"
                                 try:
                                     import backup_service as _bs_r
@@ -2346,23 +2713,19 @@ async def _chat_impl(req: ChatRequest):
                                 asyncio.create_task(_api._run_rag(_api.rag_manager.delete_file, old_abs_path))
                                 _api._rag_queue.enqueue(new_abs_path)
                                 # 如果路径在当前项目目录下，自动更新项目清单和手册
-                                if _api.CURRENT_PROJECT["project_root"] and old_abs_path.startswith(os.path.normpath(_api.CURRENT_PROJECT["project_root"]).replace("\\", "/")):
-                                    # 更新文件清单:移除旧相对路径，添加新相对路径
-                                    rel_old_path = os.path.relpath(old_abs_path, _api.CURRENT_PROJECT["project_root"]).replace("\\", "/")
-                                    rel_new_path = os.path.relpath(new_abs_path, _api.CURRENT_PROJECT["project_root"]).replace("\\", "/")
-                                    if rel_old_path in _api.CURRENT_PROJECT["file_list"]:
-                                        _api.CURRENT_PROJECT["file_list"].remove(rel_old_path)
-                                    if rel_new_path not in _api.CURRENT_PROJECT["file_list"]:
-                                        _api.CURRENT_PROJECT["file_list"].append(rel_new_path)
+                                if _proj.project_root and old_abs_path.startswith(os.path.normpath(_proj.project_root).replace("\\", "/")):
+                                    # 更新文件清单:移除旧相对路径，添加新相对路径（T-207:读快照）
+                                    rel_old_path = os.path.relpath(old_abs_path, _proj.project_root).replace("\\", "/")
+                                    rel_new_path = os.path.relpath(new_abs_path, _proj.project_root).replace("\\", "/")
                                     # 【PERF-002·方案B】统一入口:登记到 auto_sync_monitor 串行调度器
                                     try:
                                         import auto_sync_monitor
-                                        auto_sync_monitor.request_manual_update(_api.CURRENT_PROJECT["manual_path"])
+                                        auto_sync_monitor.request_manual_update(_proj.manual_path)
                                     except Exception as _e:
                                         if not isinstance(_e, ModuleNotFoundError):
                                             _api._exc_trace("opt_import", _e)
-                                    # 自动更新当前项目文件清单缓存
-                                    _api.update_current_project_file_list()
+                                    # 自动更新当前项目文件清单缓存（T-207:仅当全局仍是同一项目才写回）
+                                    _proj_file_list_sync(_proj, add=rel_new_path, remove=rel_old_path, refresh=True)
                                 # 触发文件变动广播
                                 _api.broadcast_file_change()
                             except Exception as e:
@@ -2385,7 +2748,7 @@ async def _chat_impl(req: ChatRequest):
                                         _cstart = f"🔄 开始执行插件【{_pname_c}({current_tool_name})】，参数:{json.dumps(func_call.get('parameters') or {}, ensure_ascii=False)}"
                                         _api.add_operation_log("插件执行", _cstart)
                                         try:
-                                            _api.push_sse_message(req.session_id, {
+                                            _api.push_sse_message(_skey, {
                                                 "type": "operation_log",
                                                 "oper_type": "插件执行",
                                                 "content": _cstart,
@@ -2407,7 +2770,7 @@ async def _chat_impl(req: ChatRequest):
                                                 _cfail = f"❌ 执行插件【{_pname_c}】失败:{str(_cli_out)[:500]}"
                                                 _api.add_operation_log("插件执行", _cfail, "error")
                                                 try:
-                                                    _api.push_sse_message(req.session_id, {
+                                                    _api.push_sse_message(_skey, {
                                                         "type": "operation_log",
                                                         "oper_type": "插件执行",
                                                         "content": _cfail,
@@ -2420,7 +2783,7 @@ async def _chat_impl(req: ChatRequest):
                                                 _csuc = f"✅ 执行插件【{_pname_c}】成功，返回结果:{str(_cli_out)[:200]}"
                                                 _api.add_operation_log("插件执行", _csuc)
                                                 try:
-                                                    _api.push_sse_message(req.session_id, {
+                                                    _api.push_sse_message(_skey, {
                                                         "type": "operation_log",
                                                         "oper_type": "插件执行",
                                                         "content": _csuc,
@@ -2437,7 +2800,7 @@ async def _chat_impl(req: ChatRequest):
                                             _cexc = f"❌ 执行插件【{_pname_c}】异常:{_pre}"
                                             _api.add_operation_log("插件执行", _cexc, "error")
                                             try:
-                                                _api.push_sse_message(req.session_id, {
+                                                _api.push_sse_message(_skey, {
                                                     "type": "operation_log",
                                                     "oper_type": "插件执行",
                                                     "content": _cexc,
@@ -2463,7 +2826,7 @@ async def _chat_impl(req: ChatRequest):
                                             _pstart = f"🔄 开始执行插件【{_pname}({current_tool_name})】，参数:{json.dumps(func_call.get('parameters') or {}, ensure_ascii=False)}"
                                             _api.add_operation_log("插件执行", _pstart)
                                             try:
-                                                _api.push_sse_message(req.session_id, {
+                                                _api.push_sse_message(_skey, {
                                                     "type": "operation_log",
                                                     "oper_type": "插件执行",
                                                     "content": _pstart,
@@ -2496,7 +2859,7 @@ async def _chat_impl(req: ChatRequest):
                                                 _pfail = f"❌ 执行插件【{_pname2}】失败:{_rs[:500]}"
                                                 _api.add_operation_log("插件执行", _pfail, "error")
                                                 try:
-                                                    _api.push_sse_message(req.session_id, {
+                                                    _api.push_sse_message(_skey, {
                                                         "type": "operation_log",
                                                         "oper_type": "插件执行",
                                                         "content": _pfail,
@@ -2509,7 +2872,7 @@ async def _chat_impl(req: ChatRequest):
                                                 _psuc = f"✅ 执行插件【{_pname2}】成功，返回结果:{_rs[:200]}{'...' if len(_rs) > 200 else ''}"
                                                 _api.add_operation_log("插件执行", _psuc)
                                                 try:
-                                                    _api.push_sse_message(req.session_id, {
+                                                    _api.push_sse_message(_skey, {
                                                         "type": "operation_log",
                                                         "oper_type": "插件执行",
                                                         "content": _psuc,
@@ -2529,7 +2892,7 @@ async def _chat_impl(req: ChatRequest):
                                             _pexc = f"❌ 执行插件【{_pname3}】异常:{_prner}"
                                             _api.add_operation_log("插件执行", _pexc, "error")
                                             try:
-                                                _api.push_sse_message(req.session_id, {
+                                                _api.push_sse_message(_skey, {
                                                     "type": "operation_log",
                                                     "oper_type": "插件执行",
                                                     "content": _pexc,
@@ -2551,7 +2914,7 @@ async def _chat_impl(req: ChatRequest):
                                     start_log_content = f"🔄 开始执行插件【{plugin_config['name']}({current_tool_name})】，参数:{params_str}"
                                     _api.add_operation_log("插件执行", start_log_content)
                                     # 实时推送到前端日志
-                                    _api.push_sse_message(req.session_id, {
+                                    _api.push_sse_message(_skey, {
                                         "type": "operation_log",
                                         "oper_type": "插件执行",
                                         "content": start_log_content,
@@ -2567,7 +2930,7 @@ async def _chat_impl(req: ChatRequest):
                                         fail_log_content = f"❌ 执行插件【{plugin_config['name']}】失败:{exec_result}"
                                         _api.add_operation_log("插件执行", fail_log_content, "error")
                                         # 推送失败日志
-                                        _api.push_sse_message(req.session_id, {
+                                        _api.push_sse_message(_skey, {
                                             "type": "operation_log",
                                             "oper_type": "插件执行",
                                             "content": fail_log_content,
@@ -2601,7 +2964,7 @@ async def _chat_impl(req: ChatRequest):
                                     success_log_content = f"✅ 执行插件【{plugin_config['name']}】成功，返回结果:{result_str[:200]}{'...' if len(result_str)>200 else ''}"
                                     _api.add_operation_log("插件执行", success_log_content)
                                     # 推送成功日志
-                                    _api.push_sse_message(req.session_id, {
+                                    _api.push_sse_message(_skey, {
                                         "type": "operation_log",
                                         "oper_type": "插件执行",
                                         "content": success_log_content,
@@ -2618,7 +2981,7 @@ async def _chat_impl(req: ChatRequest):
                                     fail_log_content = f"❌ 执行插件【{plugin_config.get('name', current_tool_name)}】异常:{str(e)}"
                                     _api.add_operation_log("插件执行", fail_log_content, "error")
                                     # 推送异常日志
-                                    _api.push_sse_message(req.session_id, {
+                                    _api.push_sse_message(_skey, {
                                         "type": "operation_log",
                                         "oper_type": "插件执行",
                                         "content": fail_log_content,
@@ -2634,7 +2997,7 @@ async def _chat_impl(req: ChatRequest):
                     error_msg = f"❌ 指令解析失败：JSON语法错误，错误详情：{str(e)}，原始指令前200字符：{json_str[:200]}...向用户说明工具调用失败原因"
                     _api.add_operation_log("工具执行", error_msg, "error")
                     # 实时推送错误到前端日志面板
-                    _api.push_sse_message(req.session_id, {
+                    _api.push_sse_message(_skey, {
                         "type": "operation_log",
                         "oper_type": "工具执行",
                         "content": error_msg,
@@ -2681,7 +3044,7 @@ async def _chat_impl(req: ChatRequest):
                 final_result += progress_info
                 # 用户紧急补充：在主控下一次工具回执时合并送入
                 try:
-                    _puser = _api._pending_user_pop(req.session_id)
+                    _puser = _api._pending_user_pop(_skey)
                     if _puser:
                         _ulines = "\n".join(f"- {str(x.get('query') or '')}" for x in _puser)
                         final_result += ("\n\n【用户紧急补充信息（任务执行中追加，请优先处理）】\n" + _ulines)
@@ -2784,7 +3147,7 @@ async def _chat_impl(req: ChatRequest):
             else:
                 error_msg = "❌ 未知错误，请稍后重试"
             # 推送完整正式内容
-            _api.push_sse_message(req.session_id, {
+            _api.push_sse_message(_skey, {
                 "type": "ai_output",
                 "content": error_msg,
                 "timestamp": time.time()
@@ -2822,11 +3185,11 @@ async def _chat_impl(req: ChatRequest):
 
     # P0-4: done事件从循环内finally移到while外，整轮任务只推送一次
     # （原位置每轮工具调用都推done，前端误判任务结束提前关闭通道/熄灭能量条，是任务中断的核心原因之一）
-    _api.push_sse_message(req.session_id, {
+    _api.push_sse_message(_skey, {
         "type": "done",
         "timestamp": time.time()
     })
-    _api.CHAT_STOP_SIGNALS.discard(req.session_id)
+    _api.CHAT_STOP_SIGNALS.discard(_skey)
 
     # 4. 自动将所有对话内容写入记忆库，无任何限制
     final_structured = structured_content.strip()
@@ -2963,7 +3326,8 @@ async def _chat_impl(req: ChatRequest):
         if not tags:
             tags.append("chat")
         # 新增:自动注入当前项目名作为记忆标签
-        project_name = _api.CURRENT_PROJECT.get("project_name", "default") if _api.CURRENT_PROJECT else "default"
+        # 【T-207】记忆标签项目名取回合快照
+        project_name = _proj.project_name or "default"
         tags.append(f"project:{project_name}")
         # 旧对话向量记忆已停用：上下文只使用 msg_ledger
     # 同步更新全局持久化历史，自动按配置轮数轮动（使用全局 history_context_rounds）
@@ -2978,7 +3342,7 @@ async def _chat_impl(req: ChatRequest):
     # 记忆落盘后推送"整轮真正结束"信号:前端收到memory_saved事件才熄灭能量条
     # add_memory在全部工具链完成后同步执行，是比ai_output/done更晚的业务终态；
     # 置于if块外无条件发送（即使本轮无记忆写入），对话确实结束，能量条不会卡死
-    _api.push_sse_message(req.session_id, {
+    _api.push_sse_message(_skey, {
         "type": "memory_saved",
         "timestamp": time.time()
     })
@@ -2987,235 +3351,17 @@ async def _chat_impl(req: ChatRequest):
     # 旁路派发:仅当主控回复命中可用角色 mention 时触发;任何异常只打印,绝不改原返回值
     # [DISPATCH-DIAG] 临时诊断日志（定位"回复带 @角色却没派发"真因，定位后删除本段）
     _dispatched = False
-    try:
-        _resp_txt = str(response or "")
-        # 【P2·根因修复 + R7 口径统一】派发前净化:检测与投递均改用净化版 _resp_txt_clean；
-        #   目的:避免"轮次标记 + 工具调用原文 + 前几轮全文 + edit_file 可视化块"污染检测与次级对话窗口。
-        #   净化规则已抽到 _clean_dispatch_text（与「按轮挑选」共用同一把尺子）。
-        _resp_txt_clean = _api._clean_dispatch_text(_resp_txt) or _resp_txt.strip()
-        print(f"[DISPATCH-DIAG] enter sid={req.session_id} resp_len={len(_resp_txt)}")
-        if _resp_txt.strip():
-            _pool = _api._orch.build_role_pool()
-            print(f"[DISPATCH-DIAG] pool_len={len(_pool)} slots={[it.get('slot') for it in _pool]}")
-            # 【2026-12-04】按轮挑选派发文本:只派「含【派发】任务单或行首@角色」的那一轮（从后往前取最近）。
-            #   依据是内容特征而非位置:任务单可能不在最后一轮（最后一轮常是收尾话）。
-            #   轮文本同样要净化后再判断，避免工具块里的 @ 被误当派发。
-            #   config.dispatch.payload_mode = full 可一键回退到整段派发。
-            _payload = _resp_txt_clean
-            _payload_src = "full"
-            try:
-                _pmode = str((_api.load_config().get("dispatch") or {}).get("payload_mode") or "round").lower()
-            except Exception:
-                _pmode = "round"
-            _payload, _payload_src = _api._select_dispatch_payload(_round_texts, _resp_txt_clean, _pool, _pmode)
-            print(f"[Dispatch] payload={_payload_src} len={len(_payload)}")
-            # 【R7·根因修复】派发检测改用净化版（与投递口径统一）:块内@角色不再误命中；块外合法派发行净化后保留，不误伤。
-            # 【B1】任务单先解析一次，派发定槽与后续校验共用（解析失败按旧逻辑，零回归）
-            _card = None
-            try:
-                _tc = _api.task_card
-                _card = _tc.parse_card(_payload) if _tc is not None else None
-            except Exception as _ce:
-                print(f"[Dispatch] 任务单解析失败（按旧逻辑派发）: {_ce}")
-            # 【2026-12-04 多单派发】同一轮可以写多张任务单（一人一张），分别派发。
-            #   根因:旧实现只取第一个 @角色/派给 → 主控写了「审查」「调研」两张单，只派出一个。
-            _multi_done = False
-            _cards_all = []
-            try:
-                if _api.task_card is not None:
-                    _cards_all = _api.task_card.parse_cards(_payload) or []
-            except Exception as _mce:
-                _cards_all = []
-                print(f"[Dispatch] 多任务单解析失败（按单卡处理）: {_mce}")
-            if len(_cards_all) >= 2:
-                _turns_multi = int(_api._MAIN_TURNS_SINCE_DISPATCH.pop(req.session_id, 0) or 0)
-                _seen_slots = set()
-                for _ci, _cc in enumerate(_cards_all, 1):
-                    _asg = str(_cc.get("assignee") or "").strip()
-                    _s2 = None
-                    if _asg:
-                        try:
-                            _s2 = _api._orch.match_role_slot(_pool, _asg)
-                        except Exception:
-                            _s2 = None
-                    if _s2 is None:
-                        print(f"[Dispatch] 第{_ci}张任务单未匹配到角色（派给={_asg!r}），跳过")
-                        continue
-                    if _s2 in _seen_slots:
-                        print(f"[Dispatch] 第{_ci}张任务单角色重复(slot={_s2})，跳过")
-                        continue
-                    _seen_slots.add(_s2)
-                    _req2 = str(_cc.get("_raw") or "") or _payload
-                    try:
-                        _disp2 = _api._orch.submit_by_mention(
-                            _req2, req.session_id, forced_slot=_s2,
-                            project_name=(str(_cc.get("project") or "").strip() or current_project_name), card=_cc,
-                            main_turns=_turns_multi, payload_len=len(_req2))
-                        print(f"[Dispatch] 多单派发 #{_ci}: slot={_s2} 角色={_asg} "
-                              f"任务={(_disp2 or {}).get('task_id')} 排队={(_disp2 or {}).get('queued')}")
-                        if (_disp2 or {}).get("ok"):
-                            _multi_done = True
-                        else:
-                            _m2msg = str((_disp2 or {}).get("msg") or "未知派发错误")
-                            _api.add_operation_log("编排", f"任务派发失败: {_m2msg}", "error")
-                            try:
-                                if getattr(_api._orch, "_MAIN_INJECTOR", None):
-                                    _api._orch._MAIN_INJECTOR(f"【派发失败】{_m2msg}", "系统")
-                            except Exception as _e:
-                                _api._exc_trace("inject_dispatch_fail", _e)
-                    except Exception as _me2:
-                        print(f"[Dispatch] 第{_ci}张任务单派发失败: {_me2}")
-                if _multi_done:
-                    try:
-                        _api.add_operation_log("编排", f"同一轮派发 {len(_seen_slots)} 个任务（多任务单）", "info")
-                    except Exception as _e:
-                        _api._exc_trace("oplog_multi_dispatch", _e)
-            _slot = None if _multi_done else _api._orch.extract_dispatch_mentions(_payload, _pool)
-            if _multi_done:
-                _dispatched = True
-            # 【2026-12-04】兜底定槽:正文没有行首 @角色 时，用任务单里的「派给:角色」定槽。
-            #   根因:派发只依赖 @角色 一个约定，模型换行/全角/口头描述就会静默丢任务。
-            #   ⚠️ 多单已派发时必须跳过本兜底，否则会按第一张单再派一次整段文本 → 同一角色收到两次。
-            if _slot is None and not _multi_done and isinstance(_card, dict):
-                _assignee = str(_card.get("assignee") or "").strip()
-                if _assignee:
-                    try:
-                        _slot = _api._orch.match_role_slot(_pool, _assignee)
-                    except Exception as _ae:
-                        print(f"[Dispatch] 按『派给』字段匹配角色失败: {_ae}")
-                    if _slot is not None:
-                        print(f"[Dispatch] 按任务单『派给:{_assignee}』定槽 slot={_slot}")
-            # 既没有 @角色 也没有「派给」，但确实写了任务单 → 留痕说明为何没派发（原先完全静默）
-            if _slot is None and not _multi_done and isinstance(_card, dict):
-                try:
-                    _api.add_operation_log("编排", "回复含【派发】任务单但未指定执行角色（无行首@角色、无派给字段），未派发", "warn")
-                except Exception as _e:
-                    _api._exc_trace("oplog_no_role_dispatch", _e)
-                print("[Dispatch] 有任务单但无执行角色，未派发（已留痕）")
-            print(f"[DISPATCH-DIAG] extract_slot={_slot} resp_head={_resp_txt_clean[:200]!r}")
-            if _slot is not None:
-                # 透传当前项目名，任务 meta 记录归属项目 → 次级对话按「项目 × 槽位」双维度隔离
-                # 【P2·根因修复】投递净化版文本（不含轮次标记与工具调用原文块），避免次级被主控中间态污染
-                if _card is None:
-                    # 【B1】任务单缺失:仍按旧链路派发（不阻断），只留痕 + 计数。
-                    # 【2026-12-05】先尝试自动补一张"最小任务单":从文本里识别"写入/生成 + 路径"，
-                    #   生成 文件|/目录| 断言，让旧链路派发也至少有客观验收（识别不到则保持原样）。
-                    _auto_card = None
-                    try:
-                        _auto_card = _api.task_card.auto_card_from_text(_payload) if _api.task_card is not None else None
-                    except Exception:
-                        _auto_card = None
-                    if _auto_card:
-                        _card = _auto_card
-                        try:
-                            _api.add_operation_log("编排", f"旧链路派发已自动补最小验收：{_auto_card.get('verify')}", "info")
-                        except Exception as _e:
-                            _api._exc_trace("oplog_autofill_verify", _e)
-                        print(f"[Dispatch] 旧链路派发，自动补最小验收: {_auto_card.get('verify')}")
-                    else:
-                        # ⚠️ 严禁在此调用 push_secondary_to_main / wake_main:
-                        #   本函数运行在 uvicorn 事件循环线程，而 wake_main 是同步 httpx 自调用 /api/chat
-                        #   （timeout=300），会占住事件循环导致自调用永远排不上 → 整个工作台卡死。
-                        try:
-                            _api.add_operation_log("编排", f"派发缺少【派发】任务单，已按旧链路执行（slot={_slot}）", "warn")
-                        except Exception as _e:
-                            _api._exc_trace("oplog_legacy_dispatch", _e)
-                        print(f"[Dispatch] 缺少任务单，按旧链路派发 slot={_slot}（仅留痕，不唤醒主控）")
-                # 【B1 修正 2026-12-04】快车道只约束「流程环节」，不禁止「角色身份」:
-                #   排查/小改可以派给审查或文档作为执行者（例:让审查岗回报其任务状态），
-                #   之前的角色硬拦截把这类合法派发整条丢掉，属设计错误，已取消。
-                elif _card.get("fast_lane") and _api.task_card is not None:
-                    try:
-                        _target = next((it for it in (_pool or [])
-                                        if int(it.get("slot", 0) or 0) == int(_slot)), None)
-                        _persona = str((_target or {}).get("persona_name", "") or "")
-                        if _persona and _api.task_card.role_blocked_in_fast_lane(_persona):
-                            _api.add_operation_log(
-                                "编排",
-                                f"快车道任务派给「{_persona}」作为执行者，已放行（不转审查/文档环节）",
-                                "info")
-                    except Exception as _e:
-                        _api._exc_trace("oplog_fastlane_assignee", _e)
-                # 【B2】带走"派发前问了几轮"，用于确认预算度量；取完清零
-                _turns_before = int(_api._MAIN_TURNS_SINCE_DISPATCH.pop(req.session_id, 0) or 0)
-                # 【2026-12-05】跨项目派发:任务单写了「项目:xxx」就按目标项目归属，否则用当前项目
-                _task_project = (str((_card or {}).get("project") or "").strip()
-                                 or current_project_name)
-                # 校验:目标项目必须是仓库下真实存在的目录，否则回退当前项目（避免模型写描述性文字当项目名）
-                if _task_project != current_project_name:
-                    try:
-                        _cand = os.path.join(str(_api.REPOSITORY_PATH or ""), _task_project)
-                        if not (_api.REPOSITORY_PATH and os.path.isdir(_cand)):
-                            _api.add_operation_log(
-                                "编排",
-                                f"任务单项目「{_task_project}」不是仓库下的有效目录，已回退当前项目「{current_project_name}」",
-                                "warning")
-                            _task_project = current_project_name
-                    except Exception:
-                        _task_project = current_project_name
-                _disp = _api._orch.submit_by_mention(_payload, req.session_id, forced_slot=_slot,
-                                                project_name=_task_project, card=_card,
-                                                main_turns=_turns_before,
-                                                payload_len=len(_payload))
-                _disp_ok = bool((_disp or {}).get("ok"))
-                if _disp_ok:
-                    _dispatched = True
-                    _req_ref = str((_card or {}).get("task_ref") or "").strip()
-                    if _req_ref and not (_disp or {}).get("reused"):
-                        _actual_tid = str((_disp or {}).get("task_id") or "")
-                        if _actual_tid and _actual_tid != _req_ref:
-                            _ref_msg = (f"任务 {_req_ref} 不存在，已按新任务创建为 {_actual_tid}；"
-                                        f"请使用实际任务号。")
-                        else:
-                            _ref_msg = f"任务 {_req_ref} 不存在，已按新任务创建 {_actual_tid}。"
-                        _api.add_operation_log("编排", _ref_msg, "warning")
-                        try:
-                            if getattr(_api._orch, "_MAIN_INJECTOR", None):
-                                _api._orch._MAIN_INJECTOR(f"【派发提示】{_ref_msg}", "系统")
-                        except Exception as _e:
-                            _api._exc_trace("inject_dispatch_hint", _e)
-                else:
-                    _disp_msg = str((_disp or {}).get("msg") or "未知派发错误")
-                    _api.add_operation_log("编排", f"任务派发失败: {_disp_msg}", "error")
-                    try:
-                        if getattr(_api._orch, "_MAIN_INJECTOR", None):
-                            _api._orch._MAIN_INJECTOR(f"【派发失败】{_disp_msg}", "系统")
-                    except Exception as _e:
-                        _api._exc_trace("inject_dispatch_fail2", _e)
-                # 【2026-12-05 B4-lite】依赖等待 / 同文件冲突 → 显式留痕（不唤醒主控，避免事件循环死锁）
-                try:
-                    if (_disp or {}).get("waiting"):
-                        _api.add_operation_log(
-                            "编排",
-                            f"任务 #{_disp.get('task_id')} 进入等待依赖：{','.join(_disp.get('deps') or [])}",
-                            "info")
-                    _cf = (_disp or {}).get("conflicts") or []
-                    if _cf:
-                        _desc = "；".join(
-                            f"{c.get('my_path')} 与 #{c.get('other_task')} 的 {c.get('other_path')}"
-                            for c in _cf[:3])
-                        _api.add_operation_log(
-                            "编排",
-                            f"⚠️ 任务 #{_disp.get('task_id')} 与运行中任务路径有交集：{_desc}",
-                            "warning")
-                except Exception as _e:
-                    _api._exc_trace("oplog_path_conflict", _e)
-                print(f"[DISPATCH-DIAG] submit ok={_disp.get('ok')} msg={_disp.get('msg')} task_id={_disp.get('task_id')}")
-                print(f"[Dispatch] mention派发 slot={_slot} ok={_disp.get('ok')} task_id={_disp.get('task_id')} main_turns={_turns_before}")
-        else:
-            print(f"[DISPATCH-DIAG] empty response, skip dispatch")
-    except Exception as _e:
-        import traceback as _tb
-        print(f"[DISPATCH-DIAG] EXCEPTION: {_e}")
-        print(_tb.format_exc())
-        print(f"[Dispatch] mention派发失败（已忽略，不影响对话）: {_e}")
-
+    if _early_dispatched:
+        _dispatched = True
+    else:
+        _dispatched = _dispatch_from_response(req, str(response or ""), _round_texts, current_project_name)
     # 【B2】本轮没有派发 → 记一次"主控空转轮"（问问题、讨论、解释都算），派发时随任务带走
     if not _dispatched:
         try:
             if len(_api._MAIN_TURNS_SINCE_DISPATCH) > 200:
                 _api._MAIN_TURNS_SINCE_DISPATCH.clear()
-            _sid_key = str(req.session_id or "default")
+            # 【T-271】空转计数按复合键落桶（_SessionKeyDict 自动归一化）
+            _sid_key = _skey
             _api._MAIN_TURNS_SINCE_DISPATCH[_sid_key] = _api._MAIN_TURNS_SINCE_DISPATCH.get(_sid_key, 0) + 1
         except Exception as _e:
             _api._exc_trace("main_turns_counter", _e)
@@ -3231,7 +3377,7 @@ async def _chat_impl(req: ChatRequest):
     return {"response": response, "recalled_memory_count": len(recall_result["memory_recall"]), "session_id": req.session_id}
 
 @router.get("/api/chat/stream/{session_id}")
-async def chat_stream(session_id: str, request: Request, fast: bool = False):
+async def chat_stream(session_id: str, request: Request, fast: bool = False, project: str = ""):
     # 【FIX-SSE-DISCONNECT-001·B】request 由 FastAPI 自动注入，不进查询串，前端调用方式零影响
     """SSE流式推送AI输出通道，完全独立于推理逻辑，实现显示与推理100%解耦
 
@@ -3245,8 +3391,10 @@ async def chat_stream(session_id: str, request: Request, fast: bool = False):
     _api.global_event_loop = asyncio.get_running_loop()
     _api._EVENT_LOOP_THREAD_ID = threading.get_ident()
     queue = asyncio.Queue()
+    # 【T-271】订阅键复合:project 查询参数（前端建连时带上当前项目）缺省取当前项目
+    _skey = _api.session_key(session_id, project)
     # 订阅池模式:同一会话可挂多个窗口队列，实现双窗实时同达（对齐 RECALL_SUBSCRIBERS 范式）
-    _api.SSE_CONNECTIONS.setdefault(session_id, set()).add(queue)
+    _api.SSE_CONNECTIONS.setdefault(_skey, set()).add(queue)
     
     async def event_generator():
         # 【新增·根因级】连接建立时，对「次级通道 sec_{slot}」一次性重放当前轮快照。
@@ -3390,18 +3538,19 @@ async def chat_stream(session_id: str, request: Request, fast: bool = False):
         finally:
             # 无论正常还是异常，都清理本连接，避免残留无效队列导致消息丢失
             # 订阅池模式:仅移除本连接队列，不影响同会话其他窗口
-            _qs = _api.SSE_CONNECTIONS.get(session_id)
+            _qs = _api.SSE_CONNECTIONS.get(_skey)
             if _qs is not None:
                 _qs.discard(queue)
                 if not _qs:
-                    _api.SSE_CONNECTIONS.pop(session_id, None)
+                    _api.SSE_CONNECTIONS.pop(_skey, None)
     
     return EventSourceResponse(event_generator(), media_type="text/event-stream")
 
 @router.get("/api/chat/last_output/{session_id}")
-async def get_last_output(session_id: str):
+async def get_last_output(session_id: str, project: str = ""):
     """方案A:返回指定会话本轮输出的实时快照（query/reasoning/output/done），供前端切回后补齐断线期间丢弃的流式增量"""
-    snap = _api.SESSION_LAST_OUTPUT.get(session_id)
+    # 【T-271】按复合键取快照（project 可选，缺省取当前项目）
+    snap = _api.SESSION_LAST_OUTPUT.get(_api.session_key(session_id, project))
     if not snap:
         return {"code": 200, "data": None}
     return {"code": 200, "data": snap}
@@ -3444,6 +3593,91 @@ def _write_chat_history_file(path: str, messages, do_fsync: bool = True) -> None
     with _api._CHAT_HISTORY_WRITE_LOCK:
         _api._atomic_write_json(path, messages, None, do_fsync)
 
+
+def _merge_scheduled_locked(path: str, messages) -> list:
+    """【T-276】前端落盘前合并:把文件里已有的定时任务条目（source == "scheduled"）补回前端数组，
+    避免前端旧数组把后端追加的定时任务回合覆盖掉。调用方须已持有 _CHAT_HISTORY_WRITE_LOCK。
+    已在前端数组里的（同 sched_key）不重复补。"""
+    _incoming = list(messages or [])
+    try:
+        if not os.path.exists(path):
+            return _incoming
+        with open(path, "r", encoding="utf-8") as _f:
+            _cur = json.load(_f)
+        if not isinstance(_cur, list):
+            return _incoming
+        _have = set()
+        for _m in _incoming:
+            if isinstance(_m, dict) and _m.get("sched_key"):
+                _have.add(str(_m.get("sched_key")))
+        _missing = [m for m in _cur
+                    if isinstance(m, dict) and m.get("source") == "scheduled"
+                    and str(m.get("sched_key") or "") and str(m.get("sched_key")) not in _have]
+        return (_incoming + _missing) if _missing else _incoming
+    except Exception as _e:
+        print(f"[scheduled_history] 合并定时任务历史失败(已忽略): {str(_e)[:120]}")
+        return _incoming
+
+
+def _write_chat_history_file_merged(path: str, messages) -> None:
+    """【T-276】读-合并-写在同一次锁内完成（与 append_scheduled_history 共用同一把写锁，避免互相覆盖）。"""
+    with _api._CHAT_HISTORY_WRITE_LOCK:
+        _merged = _merge_scheduled_locked(path, messages)
+        _api._atomic_write_json(path, _merged, None, False)
+
+
+def append_scheduled_history(project: str, task_id: str, task_name: str,
+                             prompt: str = "", reply: str = "", status: str = "success",
+                             error: str = "", report_file: str = "",
+                             executed_at: str = "") -> bool:
+    """【T-276】定时任务回合落盘:把「触发条 + 主控回复」追加写入目标项目对话历史文件。
+
+    - 落盘位置:sessions/chat_<project>.json（与前端 /api/chat/history/save 同一文件、同一数组结构）
+    - 触发条:{"type": "scheduled", "source": "scheduled", "content": "⏰ 定时任务「名称」已触发",
+              "task_id", "task_name", "time": "HH:MM", "scheduled_at", "status", "report_file", "sched_key"}
+    - 回复条:{"type": "ai", "source": "scheduled", "content": 主控回复, "task_id", "task_name",
+              "time", "scheduled_at", "status", "report_file", "sched_key"}
+    - 幂等:sched_key = f"{task_id}@{executed_at}"，文件里已有同 key → 跳过（同一 task_id 同一轮不重复写）
+    - 并发:读-追加-写在 _CHAT_HISTORY_WRITE_LOCK 内完成（与 _write_chat_history_file 同一把锁）
+    """
+    try:
+        _at = str(executed_at or "").strip() or time.strftime("%Y-%m-%d %H:%M:%S")
+        _hhmm = _at[11:16] if len(_at) >= 16 else ""
+        _key = f"{task_id}@{_at}"
+        _name = str(task_name or "定时任务")
+        _st = "fail" if str(status or "").lower() in ("fail", "failed", "error") else "success"
+        _reply = str(reply or "").strip()
+        if not _reply:
+            _reply = (f"⚠️ 定时任务「{_name}」执行失败：{str(error or '未知错误')[:500]}"
+                      if _st == "fail" else "（无回复）")
+        _base = {"source": "scheduled", "task_id": str(task_id or ""), "task_name": _name,
+                 "time": _hhmm, "scheduled_at": _at, "status": _st,
+                 "report_file": str(report_file or ""), "sched_key": _key}
+        _trigger = dict(_base, type="scheduled",
+                        content=f"⏰ 定时任务「{_name}」已触发",
+                        prompt=str(prompt or "")[:300])
+        _reply_msg = dict(_base, type="ai", content=_reply)
+        if _st == "fail":
+            _reply_msg["error"] = str(error or "")[:300]
+        _path = _safe_chat_history_file(project)
+        with _api._CHAT_HISTORY_WRITE_LOCK:
+            _cur = []
+            try:
+                if os.path.exists(_path):
+                    with open(_path, "r", encoding="utf-8") as _f:
+                        _d = json.load(_f)
+                    if isinstance(_d, list):
+                        _cur = _d
+            except Exception:
+                _cur = []
+            if any(isinstance(x, dict) and str(x.get("sched_key") or "") == _key for x in _cur):
+                return False
+            _api._atomic_write_json(_path, list(_cur) + [_trigger, _reply_msg], None, False)
+        return True
+    except Exception as _e:
+        print(f"[scheduled_history] 追加定时任务对话历史失败: {str(_e)[:160]}")
+        return False
+
 async def _schedule_history_flush(project: str, messages: list) -> None:
     """登记待落盘消息；已有等待中的合并任务时直接复用，不再新建（保证窗口内只写一次）。"""
     _api._HISTORY_PENDING[project] = messages
@@ -3465,7 +3699,8 @@ async def _flush_history_later() -> None:
             for _proj, _msgs in pending.items():
                 try:
                     _path = _safe_chat_history_file(_proj)
-                    await asyncio.to_thread(_write_chat_history_file, _path, _msgs, False)
+                    # 【T-276】前端旧数组落盘时合并保留后端追加的定时任务条目（同锁读-合并-写）
+                    await asyncio.to_thread(_write_chat_history_file_merged, _path, _msgs)
                 except Exception as _e:
                     print(f"[history/save] 合并写盘失败(已忽略): {str(_e)[:120]}")
     finally:
@@ -3580,7 +3815,8 @@ class ChatStopRequest(BaseModel):
 @router.post("/api/chat/stop")
 async def stop_chat(req: ChatStopRequest):
     """强制终止指定会话的AI输出"""
-    _api.CHAT_STOP_SIGNALS.add(req.session_id)
+    # 【T-271】停止信号按复合键落（与回合内检查同键）
+    _api.CHAT_STOP_SIGNALS.add(_api.session_key(req.session_id))
     return {"code": 200, "msg": "已发送停止信号，AI输出将立即终止"}
 
 # 通用聊天附件上传接口（统一支持所有文件格式，图片/文档/音频等共用）

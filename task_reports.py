@@ -29,7 +29,7 @@ def _safe_name(s: str) -> str:
 
 def write_report(task_id: str, task_name: str, status: str, summary: str = "",
                  detail: str = "", error: str = "", triggered_at: str = "",
-                 batch_ids: List[str] = None) -> str:
+                 batch_ids: List[str] = None, project_name: str = "") -> str:
     try:
         now = time.strftime("%Y-%m-%d %H:%M:%S")
         d = report_dir()
@@ -48,6 +48,8 @@ def write_report(task_id: str, task_name: str, status: str, summary: str = "",
             f"- 状态：{'成功' if status == 'success' else '失败'}",
             "- 触发方式：定时任务",
         ]
+        if str(project_name or "").strip():
+            lines.append(f"- 所属项目：{str(project_name).strip()}")
         if batch_ids and len(batch_ids) > 1:
             lines.append(f"- 合并执行任务：{', '.join(batch_ids)}")
         lines += ["", "## 结果摘要", "", (summary or "（无）")[:500], "", "## 执行详情", "", (detail or "（无）")[:20000], ""]

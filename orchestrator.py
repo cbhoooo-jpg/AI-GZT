@@ -213,7 +213,8 @@ def _start_waiting_task(task_id: str, slot: int) -> None:
                              str(meta.get("requirement") or ""),
                              slot=int(slot), project=str(meta.get("project_name") or "default"),
                              gen=str(task_id))
-        threading.Thread(target=_run_task, args=(task_id, int(slot)),
+        threading.Thread(target=_run_task,
+                         args=(task_id, int(slot), str(meta.get("project_name") or "")),
                          daemon=True, name=f"orch-{task_id}").start()
         print(f"[Orchestrator] 依赖已满足，启动:{task_id} slot={slot}", flush=True)
     except Exception as e:
@@ -296,7 +297,8 @@ def _launch_queued(task_id: str, slot: int) -> None:
                              str(meta.get("requirement") or ""),
                              slot=int(slot), project=str(meta.get("project_name") or "default"),
                              gen=str(task_id))
-        threading.Thread(target=_run_task, args=(task_id, int(slot)),
+        threading.Thread(target=_run_task,
+                         args=(task_id, int(slot), str(meta.get("project_name") or "")),
                          daemon=True, name=f"orch-{task_id}").start()
         print(f"[Orchestrator] 队列出队启动:task={task_id} slot={slot}")
     except Exception as e:
@@ -319,6 +321,94 @@ def _safe_name(name: Any) -> str:
     """防路径穿越:仅保留字母/数字/下划线/短横线"""
     keep = [ch for ch in str(name or "") if ch.isalnum() or ch in ("_", "-")]
     return "".join(keep) or "default"
+
+
+# ---------------- 任务目录布局（T-273：任务号按项目独立编号，新老并存） ----------------
+# 新任务: sessions/tasks/<项目>/T-001（项目内连续）
+# 老任务: sessions/tasks/T-111（根目录，原样保留，不迁移）
+_TASK_DIR_TLS = threading.local()
+
+
+def _current_project_name() -> str:
+    """当前项目名（仅用于旧调用缺 project 时定位任务目录；取不到返回空串）"""
+    try:
+        import api_server as _api
+        cp = getattr(_api, "CURRENT_PROJECT", None) or {}
+        return str(cp.get("project_name") or "").strip()
+    except Exception:
+        return ""
+
+
+def _project_tasks_dir(project_name: str = "") -> str:
+    """项目任务目录: sessions/tasks/<项目>（净化后；空 → default）"""
+    return os.path.join(TASKS_DIR, _safe_name(project_name or "default"))
+
+
+def _task_dir_in_project(project_name: str, task_id: str) -> str:
+    """新布局任务目录: sessions/tasks/<项目>/<任务号>"""
+    return os.path.join(_project_tasks_dir(project_name), _safe_name(task_id))
+
+
+def _resolve_task_dir(task_id: str, project_name: str = "") -> str:
+    """定位任务目录（新老并存）:
+      ① 任务线程上下文（_run_task 已锁定目录）→ 直接用
+      ② 显式 project_name → 该项目子目录（存在即用）→ 根目录老任务
+      ③ 未指定 → 当前项目子目录 → 根目录（老任务）→ 其它项目子目录（首个匹配）
+      都不存在 → 根目录旧路径（保持 get_task 返回 None 的旧语义）
+    """
+    tid = _safe_name(task_id)
+    _ov = getattr(_TASK_DIR_TLS, "dir", "") or ""
+    if _ov:
+        return _ov
+    if project_name:
+        p = _task_dir_in_project(project_name, tid)
+        if os.path.isdir(p):
+            return p
+        root = os.path.join(TASKS_DIR, tid)
+        return root if os.path.isdir(root) else p
+    _cur = _current_project_name()
+    if _cur:
+        p = _task_dir_in_project(_cur, tid)
+        if os.path.isdir(p):
+            return p
+    root = os.path.join(TASKS_DIR, tid)
+    if os.path.isdir(root):
+        return root
+    try:
+        for name in sorted(os.listdir(TASKS_DIR)):
+            p = os.path.join(TASKS_DIR, name, tid)
+            if os.path.isdir(p):
+                return p
+    except Exception:
+        pass
+    return root
+
+
+def _iter_task_dirs() -> List[Any]:
+    """枚举全部任务目录（新老并存）: 根下老任务 + 各项目子目录下的新任务。返回 [(name, dir_path)]"""
+    out: List[Any] = []
+    if not os.path.isdir(TASKS_DIR):
+        return out
+    try:
+        names = sorted(os.listdir(TASKS_DIR))
+    except Exception:
+        return out
+    for name in names:
+        p = os.path.join(TASKS_DIR, name)
+        if not os.path.isdir(p):
+            continue
+        if os.path.isfile(os.path.join(p, "meta.json")):
+            out.append((name, p))
+            continue
+        try:
+            subs = sorted(os.listdir(p))
+        except Exception:
+            continue
+        for sub in subs:
+            sp = os.path.join(p, sub)
+            if os.path.isdir(sp) and os.path.isfile(os.path.join(sp, "meta.json")):
+                out.append((sub, sp))
+    return out
 
 
 # ---------------- 任务字段直写（B3：验收结果落 meta，不产生 history 噪音） ----------------
@@ -548,13 +638,17 @@ def main_session_path() -> str:
     """主会话文件（永久保留,禁止清空/截断）"""
     return os.path.join(SESSIONS_DIR, MAIN_SESSION_NAME)
 
-def task_dir(task_id: str) -> str:
-    """单个任务的次级会话目录"""
-    return os.path.join(TASKS_DIR, _safe_name(task_id))
+def task_dir(task_id: str, project_name: str = "") -> str:
+    """单个任务目录（T-273 新老并存）:
+      显式 project_name → sessions/tasks/<项目>/<任务号>（新布局，创建时用）；
+      不传 → 自动定位（任务线程上下文 → 当前项目 → 根老任务 → 其它项目）"""
+    if project_name:
+        return _task_dir_in_project(project_name, task_id)
+    return _resolve_task_dir(task_id)
 
-def task_file(task_id: str, kind: str) -> str:
+def task_file(task_id: str, kind: str, project_name: str = "") -> str:
     """次级会话文件（dev / review / meta）"""
-    return os.path.join(task_dir(task_id), f"{_safe_name(kind)}.json")
+    return os.path.join(task_dir(task_id, project_name), f"{_safe_name(kind)}.json")
 # ---------------- 次级记忆持久化（对齐主模型 latest_chat_history_{项目}.json） ----------------
 
 def _clean_name(name: Any) -> str:
@@ -1261,11 +1355,11 @@ def build_main_context(session_id: str, task_id: str = "") -> List[dict]:
     return view
 # ============================ 任务状态记录层（3 态 + 异常兜底） ============================
 
-def _task_meta_path(task_id: str) -> str:
-    return task_file(task_id, "meta")
+def _task_meta_path(task_id: str, project_name: str = "") -> str:
+    return task_file(task_id, "meta", project_name)
 
-def _new_task_id() -> str:
-    """按 tasks/ 现有目录生成 T-XXX 序号（单调递增，永不复用）
+def _new_task_id(project_name: str = "") -> str:
+    """按「项目目录」生成 T-XXX 序号（项目内单调递增，永不复用；T-273 按项目独立编号）
 
     【2026-10-13 编号机制改造·按用户拍板 Q5】:
       原算法「从 1 找最小空号」在目录出现空洞时会复用编号（同一 #T-XXX 指向过
@@ -1276,9 +1370,15 @@ def _new_task_id() -> str:
         - 整条链路（目录路径 / 消息头 / get_task / 反解 int(parts[1])）对编号长度零假设。
     """
     _ensure_dirs()
+    # T-273: 取号只看目标项目自己的目录（sessions/tasks/<项目>/T-XXX），根下老任务不参与
+    base = _project_tasks_dir(project_name)
+    try:
+        os.makedirs(base, exist_ok=True)
+    except Exception:
+        pass
     max_seq = 0
     try:
-        for name in os.listdir(TASKS_DIR):
+        for name in os.listdir(base):
             parts = str(name).split("-")
             if len(parts) == 2 and parts[0] == "T":
                 try:
@@ -1316,10 +1416,7 @@ def _prune_old_tasks() -> int:
     terminal_items = []
     total = 0
     try:
-        for name in os.listdir(TASKS_DIR):
-            dir_path = os.path.join(TASKS_DIR, name)
-            if not os.path.isdir(dir_path):
-                continue
+        for name, dir_path in _iter_task_dirs():
             total += 1
             meta = SessionWriter.read(os.path.join(dir_path, "meta.json"), default=None)
             if not isinstance(meta, dict):
@@ -1352,9 +1449,9 @@ def _prune_old_tasks() -> int:
     return removed
 
 
-def get_task(task_id: str) -> Optional[Dict[str, Any]]:
-    """读取任务 meta 快照"""
-    meta = SessionWriter.read(_task_meta_path(task_id), default=None)
+def get_task(task_id: str, project_name: str = "") -> Optional[Dict[str, Any]]:
+    """读取任务 meta 快照（新老并存:老任务在 sessions/tasks/T-XXX，新任务在 sessions/tasks/<项目>/T-XXX）"""
+    meta = SessionWriter.read(_task_meta_path(task_id, project_name), default=None)
     return meta if isinstance(meta, dict) else None
 
 def create_task(requirement: str, session_id: str = "default",
@@ -1388,7 +1485,7 @@ def create_task(requirement: str, session_id: str = "default",
             _prune_old_tasks()
         except Exception as e:
             print(f"[Orchestrator] 清理任务目录失败,不影响建任务: {e}")
-        task_id = _new_task_id()
+        task_id = _new_task_id(project_name)
         now = time.time()
         meta: Dict[str, Any] = {
             "task_id": task_id,
@@ -1420,7 +1517,8 @@ def create_task(requirement: str, session_id: str = "default",
             "history": [{"ts": now, "state": STATE_NAMES[STATE_DISPATCH_PENDING], "note": "任务创建"}],
         }
         # 仅落 meta（状态机依赖）；dev/review 旧会话文件已废弃，不再生成，杜绝新旧双写
-        SessionWriter.write(_task_meta_path(task_id), meta)
+        # T-273: 新任务落 sessions/tasks/<项目>/<任务号>/meta.json
+        SessionWriter.write(_task_meta_path(task_id, project_name), meta)
     _push_state(task_id, meta)
     # 【阶段二 P1】建任务文档：即使任务单解析为空也建，保证详情不空白
     if not _card:
@@ -2752,6 +2850,48 @@ def _tool_parse_blocks(text: str) -> List[Dict[str, Any]]:
     return blocks
 
 
+def _rounds_left_hint(total: int, round_no: int) -> str:
+    """【T-272】倒数第二轮的工具反馈提示:明确写出「剩余 N 轮」（原生/文本两套工具循环共用）。"""
+    _left = max(1, int(total) - int(round_no))
+    return (
+        f"🛑【系统强制提示】工具调用轮次即将用完:本槽位上限 {int(total)} 轮，当前第 {int(round_no)} 轮，"
+        f"剩余 {_left} 轮（仅剩 {_left} 次回复机会）。"
+        "下一轮禁止再出现任何工具调用标记/原生 tool call，必须立即停止调用工具并直接输出当前任务的阶段性总结:"
+        "①已完成的内容与执行结果；②未完成的事项明确告知，顺延到下一轮任务中执行。")
+
+
+def _exhaust_closure_note(task_id: str, report: str = "") -> str:
+    """【T-272】轮次耗尽时判断「任务是否已提交/闭环」，给主控一行结论+依据。
+
+    判定依据（按优先级）:
+      ① meta.state_name ∈ TERMINAL_STATES 或 文档状态=已完成 → 已闭环;
+      ② 任务文档状态=待确认（或 meta.doc_state=待确认）→ 已提交待确认（未归档）;
+      ③ 最后输出含 @主控/@玲珑 → 已提交;
+      ④ 其余 → 未提交/未闭环（模型未输出最终回报）。
+    """
+    _st, _ms, _md = "", "", ""
+    try:
+        import base_tools as _bt_x
+        import json as _json_x
+        _doc = _json_x.loads(_bt_x.task_read(task_id, "1") or "{}")
+        _st = str((_doc or {}).get("status") or "")
+    except Exception:
+        _st = ""
+    try:
+        _m = get_task(task_id) or {}
+        _ms = str(_m.get("state_name") or "")
+        _md = str(_m.get("doc_state") or "")
+    except Exception:
+        pass
+    if _ms in TERMINAL_STATES or _md == "已完成" or _st == "已完成":
+        return f"已闭环/已提交（任务状态:{_ms or '未知'}，文档状态:{_st or _md or '未知'}）"
+    if _st == "待确认" or _md == "待确认":
+        return f"已提交待确认（文档状态:{_st or _md}，尚未归档闭环）"
+    if _has_main_mention(report):
+        return f"已提交（最后输出含 @主控，文档状态:{_st or _md or '未知'}）"
+    return f"未提交/未闭环（任务状态:{_ms or '未知'}，文档状态:{_st or _md or '未知'}；模型未输出最终回报）"
+
+
 def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
                            max_rounds: int = 20, temperature: float = 0.5,
                            max_tokens: Optional[int] = None,
@@ -2759,7 +2899,8 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
                            history_out: Optional[List[str]] = None,
                            messages_out: Optional[List[dict]] = None,
                            project: str = "",
-                           interrupt_out: Optional[List[str]] = None) -> str:
+                           interrupt_out: Optional[List[str]] = None,
+                           exhaust_info: Optional[Dict[str, Any]] = None) -> str:
     """A1:次级工具执行循环（与主控 api_server /api/chat 同源同口径）
 
     流程:调模型 → 检测工具块 → 执行 → 回填 messages → 再调模型 → 无工具即结束
@@ -2781,6 +2922,9 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
     accumulated: List[str] = []
     _native_retry = 0
     total = max(1, int(max_rounds or 1))
+    if exhaust_info is not None:
+        exhaust_info.clear()
+    _last_cur = ""
     import message_context as _mc_native
     import native_tools as _nt_native
     _reasoning_mode = _mc_native.get_reasoning_mode(int(slot))
@@ -2904,6 +3048,7 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
             pass
         cur = str(text or "")
         reasoning = str(reasoning or "")
+        _last_cur = cur
         if _native_mode:
             if _native_calls:
                 conv.append(_mc_native.assistant_message(cur, reasoning, _native_calls, _reasoning_mode))
@@ -2913,6 +3058,8 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
                     pass
                 for _ncall in _native_calls:
                     _nname = str((_ncall.get("function") or {}).get("name") or "")
+                    if _nname in ("task_append", "task_close", "task_state", "task_claim"):
+                        _task_progress = True
                     _nargs_raw = str((_ncall.get("function") or {}).get("arguments") or "{}")
                     _nres = ""
                     try:
@@ -2928,6 +3075,9 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
                         except Exception as _nte:
                             _nres = f"❌ 原生工具执行异常: {str(_nte)[:200]}"
                     conv.append(_mc_native.tool_message(str(_nres or ""), str(_ncall.get("id") or ""), _nname))
+                # 【T-272】倒数第二轮提示:原生模式此前 continue 直接跳过文本分支的收尾提示 → 这次没体现
+                if total - round_no == 1:
+                    conv.append({"role": "user", "content": _rounds_left_hint(total, round_no)})
                 continue
             if not cur.strip():
                 # 原生模式也可能只有 reasoning 没有正文；不能把空正文当成
@@ -3175,11 +3325,9 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
         #   工具结果仅在本任务的「内存对话 conv」中回填给模型，供其继续下一轮决策。
         #   这样次级窗口 100% 与主对话页一致:主控原话 → AI真思考(折叠) → AI正文(含工具调用原文) → 最终回报。
         # 剩余轮次=1 时注入强制收尾提示（与主控 L2603-2610 同口径）
+        # 【T-272】文案改为明确写出「剩余 N 轮」，原生/文本两套循环共用 _rounds_left_hint
         if total - round_no == 1:
-            conv.append({"role": "user", "content": (
-                "🛑【系统强制提示】工具调用轮次即将用完，仅剩1次回复机会。"
-                "下一轮禁止再出现任何工具调用标记，必须立即停止调用工具并直接输出当前任务的阶段性总结:"
-                "①已完成的内容与执行结果；②未完成的事项明确告知，顺延到下一轮任务中执行。")})
+            conv.append({"role": "user", "content": _rounds_left_hint(total, round_no)})
     else:
         # 第 total 轮仍然继续调用了工具（或原生响应为空），for 循环正常
         # 走完而没有 break：这不是闭环，是轮次耗尽。
@@ -3192,6 +3340,13 @@ def _call_model_with_tools(slot: int, messages: List[dict], session_id: str,
         try:
             if interrupt_out is not None and not interrupt_out:
                 interrupt_out.append(_exhaust_note)
+        except Exception:
+            pass
+        try:
+            if exhaust_info is not None:
+                exhaust_info["exhausted"] = True
+                exhaust_info["rounds"] = int(total)
+                exhaust_info["last_output"] = str(_last_cur or "")[-1200:]
         except Exception:
             pass
         try:
@@ -3251,7 +3406,18 @@ def _execute_tool_sync(tool_name: str, params: Dict[str, Any], session_id: str) 
     if str(tool_name) in ("schedule_task_create", "schedule_task_list", "schedule_task_cancel", "schedule_task_delete"):
         try:
             import schedule_tools as _st2
-            return _st2.dispatch(str(tool_name), params or {})
+            _sp2 = dict(params or {})
+            if str(tool_name) == "schedule_task_create":
+                # 【T-275】记录创建时的项目与会话（次级链路兜底：取当前项目/传入会话）
+                try:
+                    import api_server as _api_sch
+                    _cp2 = str((getattr(_api_sch, "CURRENT_PROJECT", {}) or {}).get("project_name") or "")
+                    if _cp2:
+                        _sp2.setdefault("project_name", _cp2)
+                except Exception:
+                    pass
+                _sp2.setdefault("session_id", str(session_id or "default"))
+            return _st2.dispatch(str(tool_name), _sp2)
         except Exception as _e:
             return f"❌ 定时任务工具失败: {_e}"
     if str(tool_name) in ("screenshot_full", "screenshot_window", "list_windows", "focus_window",
@@ -4312,17 +4478,22 @@ def _run_task_impl(task_id: str, forced_slot: Optional[int] = None) -> None:
         _verify_res: Dict[str, Any] = {}
         _max_rework = 2
         _attempt = 0
+        # 【T-272】轮次耗尽信息回传（是否耗尽 / 上限轮数 / 最后一段真实输出）
+        _exhaust_info: Dict[str, Any] = {}
+        _dev_max_rounds = _slot_max_rounds(dev_slot)
         while True:
             try:
                 dev_report = _call_model_with_tools(dev_slot, dev_messages, meta.get("session_id", "default"),
-                                                    max_rounds=_slot_max_rounds(dev_slot),
+                                                    max_rounds=_dev_max_rounds,
                                                     task_id=task_id, kind="dev",
                                                     history_out=_history_parts,
                                                     messages_out=_history_msgs,
                                                     # 【方案C·串台修复】透传项目名 → 内部 5 处推送通道键带项目维度
                                                     project=_proj,
                                                     # 🔴【2026-10-24】中断原因回传（空列表 = 未中断）
-                                                    interrupt_out=_interrupts)
+                                                    interrupt_out=_interrupts,
+                                                    # 【T-272】轮次耗尽信息回传
+                                                    exhaust_info=_exhaust_info)
             except Exception as e:
                 _close_report(dev_slot, _proj, f"开发调用失败:{str(e)[:150]}")
                 finalize(task_id, "已中止", f"开发调用失败:{str(e)[:150]}")
@@ -4467,6 +4638,8 @@ def _run_task_impl(task_id: str, forced_slot: Optional[int] = None) -> None:
         #   _on_secondary_interrupt 在检测点完成「次级窗口气泡 + @主控 报警」双推送，
         #   此处**不得重复推送**，否则主控会收到两份报警（噪音）。
         _interrupted = bool(_interrupts)
+        # 【T-272】轮次耗尽 = 未完成（模型没给最终回报），即使验收 0 败也不得被 _verified_ok 静默掉
+        _exhausted_hit = bool((_exhaust_info or {}).get("exhausted"))
         # 【2026-12-04 修正】有客观验收且全部通过 → 不按「中断」处理:
         #   根因:中断判定是「末轮无工具且无 @主控」，但模型常常干完活只是漏写 @玲珑，
         #   实测 T-3156 验收 3/3 全过却仍被判「已中止」，属误判。
@@ -4476,7 +4649,7 @@ def _run_task_impl(task_id: str, forced_slot: Optional[int] = None) -> None:
             and _verify_res.get("failed", 0) == 0
             and _verify_res.get("passed", 0) > 0
         )
-        if _interrupted and _verified_ok:
+        if _interrupted and _verified_ok and not _exhausted_hit:
             print(f"[Orchestrator] 任务 #{task_id} 被判中断，但验收 "
                   f"{_verify_res.get('passed')}/{_verify_res.get('total')} 全过 → 按已完成处理")
             try:
@@ -4496,11 +4669,23 @@ def _run_task_impl(task_id: str, forced_slot: Optional[int] = None) -> None:
                 _last_tail = str(dev_report or "").strip()
                 if len(_last_tail) > 900:
                     _last_tail = "…" + _last_tail[-900:]
-                _warn2 = ("@主控 " + f"⚠️【任务已中止】#{task_id}\n"
-                          f"类型:次级模型任务中断（已自动重试仍失败）\n"
-                          f"原因:{_interrupts[0]}\n"
-                          f"最后一段输出:\n{_last_tail or '（空）'}\n"
-                          f"请主控决定是否重新派发。")
+                if _exhausted_hit:
+                    # 【T-272】轮次耗尽（未完成）:即使验收 0 败也必须通知主控，不能被 _verified_ok 静默掉
+                    _exh_out = str((_exhaust_info or {}).get("last_output") or "").strip()
+                    if len(_exh_out) > 900:
+                        _exh_out = "…" + _exh_out[-900:]
+                    _exh_rounds = int((_exhaust_info or {}).get("rounds") or _dev_max_rounds)
+                    _warn2 = ("@主控 " + f"⚠️【任务未完成·工具轮次耗尽】#{task_id}\n"
+                              f"类型:次级模型工具调用轮次达到上限（{_exh_rounds} 轮），模型没有输出最终回报\n"
+                              f"是否已提交/闭环:{_exhaust_closure_note(task_id, dev_report)}\n"
+                              f"最后一段输出:\n{_exh_out or _last_tail or '（空）'}\n"
+                              f"请主控重新派发（或评估提高该槽位的 max_reply_rounds）。")
+                else:
+                    _warn2 = ("@主控 " + f"⚠️【任务已中止】#{task_id}\n"
+                              f"类型:次级模型任务中断（已自动重试仍失败）\n"
+                              f"原因:{_interrupts[0]}\n"
+                              f"最后一段输出:\n{_last_tail or '（空）'}\n"
+                              f"请主控决定是否重新派发。")
                 push_secondary_to_main(meta.get("session_id", "default"), _dev_sender, _warn2,
                                        task_id, slot=dev_slot)
             except Exception as _we:
@@ -4531,7 +4716,9 @@ def _run_task_impl(task_id: str, forced_slot: Optional[int] = None) -> None:
         #   注:advance() 无终态保护（meta["state"] 无条件覆盖），故「已中止」只能在此处标，
         #   不能在 _on_secondary_interrupt 里标（否则会被本函数的 finalize 覆盖 → 报警白报）。
         if _interrupted:
-            finalize(task_id, "已中止", f"次级模型任务中断(无工具且无@主控):#{task_id}")
+            finalize(task_id, "已中止",
+                     (f"工具轮次耗尽(未完成):#{task_id}" if _exhausted_hit
+                      else f"次级模型任务中断(无工具且无@主控):#{task_id}"))
         elif _abnormal:
             finalize(task_id, "已中止", f"模型输出截断(未完成):#{task_id}")
         else:
@@ -4607,13 +4794,20 @@ def running_tasks() -> List[Dict[str, Any]]:
     return out
 
 
-def _run_task(task_id: str, forced_slot: Optional[int] = None) -> None:
+def _run_task(task_id: str, forced_slot: Optional[int] = None, project_name: str = "") -> None:
     """执行入口:转调 _run_task_impl，并在 finally 里落一行度量。
 
     - 度量失败绝不影响任务本身（finally 内独立 try）；
-    - 线程目标仍指向本函数，调用方无需改动。
+    - 线程目标仍指向本函数，调用方无需改动；
+    - project_name（T-273,可选）:任务所属项目 → 本线程内任务目录解析锁定到该项目目录
+      （sessions/tasks/<项目>/<任务号>），跨项目同号任务不串目录。
     """
     _t0 = time.time()
+    _prev_tdir = getattr(_TASK_DIR_TLS, "dir", "")
+    try:
+        _TASK_DIR_TLS.dir = _resolve_task_dir(task_id, project_name)
+    except Exception:
+        _TASK_DIR_TLS.dir = _prev_tdir
     try:
         with _RUNNING_LOCK:
             _RUNNING_TASKS.add(str(task_id))
@@ -4671,6 +4865,10 @@ def _run_task(task_id: str, forced_slot: Optional[int] = None) -> None:
                 _launch_queued(_nid, _ns)
         except Exception as _re:
             print(f"[Orchestrator] 槽位释放/出队失败（不影响已完成任务）: {_re}")
+        try:
+            _TASK_DIR_TLS.dir = _prev_tdir
+        except Exception:
+            pass
 
 
 # ============================ 超时守护（硬终止②,兜住线程外挂） ============================
@@ -4682,8 +4880,8 @@ def tick_timeout() -> List[str]:
     if not os.path.isdir(TASKS_DIR):
         return killed
     now = time.time()
-    for name in os.listdir(TASKS_DIR):
-        meta = SessionWriter.read(os.path.join(TASKS_DIR, name, "meta.json"), default=None)
+    for name, _tdir in _iter_task_dirs():
+        meta = SessionWriter.read(os.path.join(_tdir, "meta.json"), default=None)
         if not isinstance(meta, dict):
             continue
         if meta.get("state_name") in TERMINAL_STATES:
@@ -4718,7 +4916,8 @@ def start_timeout_guard(interval: int = 30) -> threading.Thread:
 # ============================ 对外接口（供 api_server 调用） ============================
 
 def _reuse_task(task_id: str, requirement: str, slot: Optional[int],
-                assignee: str = "", card: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+                assignee: str = "", card: Optional[Dict[str, Any]] = None,
+                project_name: str = "") -> Optional[Dict[str, Any]]:
     """复用未完成任务卡:不新建任务，只追加轮次并派发。归档任务拒绝复用。
 
     【FIX-REUSE-DELTA-001】card = 本轮任务单（parse_card 产物，可为空）。
@@ -4728,7 +4927,7 @@ def _reuse_task(task_id: str, requirement: str, slot: Optional[int],
     tid = str(task_id or "").strip()
     if not tid:
         return None
-    meta = get_task(tid)
+    meta = get_task(tid, project_name)
     if not meta:
         # 兼容主控预写任务号的常见误用：目标不存在时按新任务创建，
         # 不要在这里直接吞掉派发；真正“已归档/已完成”仍在下文拒绝复用。
@@ -4780,7 +4979,8 @@ def _reuse_task(task_id: str, requirement: str, slot: Optional[int],
                              gen=tid)
     except Exception as _de:
         print(f"[Orchestrator] 复用派发信号失败: {_de}")
-    threading.Thread(target=_run_task, args=(tid, slot),
+    threading.Thread(target=_run_task,
+                     args=(tid, slot, str(meta.get("project_name") or "")),
                      daemon=True, name=f"orch-{tid}-r{rnd}").start()
     return {"ok": True, "task_id": tid, "reused": True, "round": rnd}
 
@@ -4803,7 +5003,7 @@ def submit_task(requirement: str, session_id: str = "default",
     if _ref:
         _asg = str((card or {}).get("assignee") or "").strip()
         _s = match_role_slot(pool, _asg) if _asg else None
-        _r = _reuse_task(_ref, req, _s, _asg, card=card)
+        _r = _reuse_task(_ref, req, _s, _asg, card=card, project_name=project_name)
         if _r is not None:
             return _r
     meta = create_task(req, session_id, project_name, card=card)
@@ -4812,7 +5012,8 @@ def submit_task(requirement: str, session_id: str = "default",
         "header": USER_HEADER_TPL.format(session=meta["session_id"], task_id=meta["task_id"]),
         "content": req,
     })
-    threading.Thread(target=_run_task, args=(meta["task_id"],),
+    threading.Thread(target=_run_task,
+                     args=(meta["task_id"], None, str(meta.get("project_name") or "")),
                      daemon=True, name=f"orch-{meta['task_id']}").start()
     return {"ok": True, "task_id": meta["task_id"],
             "state": meta["state_name"], "role_pool": pool}
@@ -4862,7 +5063,7 @@ def submit_by_mention(requirement: str, session_id: str = "default",
     _ref2 = str((card or {}).get("task_ref") or "").strip()
     if _ref2:
         _asg2 = str((card or {}).get("assignee") or "").strip()
-        _r2 = _reuse_task(_ref2, req, forced, _asg2, card=card)
+        _r2 = _reuse_task(_ref2, req, forced, _asg2, card=card, project_name=project_name)
         if _r2 is not None:
             return _r2
     meta = create_task(req, session_id, project_name, card=card, main_turns=main_turns)
@@ -4890,7 +5091,7 @@ def submit_by_mention(requirement: str, session_id: str = "default",
         _dep_ids = []
     _pending_deps = []
     for _d in _dep_ids:
-        _dm = get_task(_d)
+        _dm = get_task(_d, project_name)
         if _dm and str(_dm.get("state_name") or "") not in TERMINAL_STATES:
             _pending_deps.append(_d)
     if _pending_deps:
@@ -4943,7 +5144,8 @@ def submit_by_mention(requirement: str, session_id: str = "default",
     #   中断后重派 → 新代次覆盖活跃代次 → 旧任务的收尾 report 代次不匹配 → 不得 hide 新窗口（吞窗根治）。
     push_secondary_event(meta.get("session_id", "default"), "dispatch", req, slot=forced,
                          project=project_name, gen=str(meta["task_id"]))
-    threading.Thread(target=_run_task, args=(meta["task_id"], forced),
+    threading.Thread(target=_run_task,
+                     args=(meta["task_id"], forced, str(meta.get("project_name") or "")),
                      daemon=True, name=f"orch-{meta['task_id']}").start()
     return {"ok": True, "task_id": meta["task_id"], "queued": False,
             "state": meta["state_name"], "forced_slot": forced, "role_pool": pool,
@@ -4968,8 +5170,8 @@ def list_tasks(session_id: Optional[str] = None,
     sid = _safe_name(session_id) if session_id else None
     items: List[Dict[str, Any]] = []
     if os.path.isdir(TASKS_DIR):
-        for name in sorted(os.listdir(TASKS_DIR)):
-            meta = SessionWriter.read(os.path.join(TASKS_DIR, name, "meta.json"), default=None)
+        for name, _tdir in _iter_task_dirs():
+            meta = SessionWriter.read(os.path.join(_tdir, "meta.json"), default=None)
             if not isinstance(meta, dict):
                 continue
             if sid and meta.get("session_id") != sid:
@@ -4980,7 +5182,7 @@ def list_tasks(session_id: Optional[str] = None,
                           ("task_id", "state_name", "project_name", "rework_count",
                            "degraded_review", "created_at", "updated_at",
                            "doc_state", "archived_path")})
-    items.sort(key=lambda x: str(x.get("task_id", "")))
+    items.sort(key=lambda x: (str(x.get("task_id", "")), str(x.get("project_name") or "")))
     return {"ok": True, "data": items}
 
 def get_secondary_history(session_id: str = "default", slot: int = 0,

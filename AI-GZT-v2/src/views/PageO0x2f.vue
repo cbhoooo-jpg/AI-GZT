@@ -121,9 +121,18 @@
                       <button class="box-button-msgact" type="button" @click="handleCopyText(String(m.content || ''))">⧉</button>
                     </div>
                   </div>
+                  <!-- 【T-276】定时任务触发分隔条（居中）:点击可查看该次执行报告 -->
+                  <div v-else-if="m.type === 'scheduled'" class="msg-sched-sep"
+                       :class="{ 'msg-sched-fail': m.status === 'fail', 'msg-sched-clickable': !!m.report_file }"
+                       @click="openScheduledReport(m)">
+                    <span class="msg-sched-line"></span>
+                    <span class="msg-sched-label">⏰ 定时任务「{{ m.task_name || '定时任务' }}」已触发{{ m.time ? ' · ' + m.time : '' }}<template v-if="m.status === 'fail'"> · 执行失败</template></span>
+                    <span v-if="m.report_file" class="msg-sched-report">查看报告</span>
+                    <span class="msg-sched-line"></span>
+                  </div>
                   <div v-else class="box-div-e9vp9">
                     <img class="box-span-fq7xn" src="/assets/icons/logo.png" alt="AI" />
-                    <div class="box-div-tn7ye" :class="{ 'msg-folded': m.collapsed }">
+                    <div class="box-div-tn7ye" :class="{ 'msg-folded': m.collapsed, 'msg-sched-ai': m.source === 'scheduled', 'msg-sched-ai-fail': m.source === 'scheduled' && m.status === 'fail' }">
                       <!-- 【BLANK-001】展示层收敛:气泡开头与工具调用起始标记前的连续空行（不改数据、不落盘） -->
                       <span class="box-span-faprc">{{ normalizeBubbleText(m.content) }}</span>
                     </div>
@@ -234,6 +243,20 @@
           <span class="td-err" v-if="drawerError">{{ drawerError }}</span>
         </div>
       </aside>
+
+      <!-- 【T-276】定时任务执行报告弹窗（对话页点分隔条查看） -->
+      <div class="sched-report-mask" v-if="schedReportVisible" @click.self="closeSchedReport">
+        <div class="sched-report-modal">
+          <div class="sched-report-head">
+            <strong>{{ schedReportTitle }}</strong>
+            <button class="td-close" type="button" @click="closeSchedReport">×</button>
+          </div>
+          <div class="sched-report-body">
+            <div v-if="schedReportLoading" class="sched-report-loading">加载中…</div>
+            <pre v-else class="sched-report-pre">{{ schedReportContent }}</pre>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 </template>
@@ -560,8 +583,20 @@ function handleSendFile() {
 
 /** 消息流条目:user（用户）/ ai（主模型回复，含工具调用原文）/ think（思考过程）/ task（任务卡，融流）/ secondaryMsg（次级模型 @主控 时主对话页展示"来自 XX 的消息"） */
 interface ChatMsg {
-  type: 'user' | 'ai' | 'think' | 'task' | 'secondaryMsg'
+  /** 【T-276】新增 'scheduled'：定时任务触发分隔条（居中展示，点击可看执行报告） */
+  type: 'user' | 'ai' | 'think' | 'task' | 'secondaryMsg' | 'scheduled'
   content: any
+  /** 【T-276】来源标记（定时任务写入的触发条/回复条 source === 'scheduled'） */
+  source?: string
+  task_id?: string
+  task_name?: string
+  /** 【T-276】触发时刻 HH:MM（分隔条展示用） */
+  time?: string
+  scheduled_at?: string
+  status?: string
+  report_file?: string
+  sched_key?: string
+  error?: string
   /** 次级消息来源（type=secondaryMsg 时用于渲染"来自 XX 的消息"标签） */
   role?: string
   /** 气泡折叠态（每个气泡可独立展开/收起，对齐原版 msg-toggle-btn） */
@@ -1000,6 +1035,8 @@ async function switchProject() {
       curProject.value = sel
       // 切项目 → 载入新项目消息缓存（旧项目已由 watch 自动落盘，无需手动保存）
       loadProjectMessages()
+      // 【T-271】SSE 订阅键按项目复合 → 切项目后重建连接到新项目通道
+      resubscribeSSEForProject()
     }
   } catch (e) {
     console.error('[project] 切换失败:', e)
@@ -1162,6 +1199,7 @@ function updateFoldStates() {
   if (list.length === 0) return
   list.forEach((m, i) => {
     if (m.type === 'task') return // 任务卡不参与折叠
+    if (m.type === 'scheduled') return // 【T-276】定时任务分隔条不参与折叠
     // 【显示优化】用户手动开合过的气泡永久跳过自动规则（手动优先级 > 自动折叠）:
     //  原实现是无条件覆盖，只能靠"少调用本函数"来规避"用户点击被重置"，
     //  有了本行保护后可放心把触发条件放宽到"任意新增气泡"。
@@ -1277,7 +1315,8 @@ function appendAiOutput(text: string) {
  *  仅当现有气泡内容比快照短时才以快照覆盖（保护正常流式已渲染的更多内容）；快照为空或未done也可用（实时累积）。 */
 async function syncLastOutput() {
   try {
-    const resp = await fetch('/api/chat/last_output/' + sessionId.value)
+    // 【T-271】快照同样按 (project, session_id) 复合键取，带当前项目
+    const resp = await fetch('/api/chat/last_output/' + sessionId.value + '?project=' + encodeURIComponent(currentProjectName()))
     if (!resp.ok) return
     const payload = await resp.json()
     const snap = payload && payload.data
@@ -1501,9 +1540,36 @@ function openImage(url: string) {
   window.open(url, '_blank')
 }
 
+/** 【T-276】定时任务执行报告弹窗:点对话页的定时任务分隔条 → 读报告 markdown 展示 */
+const schedReportVisible = ref(false)
+const schedReportTitle = ref('')
+const schedReportContent = ref('')
+const schedReportLoading = ref(false)
+async function openScheduledReport(m: any) {
+  const file = String((m && m.report_file) || '').trim()
+  if (!file) return
+  schedReportTitle.value = `⏰ 定时任务「${String((m && m.task_name) || '定时任务')}」执行报告`
+  schedReportContent.value = ''
+  schedReportVisible.value = true
+  schedReportLoading.value = true
+  try {
+    const resp = await fetch('/api/scheduler/reports/' + encodeURIComponent(file))
+    const data = await resp.json()
+    schedReportContent.value = String((data && data.data) || '（报告为空）')
+  } catch (e) {
+    schedReportContent.value = '❌ 读取报告失败'
+  } finally {
+    schedReportLoading.value = false
+  }
+}
+function closeSchedReport() {
+  schedReportVisible.value = false
+}
+
 function connectStatusSSE() {
   try {
-    es = new EventSource('/api/chat/stream/' + sessionId.value)
+    // 【T-271】会话键复合:(project, session_id) —— 订阅通道按项目隔离，建连时带当前项目
+    es = new EventSource('/api/chat/stream/' + sessionId.value + '?project=' + encodeURIComponent(currentProjectName()))
     // 连接建立（含重连成功）:重置退避计数、刷新时间戳并启动心跳看门狗
     es.onopen = () => {
       reconnectCount = 0
@@ -1715,6 +1781,8 @@ function connectStatusSSE() {
               // 项目已变 → 载入新项目消息缓存（loadedProjectName 在该函数内同步锁定，保证后续落盘同源）
               // 【T-1414·批1 前置③】必须 await:标志要覆盖到回读结束，否则防重入形同虚设。
               await loadProjectMessages()
+              // 【T-271】跨窗收到切项目广播 → 订阅通道也要跟着切到新项目
+              resubscribeSSEForProject()
             } finally {
               // 成功/失败/早退均复位，避免标志卡死挡住后续切换
               syncing = false
@@ -1729,6 +1797,17 @@ function connectStatusSSE() {
   } catch (e) {
     console.error('[sse] 连接失败:', e)
   }
+}
+
+/** 【T-271】切项目后重建 SSE 连接:后端订阅池键已复合为 (project::session_id)，
+ *  旧连接仍挂在「旧项目」通道上，不重建就收不到新项目的推送。
+ *  立即重连（不走退避），并复位退避计数。 */
+function resubscribeSSEForProject() {
+  try { if (es) es.close() } catch {}
+  es = null
+  reconnectCount = 0
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
+  connectStatusSSE()
 }
 
 /** ===== 跨窗口项目同步:主窗 ↔ 悬浮窗 共用本组件，凭原生 storage 事件双向同步项目 =====
@@ -3481,4 +3560,22 @@ onUnmounted(() => {
 .td-confirm { background: #52c41a; color: #fff; border: none; border-radius: 8px; padding: 8px 0; font-size: 13px; cursor: pointer; }
 .td-confirm:hover { background: #389e0d; }
 .td-err { color: #cf1322; font-size: 12px; word-break: break-all; }
+
+/* 【T-276】定时任务分隔条（居中）+ 失败态 + 执行报告弹窗 */
+.msg-sched-sep { display: flex; align-items: center; gap: 8px; margin: 10px 4px; font-size: 12px; color: #86909c; user-select: none; }
+.msg-sched-line { flex: 1 1 auto; height: 1px; background: rgba(134, 144, 156, 0.28); }
+.msg-sched-label { flex: 0 0 auto; white-space: nowrap; }
+.msg-sched-clickable { cursor: pointer; }
+.msg-sched-clickable:hover .msg-sched-label { color: #165dff; }
+.msg-sched-fail .msg-sched-label { color: #cf1322; }
+.msg-sched-fail .msg-sched-line { background: rgba(207, 19, 34, 0.3); }
+.msg-sched-report { flex: 0 0 auto; color: #165dff; text-decoration: underline; white-space: nowrap; }
+.msg-sched-ai { border-left: 3px solid #c9cdd4; }
+.msg-sched-ai-fail { border-left-color: #cf1322; background: #fff7f6; }
+.sched-report-mask { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.28); z-index: 90; display: flex; align-items: center; justify-content: center; }
+.sched-report-modal { width: 760px; max-width: 92vw; max-height: 82vh; background: #fff; border-radius: 10px; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.18); display: flex; flex-direction: column; overflow: hidden; }
+.sched-report-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid #eee; font-size: 14px; }
+.sched-report-body { flex: 1 1 auto; overflow-y: auto; padding: 12px 16px; }
+.sched-report-loading { font-size: 13px; color: #86909c; }
+.sched-report-pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 13px; line-height: 1.6; color: #333; font-family: inherit; }
 </style>

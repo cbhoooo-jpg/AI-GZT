@@ -18,8 +18,11 @@ def _fmt(t: dict) -> str:
                 sched += f" {k}={sc.get(k)}"
     else:
         sched = str(sc.get("run_date") or "")
+    _proj_s = str(t.get("project_name") or "")
     return (f"[{t.get('id')}] {t.get('name')} | {t.get('type')} | {sched} | "
-            f"状态={t.get('status')} | 下次={t.get('next_run_time')} | prompt={str(t.get('prompt') or '')[:80]}")
+            f"状态={t.get('status')} | 下次={t.get('next_run_time')} | "
+            + (f"项目={_proj_s} | " if _proj_s else "")
+            + f"prompt={str(t.get('prompt') or '')[:80]}")
 
 
 def _task_clean_tip(t: dict) -> str:
@@ -35,7 +38,8 @@ def _task_clean_tip(t: dict) -> str:
 
 def create_task(name: str = "", prompt: str = "", delay_minutes: str = "",
                 run_date: str = "", hour: str = "", minute: str = "",
-                day_of_week: str = "") -> str:
+                day_of_week: str = "", project_name: str = "",
+                session_id: str = "") -> str:
     mgr = _mgr()
     name = str(name or "").strip() or "定时任务"
     prompt = str(prompt or "").strip()
@@ -62,6 +66,11 @@ def create_task(name: str = "", prompt: str = "", delay_minutes: str = "",
             }
             if str(day_of_week or "").strip() != "":
                 data["schedule"]["day_of_week"] = str(day_of_week).strip()
+            # 【T-275】记录创建时的项目与会话（到点静默唤醒该项目原会话）
+            if str(project_name or "").strip():
+                data["project_name"] = str(project_name).strip()
+            if str(session_id or "").strip():
+                data["session_id"] = str(session_id).strip()
             t = mgr.create_task(data)
             # 【FIX-SCHED-TIP-001】回执附取消/删除示例（用真实 task_id），避免用占位 id
             # 清理失败而在后台静默留下会真实触发的定时任务（P-5）。
@@ -84,10 +93,16 @@ def create_task(name: str = "", prompt: str = "", delay_minutes: str = "",
                 return "❌ 需要 delay_minutes（如 10）或 run_date（YYYY-MM-DD HH:MM）或 hour/minute"
             if dt < datetime.now() - timedelta(minutes=1):
                 return f"❌ 时间已过去: {dt:%Y-%m-%d %H:%M}"
-        t = mgr.create_task({
+        _data_ot = {
             "name": name, "type": "one_time", "prompt": prompt,
             "schedule": {"run_date": dt.strftime("%Y-%m-%dT%H:%M")},
-        })
+        }
+        # 【T-275】记录创建时的项目与会话（到点静默唤醒该项目原会话）
+        if str(project_name or "").strip():
+            _data_ot["project_name"] = str(project_name).strip()
+        if str(session_id or "").strip():
+            _data_ot["session_id"] = str(session_id).strip()
+        t = mgr.create_task(_data_ot)
         return (f"✅ 已创建一次性定时任务（{dt:%Y-%m-%d %H:%M}）\n{_fmt(t)}"
                 f"\n如需清理，请用上面的 id:{_task_clean_tip(t)}")
     except Exception as e:
@@ -140,7 +155,8 @@ def dispatch(name: str, params: Dict[str, Any]) -> str:
         return create_task(str(p.get("name") or ""), str(p.get("prompt") or ""),
                            str(p.get("delay_minutes") or ""), str(p.get("run_date") or ""),
                            str(p.get("hour") or ""), str(p.get("minute") or ""),
-                           str(p.get("day_of_week") or ""))
+                           str(p.get("day_of_week") or ""),
+                           str(p.get("project_name") or ""), str(p.get("session_id") or ""))
     if name == "schedule_task_list":
         return list_tasks()
     if name == "schedule_task_delete":
